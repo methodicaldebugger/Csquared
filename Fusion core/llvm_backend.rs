@@ -848,6 +848,7 @@ entry:
                 }
                 Statement::Struct { name, fields, .. } => {
                     let layout = StructDefinition {
+                        generic_parameters: Vec::new(),
                         fields: fields
                             .iter()
                             .map(|f| (f.name.clone(), self.type_from_name(&f.type_name)))
@@ -1119,6 +1120,7 @@ entry:
             | Type::Result(_, _)
             | Type::Struct(_)
             | Type::Enum(_)
+            | Type::Applied(_, _)
             | Type::File
             | Type::TcpStream
             | Type::Task(_)
@@ -4297,6 +4299,7 @@ mod hir_layout_tests {
         backend.struct_layouts_by_id.insert(
             point,
             StructDefinition {
+                generic_parameters: Vec::new(),
                 fields: vec![("x".into(), Type::Num), ("label".into(), Type::String)],
             },
         );
@@ -4378,6 +4381,7 @@ mod hir_layout_tests {
         backend.struct_layouts_by_id.insert(
             point.clone(),
             StructDefinition {
+                generic_parameters: Vec::new(),
                 fields: vec![("x".into(), Type::Num)],
             },
         );
@@ -4771,6 +4775,7 @@ mod hir_layout_tests {
         backend.struct_layouts_by_id.insert(
             point.clone(),
             StructDefinition {
+                generic_parameters: Vec::new(),
                 fields: vec![("x".into(), Type::Num), ("y".into(), Type::Num)],
             },
         );
@@ -4868,6 +4873,7 @@ mod hir_layout_tests {
         backend.struct_layouts_by_id.insert(
             address,
             StructDefinition {
+                generic_parameters: Vec::new(),
                 fields: vec![("city".into(), Type::String)],
             },
         );

@@ -236,6 +236,8 @@ pub enum Statement {
 
     Struct {
         name: String,
+        /// Declared type parameters, retained for semantic generic substitution.
+        generic_parameters: Vec<String>,
         fields: Vec<StructField>,
         derives: Vec<String>,
         span: Span,
@@ -243,6 +245,8 @@ pub enum Statement {
 
     Enum {
         name: String,
+        /// Declared type parameters, retained for semantic generic substitution.
+        generic_parameters: Vec<String>,
         variants: Vec<EnumVariant>,
         span: Span,
     },

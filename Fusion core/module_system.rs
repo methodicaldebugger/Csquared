@@ -3893,8 +3893,17 @@ pub fn validate_hir_type_references(project: &Project) -> Result<(), String> {
             }
         }
 
+        let generic_parameters = project.modules.iter()
+            .find(|module| module.name == definition.id.module)
+            .and_then(|module| module.statements.iter().find_map(|statement| match statement {
+                crate::ast::Statement::Struct { name, generic_parameters, .. }
+                | crate::ast::Statement::Enum { name, generic_parameters, .. }
+                    if name == &definition.id.name => Some(generic_parameters.clone()),
+                _ => None,
+            }))
+            .unwrap_or_default();
         for (member, type_name) in references {
-            validate_hir_type_spelling(project, &definition.id.module, &type_name).map_err(
+            validate_hir_type_spelling(project, &definition.id.module, &type_name, &generic_parameters).map_err(
                 |error| {
                     format!(
                         "in module '{}', type '{}', member '{}': {}",
@@ -3911,6 +3920,7 @@ fn validate_hir_type_spelling(
     project: &Project,
     module: &str,
     spelling: &str,
+    generics: &[String],
 ) -> Result<(), String> {
     let name = spelling.trim();
     if name.is_empty() {
@@ -3918,33 +3928,34 @@ fn validate_hir_type_spelling(
     }
     let expression = crate::type_expr::TypeExpr::parse(name)
         .map_err(|error| format!("invalid type '{}': {}", name, error))?;
-    validate_hir_type_expr(project, module, &expression)
+    validate_hir_type_expr(project, module, &expression, generics)
 }
 
 fn validate_hir_type_expr(
     project: &Project,
     module: &str,
     expression: &crate::type_expr::TypeExpr,
+    generics: &[String],
 ) -> Result<(), String> {
     use crate::type_expr::TypeExpr as X;
     match expression {
         X::OpaquePointer => Ok(()),
-        X::Reference { inner, .. } => validate_hir_type_expr(project, module, inner),
-        X::Array(inner) => validate_hir_type_expr(project, module, inner),
+        X::Reference { inner, .. } => validate_hir_type_expr(project, module, inner, generics),
+        X::Array(inner) => validate_hir_type_expr(project, module, inner, generics),
         X::Tuple(items) => {
             if items.len() < 2 {
                 return Err("tuple types must contain at least two elements".into());
             }
             for item in items {
-                validate_hir_type_expr(project, module, item)?;
+                validate_hir_type_expr(project, module, item, generics)?;
             }
             Ok(())
         }
         X::Function { params, ret } => {
             for parameter in params {
-                validate_hir_type_expr(project, module, parameter)?;
+                validate_hir_type_expr(project, module, parameter, generics)?;
             }
-            validate_hir_type_expr(project, module, ret)
+            validate_hir_type_expr(project, module, ret, generics)
         }
         X::Named { name, args } => {
             const BUILTINS: &[&str] = &[
@@ -3952,6 +3963,9 @@ fn validate_hir_type_expr(
                 "unknown", "File", "TcpStream", "i8", "i16", "i32", "i64", "i128",
                 "u8", "u16", "u32", "u64", "u128", "isize", "usize", "f32", "f64",
             ];
+            if args.is_empty() && generics.iter().any(|generic| generic == name) {
+                return Ok(());
+            }
             if args.is_empty() && BUILTINS.contains(&name.as_str()) {
                 return Ok(());
             }
@@ -3977,7 +3991,7 @@ fn validate_hir_type_expr(
                 return Err(format!("unknown type '{}'", name));
             }
             for argument in args {
-                validate_hir_type_expr(project, module, argument)?;
+                validate_hir_type_expr(project, module, argument, generics)?;
             }
             Ok(())
         }
@@ -5013,6 +5027,25 @@ pub fn resolve_hir_pattern_binding_types(
         )?;
     }
     Ok(output)
+}
+
+fn type_spelling_uses_generic_parameter(spelling: &str, generic_parameters: &[String]) -> bool {
+    fn contains(expression: &crate::type_expr::TypeExpr, generics: &[String]) -> bool {
+        use crate::type_expr::TypeExpr as X;
+        match expression {
+            X::Named { name, args } => {
+                (args.is_empty() && generics.iter().any(|generic| generic == name))
+                    || args.iter().any(|argument| contains(argument, generics))
+            }
+            X::Array(inner) | X::Reference { inner, .. } => contains(inner, generics),
+            X::Tuple(items) => items.iter().any(|item| contains(item, generics)),
+            X::Function { params, ret } => params.iter().any(|param| contains(param, generics)) || contains(ret, generics),
+            X::OpaquePointer => false,
+        }
+    }
+    crate::type_expr::TypeExpr::parse(spelling)
+        .map(|expression| contains(&expression, generic_parameters))
+        .unwrap_or(false)
 }
 
 fn resolve_nominal_spelling(
@@ -6359,7 +6392,23 @@ fn collect_hir_structural_locals(
             S::Impl {
                 type_name, methods, ..
             } => {
-                let receiver = resolve_hir_type_spelling(project, module, Some(type_name.as_str()), &[])?;
+                let receiver_expression = crate::type_expr::TypeExpr::parse(type_name.as_str())
+                    .map_err(|error| format!("invalid impl target '{}': {}", type_name, error))?;
+                let resolved_receiver = resolve_hir_explicit_generic_type_expr(project, module, &receiver_expression)?;
+                let receiver = match resolved_receiver {
+                    T::Nominal(id) => {
+                        let parameters = hir_declared_generic_parameters(project, &id);
+                        if parameters.is_empty() {
+                            T::Nominal(id)
+                        } else {
+                            T::Applied {
+                                constructor: Box::new(T::Nominal(id)),
+                                arguments: parameters.into_iter().map(T::Generic).collect(),
+                            }
+                        }
+                    }
+                    other => other,
+                };
                 for method in methods {
                     if let S::Function {
                         generic_parameters: generics,
@@ -6573,6 +6622,17 @@ fn collect_hir_structural_locals(
     Ok(())
 }
 
+fn hir_declared_generic_parameters(project: &Project, id: &crate::hir::HirDefinitionId) -> Vec<String> {
+    project.modules.iter()
+        .find(|module| module.name == id.module)
+        .and_then(|module| module.statements.iter().find_map(|statement| match statement {
+            Statement::Struct { name, generic_parameters, .. }
+            | Statement::Enum { name, generic_parameters, .. } if name == &id.name => Some(generic_parameters.clone()),
+            _ => None,
+        }))
+        .unwrap_or_default()
+}
+
 fn infer_hir_structural_type_with_locals(
     project: &Project,
     module: &str,
@@ -6584,6 +6644,46 @@ fn infer_hir_structural_type_with_locals(
     match expression {
         E::Identifier { name, .. } => Ok(environment.get(name).cloned().unwrap_or(T::Unknown)),
         E::Closure { .. } => Ok(T::Unknown),
+        E::StructConstructor { name, fields, .. } => {
+            let Some(id) = resolve_hir_type_name(project, module, name)? else { return Ok(T::Unknown); };
+            if id.kind != crate::hir::HirDefinitionKind::Struct { return Ok(T::Unknown); }
+            let registry = hir_type_registry(project);
+            let Some(definition) = registry.get(&id) else { return Ok(T::Unknown); };
+            let crate::hir::HirTypeShape::Struct { fields: declared, .. } = &definition.shape else { return Ok(T::Unknown); };
+            let generics = hir_declared_generic_parameters(project, &id);
+            let mut bindings = HashMap::new();
+            for (field_name, value) in fields {
+                let Some(field) = declared.iter().find(|field| field.name == *field_name) else { return Ok(T::Unknown); };
+                let expected = resolve_hir_type_expr(project, &id.module, field.type_name.as_type_expr(), &generics)?;
+                let actual = infer_hir_structural_type_with_locals(project, module, value, environment)?;
+                if !unify_hir_call_type(&expected, &actual, &mut bindings) {
+                    return Err(format!("field '{}' of '{}.{}' has type {:?}, expected {:?}", field_name, id.module, id.name, actual, expected));
+                }
+            }
+            if generics.is_empty() { Ok(T::Nominal(id)) }
+            else {
+                let arguments = generics.iter().map(|name| bindings.get(name).cloned().unwrap_or(T::Unknown)).collect();
+                Ok(T::Applied { constructor: Box::new(T::Nominal(id)), arguments })
+            }
+        }
+        E::EnumConstructor { enum_name, variant, arguments, .. } => {
+            let (id, variant_data) = resolve_hir_enum_variant(project, module, enum_name, variant)?;
+            let generics = hir_declared_generic_parameters(project, &id);
+            if arguments.len() != variant_data.fields.len() { return Ok(T::Unknown); }
+            let mut bindings = HashMap::new();
+            for (argument, expected_annotation) in arguments.iter().zip(&variant_data.fields) {
+                let expected = resolve_hir_type_expr(project, &id.module, expected_annotation.as_type_expr(), &generics)?;
+                let actual = infer_hir_structural_type_with_locals(project, module, argument, environment)?;
+                if !unify_hir_call_type(&expected, &actual, &mut bindings) {
+                    return Err(format!("payload of '{}.{}::{}' has type {:?}, expected {:?}", id.module, id.name, variant, actual, expected));
+                }
+            }
+            if generics.is_empty() { Ok(T::Nominal(id)) }
+            else {
+                let type_arguments = generics.iter().map(|name| bindings.get(name).cloned().unwrap_or(T::Unknown)).collect();
+                Ok(T::Applied { constructor: Box::new(T::Nominal(id)), arguments: type_arguments })
+            }
+        }
         E::Array { elements, .. } => {
             let mut element = T::Unknown;
             for (index, value) in elements.iter().enumerate() {
@@ -6669,25 +6769,27 @@ fn infer_hir_structural_type_with_locals(
             resolve_hir_type_expr(project, module, target_type.expression(), &[])
         }
         E::Property { object, name, .. } => {
-            match infer_hir_structural_type_with_locals(project, module, object, environment)? {
-                T::Nominal(id) => {
-                    let registry = hir_type_registry(project);
-                    if let Some(definition) = registry.get(&id) {
-                        if let crate::hir::HirTypeShape::Struct { fields, .. } = &definition.shape {
-                            if let Some(field) = fields.iter().find(|field| field.name == *name) {
-                                return resolve_hir_type_spelling(
-                                    project,
-                                    &id.module,
-                                    Some(&*field.type_name),
-                                    &[],
-                                );
-                            }
-                        }
+            let object_type = infer_hir_structural_type_with_locals(project, module, object, environment)?;
+            let (id, arguments) = match object_type {
+                T::Nominal(id) => (id, Vec::new()),
+                T::Applied { constructor, arguments } => match *constructor {
+                    T::Nominal(id) => (id, arguments),
+                    _ => return Ok(T::Unknown),
+                },
+                _ => return Ok(T::Unknown),
+            };
+            let registry = hir_type_registry(project);
+            if let Some(definition) = registry.get(&id) {
+                if let crate::hir::HirTypeShape::Struct { fields, .. } = &definition.shape {
+                    if let Some(field) = fields.iter().find(|field| field.name == *name) {
+                        let generics = hir_declared_generic_parameters(project, &id);
+                        let field_type = resolve_hir_type_expr(project, &id.module, field.type_name.as_type_expr(), &generics)?;
+                        let substitutions: HashMap<String, T> = generics.into_iter().zip(arguments).collect();
+                        return Ok(substitute_hir_generics(field_type, &substitutions));
                     }
-                    Ok(T::Unknown)
                 }
-                _ => Ok(T::Unknown),
             }
+            Ok(T::Unknown)
         }
         E::Call {
             name,
@@ -6782,13 +6884,15 @@ fn infer_hir_structural_type_with_locals(
             generic_arguments,
             ..
         } => {
-            let receiver = match infer_hir_structural_type_with_locals(
-                project,
-                module,
-                object,
-                environment,
-            )? {
-                T::Nominal(id) => id,
+            let receiver_type = infer_hir_structural_type_with_locals(
+                project, module, object, environment,
+            )?;
+            let (receiver, receiver_arguments) = match receiver_type {
+                T::Nominal(id) => (id, Vec::new()),
+                T::Applied { constructor, arguments } => match *constructor {
+                    T::Nominal(id) => (id, arguments),
+                    _ => return Ok(T::Unknown),
+                },
                 _ => return Ok(T::Unknown),
             };
             let identity = resolve_hir_method_by_id(project, module, &receiver, method)?;
@@ -6878,6 +6982,10 @@ fn infer_hir_structural_type_with_locals(
                         ));
                     }
                     let mut bindings = HashMap::new();
+                    let receiver_generics = hir_declared_generic_parameters(project, &receiver);
+                    for (generic, argument) in receiver_generics.iter().zip(receiver_arguments.iter()) {
+                        bindings.insert(generic.clone(), argument.clone());
+                    }
                     for (generic, explicit) in generic_parameters.iter().zip(generic_arguments) {
                         bindings.insert(
                             generic.clone(),
@@ -7007,12 +7115,27 @@ fn infer_hir_structural_type(
                                     module, receiver.module, receiver.name, name
                                 )
                             })?;
-                    resolve_hir_type_spelling(
-                        project,
-                        &receiver.module,
-                        Some(&*field.type_name),
-                        &[],
-                    )?
+                    // This legacy nominal-only inference path knows the receiver's
+                    // definition identity but not its applied type arguments. Do not
+                    // resolve declaration-scoped parameters (for example `A` in
+                    // `Pair<A, B>`) as module-level nominal types here. The structural
+                    // local-type pass retains the applied receiver and performs the
+                    // concrete substitution; this fallback must remain conservative.
+                    let generic_parameters =
+                        hir_declared_generic_parameters(project, &receiver);
+                    if type_spelling_uses_generic_parameter(
+                        &field.type_name,
+                        &generic_parameters,
+                    ) {
+                        T::Unknown
+                    } else {
+                        resolve_hir_type_spelling(
+                            project,
+                            &receiver.module,
+                            Some(&*field.type_name),
+                            &[],
+                        )?
+                    }
                 }
                 _ => T::Unknown,
             }
@@ -7361,6 +7484,10 @@ fn infer_hir_expression_type(
                     module, receiver.module, receiver.name, name
                 ));
             };
+            let generic_parameters = hir_declared_generic_parameters(project, &receiver);
+            if type_spelling_uses_generic_parameter(&field.type_name, &generic_parameters) {
+                return Ok(None);
+            }
             resolve_nominal_spelling(project, &receiver.module, &field.type_name)
         }
         E::MethodCall { object, method, .. } => {
@@ -7421,6 +7548,10 @@ fn infer_hir_expression_type(
                         }) {
                             if return_type == "Self" {
                                 return Ok(Some(receiver_id));
+                            }
+                            let receiver_generics = hir_declared_generic_parameters(project, &receiver_id);
+                            if type_spelling_uses_generic_parameter(return_type, &receiver_generics) {
+                                return Ok(None);
                             }
                             return resolve_nominal_spelling(project, &owner.name, return_type);
                         }
@@ -9565,12 +9696,14 @@ mod backend_type_identity_tests {
             statements: vec![
                 Statement::Struct {
                     name: geometry_name.clone(),
+                    generic_parameters: vec![],
                     fields: Vec::new(),
                     derives: Vec::new(),
                     span: Span::default(),
                 },
                 Statement::Struct {
                     name: graphics_name.clone(),
+                    generic_parameters: vec![],
                     fields: Vec::new(),
                     derives: Vec::new(),
                     span: Span::default(),

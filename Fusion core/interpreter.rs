@@ -204,6 +204,44 @@ impl Interpreter {
     // Type helpers
     // =========================================================================
 
+    fn type_from_name_with_generics(&self, name: &str, generic_parameters: &[String]) -> Type {
+        use crate::type_expr::TypeExpr as X;
+        fn lower(interpreter: &Interpreter, expression: &X, generics: &[String]) -> Type {
+            match expression {
+                X::Named { name, args } if args.is_empty() && generics.iter().any(|g| g == name) => {
+                    Type::Generic(name.clone())
+                }
+                X::Named { name, args } => {
+                    let lowered = args.iter().map(|arg| lower(interpreter, arg, generics)).collect::<Vec<_>>();
+                    match (name.as_str(), lowered.as_slice()) {
+                        ("Array", [inner]) => Type::Array(Box::new(inner.clone())),
+                        ("Iterator", [inner]) => Type::Iterator(Box::new(inner.clone())),
+                        ("Option", [inner]) => Type::Option(Box::new(inner.clone())),
+                        ("Task", [inner]) => Type::Task(Box::new(inner.clone())),
+                        ("Result", [ok, err]) => Type::Result(Box::new(ok.clone()), Box::new(err.clone())),
+                        ("HashMap", [key, value]) => Type::HashMap(Box::new(key.clone()), Box::new(value.clone())),
+                        (_, []) => interpreter.type_from_name(name),
+                        _ => Type::Applied(Box::new(Type::Struct(name.clone())), lowered),
+                    }
+                }
+                X::Array(inner) => Type::Array(Box::new(lower(interpreter, inner, generics))),
+                X::Tuple(items) => Type::Tuple(items.iter().map(|item| lower(interpreter, item, generics)).collect()),
+                X::Function { params, ret } => Type::Function(
+                    params.iter().map(|param| lower(interpreter, param, generics)).collect(),
+                    Box::new(lower(interpreter, ret, generics)),
+                ),
+                // References are syntax-only in this stage. Preserve their spelling as an
+                // opaque nominal marker rather than accidentally treating the inner generic
+                // parameter as a concrete user-defined struct.
+                X::Reference { .. } | X::OpaquePointer => Type::Struct(expression.to_string()),
+            }
+        }
+        match crate::type_expr::TypeExpr::parse(name) {
+            Ok(expression) => lower(self, &expression, generic_parameters),
+            Err(_) => self.type_from_name(name),
+        }
+    }
+
     fn type_from_name(&self, name: &str) -> Type {
         match name {
             "num" => Type::Num,
@@ -1275,7 +1313,7 @@ impl Interpreter {
         // ---------------------------------------------------------------------
 
         for statement in &program.statements {
-            if let Statement::Struct { name, fields, .. } = statement {
+            if let Statement::Struct { name, generic_parameters, fields, .. } = statement {
                 if self.structs.contains_key(name) {
                     panic!("Duplicate struct '{}'", name);
                 }
@@ -1288,9 +1326,9 @@ impl Interpreter {
                     {
                         panic!("Duplicate field '{}' in struct '{}'", field.name, name);
                     }
-                    field_list.push((field.name.clone(), self.type_from_name(&field.type_name)));
+                    field_list.push((field.name.clone(), self.type_from_name_with_generics(field.type_name.as_str(), generic_parameters)));
                 }
-                let struct_definition = StructDefinition { fields: field_list };
+                let struct_definition = StructDefinition { generic_parameters: generic_parameters.clone(), fields: field_list };
                 self.structs.insert(name.clone(), struct_definition.clone());
                 if let Some(type_id) = self.type_definition_ids.get(name).cloned() {
                     self.structs_by_id
@@ -1314,7 +1352,7 @@ impl Interpreter {
         // ---------------------------------------------------------------------
 
         for statement in &program.statements {
-            if let Statement::Enum { name, variants, .. } = statement {
+            if let Statement::Enum { name, generic_parameters, variants, .. } = statement {
                 if self.enums.contains_key(name) {
                     panic!("Duplicate enum '{}'", name);
                 }
@@ -1329,13 +1367,14 @@ impl Interpreter {
                     let fields = variant
                         .fields
                         .iter()
-                        .map(|field| self.type_from_name(field))
+                        .map(|field| self.type_from_name_with_generics(field, generic_parameters))
                         .collect();
 
                     variant_map.insert(variant.name.clone(), EnumVariantDefinition { fields });
                 }
 
                 let enum_definition = EnumDefinition {
+                    generic_parameters: generic_parameters.clone(),
                     variants: variant_map,
                 };
                 self.enums.insert(name.clone(), enum_definition.clone());
@@ -1415,6 +1454,8 @@ impl Interpreter {
                         ..
                     } = method
                     {
+                        // The parser merges impl-level type parameters into each method's
+                        // generic scope, so retain that complete set for runtime validation.
                         let function = Function {
                             parameters: parameters.clone(),
                             return_type: return_type.as_deref().map(str::to_owned),
@@ -1957,7 +1998,7 @@ impl Interpreter {
             // -----------------------------------------------------------------
             // Enum declaration
             // -----------------------------------------------------------------
-            Statement::Enum { name, variants, .. } => {
+            Statement::Enum { name, generic_parameters, variants, .. } => {
                 let mut variant_map = HashMap::new();
 
                 for variant in variants {
@@ -1973,6 +2014,7 @@ impl Interpreter {
                 self.enums.insert(
                     name.clone(),
                     EnumDefinition {
+                        generic_parameters: generic_parameters.clone(),
                         variants: variant_map,
                     },
                 );
@@ -2678,6 +2720,7 @@ impl Interpreter {
             Type::Generic(name) if matches!(name.as_str(), "f32" | "f64") => {
                 matches!(value, Value::Float(_))
             }
+            Type::Generic(name) if name != "*opaque" => true,
             Type::File => matches!(value, Value::File(_)),
             Type::Array(inner) => match value {
                 Value::Array(values) => values
@@ -2700,6 +2743,10 @@ impl Interpreter {
 
             Type::Function(_, _) => matches!(value, Value::Function(_) | Value::Builtin(_)),
 
+            // Runtime values still carry the nominal constructor rather than their
+            // generic arguments. Static checking validates the applied arguments.
+            Type::Applied(constructor, _) => self.value_matches_type_value(value, constructor),
+
             Type::Result(ok, err) => match value {
                 Value::Enum {
                     enum_name,
@@ -2718,6 +2765,13 @@ impl Interpreter {
             // Treat that placeholder as unconstrained at runtime; concrete
             // argument compatibility is checked by the type checker.
             Type::Struct(expected_name) if expected_name == "unknown" => true,
+
+            Type::Enum(expected_name) => match value {
+                Value::Enum { enum_name, .. } => {
+                    self.nominal_type_symbols_match(expected_name, enum_name)
+                }
+                _ => false,
+            },
 
             Type::Struct(expected_name) => {
                 // `Type::Struct` is also the compatibility representation for user-defined

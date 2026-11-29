@@ -1,6 +1,5 @@
-//! Generic struct and enum syntax preservation. Declaration parameters are still dynamically
-//! typed and applications are not yet semantically checked, but nested user-type arguments must
-//! survive parsing and type conversion rather than being erased from the AST spelling.
+//! Generic struct and enum semantic checking, including constructor inference,
+//! applied member access, generic impl methods, and project/HIR preservation.
 
 use std::fs;
 use std::path::PathBuf;
@@ -160,4 +159,31 @@ fn explicit_generic_arguments_preserve_nested_types_and_forward_generic_paramete
     let source = "fn identity<T>(value: T) -> T:\n    return value\n\nfn relay<T>(value: T) -> T:\n    return identity<T>(value)\n\nmain:\n    print(relay<num>(42))\n";
     assert_eq!(run_single_file(source), vec!["42"]);
     assert_eq!(run_as_project(source), vec!["42"]);
+}
+
+#[test]
+fn generic_struct_constructor_rejects_inconsistent_type_arguments() {
+    let source = "struct Pair<T>:
+    first: T
+    second: T
+
+main:
+    p = Pair(first: 1, second: \"one\")
+    print(p.first)
+";
+    let error = fusion::compile_source(source).expect_err("inconsistent generic fields must be rejected");
+    assert!(error.contains("Type mismatch"), "{error}");
+}
+
+#[test]
+fn generic_enum_constructor_rejects_inconsistent_type_arguments() {
+    let source = "enum Pair<T>:
+    Both(T, T)
+
+main:
+    p = Pair::Both(1, \"one\")
+    print(1)
+";
+    let error = fusion::compile_source(source).expect_err("inconsistent enum payload types must be rejected");
+    assert!(error.contains("Type mismatch"), "{error}");
 }

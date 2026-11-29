@@ -400,6 +400,29 @@ impl TypeChecker {
                     _ => {}
                 }
             }
+            (Type::Applied(expected_constructor, expected_arguments),
+             Type::Applied(found_constructor, found_arguments)) => {
+                if expected_arguments.len() != found_arguments.len()
+                    || !self.types_compatible(expected_constructor, found_constructor)
+                {
+                    return false;
+                }
+                return expected_arguments.iter().zip(found_arguments)
+                    .all(|(expected, found)| self.types_compatible(expected, found));
+            }
+            // Until constructor expressions infer their generic arguments (Stage 1C.3),
+            // allow their nominal result to satisfy an applied expected type. Two applied
+            // types are still compared argument-by-argument above.
+            (Type::Applied(expected_constructor, _), found_constructor)
+                if matches!(found_constructor, Type::Struct(_) | Type::Enum(_)) =>
+            {
+                return self.types_compatible(expected_constructor, found_constructor);
+            }
+            (expected_constructor, Type::Applied(found_constructor, _))
+                if matches!(expected_constructor, Type::Struct(_) | Type::Enum(_)) =>
+            {
+                return self.types_compatible(expected_constructor, found_constructor);
+            }
             _ => {}
         }
 
@@ -668,9 +691,29 @@ impl TypeChecker {
                 "TcpStream" => Ok(Type::TcpStream),
                 "unknown" => Ok(Type::Unknown),
                 _ if self.environment.structs.contains_key(name) => {
+                    let definition = &self.environment.structs[name];
+                    if !definition.generic_parameters.is_empty() {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Generic struct '{}' requires {} type arguments",
+                                name, definition.generic_parameters.len()
+                            ),
+                            span,
+                        });
+                    }
                     Ok(Type::Struct(name.to_string()))
                 }
                 _ if self.environment.enums.contains_key(name) => {
+                    let definition = &self.environment.enums[name];
+                    if !definition.generic_parameters.is_empty() {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Generic enum '{}' requires {} type arguments",
+                                name, definition.generic_parameters.len()
+                            ),
+                            span,
+                        });
+                    }
                     Ok(Type::Enum(name.to_string()))
                 }
                 _ => Err(FusionError::Syntax {
@@ -709,22 +752,62 @@ impl TypeChecker {
                 message: format!("{} requires one type argument", name),
                 span,
             }),
-            // Preserve compatibility with the current nominal-only representation while the
-            // parser/AST migration retains user-defined generic arguments. The nominal identity
-            // is checked here; validating arity and substituting the arguments belongs to the
-            // generic-user-types stage. Nested applications such as Option<Stack<num>> therefore
-            // remain parseable without pretending that Stack's parameters are already checked.
             _ if self.environment.structs.contains_key(name) => {
-                Ok(Type::Struct(name.to_string()))
+                let definition = &self.environment.structs[name];
+                if args.len() != definition.generic_parameters.len() {
+                    return Err(FusionError::Syntax {
+                        message: format!(
+                            "Generic struct '{}' expects {} type arguments, found {}",
+                            name, definition.generic_parameters.len(), args.len()
+                        ),
+                        span,
+                    });
+                }
+                let constructor = Type::Struct(name.to_string());
+                if args.is_empty() { Ok(constructor) }
+                else { Ok(Type::Applied(Box::new(constructor), args.iter().map(convert_arg).collect::<Result<Vec<_>, _>>()?)) }
             }
             _ if self.environment.enums.contains_key(name) => {
-                Ok(Type::Enum(name.to_string()))
+                let definition = &self.environment.enums[name];
+                if args.len() != definition.generic_parameters.len() {
+                    return Err(FusionError::Syntax {
+                        message: format!(
+                            "Generic enum '{}' expects {} type arguments, found {}",
+                            name, definition.generic_parameters.len(), args.len()
+                        ),
+                        span,
+                    });
+                }
+                let constructor = Type::Enum(name.to_string());
+                if args.is_empty() { Ok(constructor) }
+                else { Ok(Type::Applied(Box::new(constructor), args.iter().map(convert_arg).collect::<Result<Vec<_>, _>>()?)) }
             }
             _ => Err(FusionError::Syntax {
                 message: format!("Unknown type '{}'", expr),
                 span,
             }),
         }
+    }
+
+    fn nominal_type_and_substitutions(&self, ty: &Type) -> Option<(String, HashMap<String, Type>)> {
+        let (name, arguments) = match ty {
+            Type::Struct(name) | Type::Enum(name) => (name.as_str(), &[][..]),
+            Type::Applied(constructor, arguments) => match constructor.as_ref() {
+                Type::Struct(name) | Type::Enum(name) => (name.as_str(), arguments.as_slice()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let parameters = self.environment.structs.get(name)
+            .map(|definition| definition.generic_parameters.as_slice())
+            .or_else(|| self.environment.enums.get(name).map(|definition| definition.generic_parameters.as_slice()))?;
+        if !arguments.is_empty() && arguments.len() != parameters.len() {
+            return None;
+        }
+        let substitutions = parameters.iter().zip(arguments.iter())
+            .map(|(parameter, argument)| (parameter.clone(), argument.clone()))
+            .collect();
+        Some((name.to_string(), substitutions))
     }
 
     fn substitute_generic_type(&self, ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
@@ -766,6 +849,11 @@ impl TypeChecker {
                     .map(|parameter| self.substitute_generic_type(parameter, substitutions))
                     .collect(),
                 Box::new(self.substitute_generic_type(return_type, substitutions)),
+            ),
+
+            Type::Applied(constructor, arguments) => Type::Applied(
+                Box::new(self.substitute_generic_type(constructor, substitutions)),
+                arguments.iter().map(|argument| self.substitute_generic_type(argument, substitutions)).collect(),
             ),
 
             _ => ty.clone(),
@@ -945,36 +1033,25 @@ impl TypeChecker {
         span: Span,
     ) -> Result<Type, FusionError> {
         let object_type = self.infer_expression(object)?;
-
-        match object_type {
-            Type::Struct(name) => {
-                let definition =
-                    self.environment
-                        .structs
-                        .get(&name)
-                        .ok_or_else(|| FusionError::Syntax {
-                            message: format!("Unknown struct '{}'", name),
-                            span,
-                        })?;
-
-                definition
-                    .fields
-                    .iter()
-                    .find(|(field_name, _)| field_name == property)
-                    .map(|(_, field_type)| field_type.clone())
-                    .ok_or_else(|| FusionError::Syntax {
-                        message: format!("Struct '{}' has no property '{}'", name, property),
-                        span,
-                    })
-            }
-
-            Type::Unknown => Ok(Type::Unknown),
-
-            other => Err(FusionError::Syntax {
-                message: format!("Type '{}' has no properties", other.name()),
-                span,
-            }),
-        }
+        let Some((name, substitutions)) = self.nominal_type_and_substitutions(&object_type) else {
+            return match object_type {
+                Type::Unknown => Ok(Type::Unknown),
+                other => Err(FusionError::Syntax {
+                    message: format!("Type '{}' has no properties", other.name()),
+                    span,
+                }),
+            };
+        };
+        let definition = self.environment.structs.get(&name)
+            .ok_or_else(|| FusionError::Syntax {
+                message: format!("Unknown struct '{}'", name), span,
+            })?;
+        definition.fields.iter()
+            .find(|(field_name, _)| field_name == property)
+            .map(|(_, field_type)| self.substitute_generic_type(field_type, &substitutions))
+            .ok_or_else(|| FusionError::Syntax {
+                message: format!("Struct '{}' has no property '{}'", name, property), span,
+            })
     }
 
     fn property_mutable(
@@ -995,27 +1072,18 @@ impl TypeChecker {
 
                 let object_type = &variable.ty;
 
-                match object_type {
-                    Type::Struct(struct_name) => {
-                        let definition = self.struct_definition(struct_name).ok_or_else(|| {
-                            FusionError::Syntax {
-                                message: format!("Unknown struct '{}'", struct_name),
-                                span,
-                            }
-                        })?;
-
-                        if definition.fields.iter().any(|(name, _)| name == property) {
-                            Ok(true)
-                        } else {
-                            Err(FusionError::Syntax {
-                                message: format!(
-                                    "Struct '{}' has no property '{}'",
-                                    struct_name, property
-                                ),
-                                span,
-                            })
-                        }
+                if let Some((struct_name, _)) = self.nominal_type_and_substitutions(object_type) {
+                    let definition = self.struct_definition(&struct_name).ok_or_else(|| FusionError::Syntax {
+                        message: format!("Unknown struct '{}'", struct_name), span,
+                    })?;
+                    if definition.fields.iter().any(|(name, _)| name == property) {
+                        return Ok(true);
                     }
+                    return Err(FusionError::Syntax {
+                        message: format!("Struct '{}' has no property '{}'", struct_name, property), span,
+                    });
+                }
+                match object_type {
 
                     Type::Unknown => Ok(true),
 
@@ -1147,6 +1215,31 @@ impl TypeChecker {
                         bindings.extend(self.check_pattern(nested, field_type)?);
                     }
                 }
+                Type::Applied(constructor, arguments)
+                    if matches!(constructor.as_ref(), Type::Struct(expected_name) if expected_name == name) =>
+                {
+                    let definition = self.struct_definition(name).ok_or_else(|| FusionError::Syntax {
+                        message: format!("Unknown struct '{}' in pattern", name), span: pattern.span,
+                    })?;
+                    let substitutions: HashMap<String, Type> = definition.generic_parameters.iter()
+                        .cloned().zip(arguments.iter().cloned()).collect();
+                    if !has_rest && fields.len() != definition.fields.len() {
+                        return Err(FusionError::Syntax {
+                            message: format!("Struct pattern '{}' must mention every field or include '..'", name),
+                            span: pattern.span,
+                        });
+                    }
+                    let mut seen_fields = HashSet::new();
+                    for (field_name, nested) in fields {
+                        if !seen_fields.insert(field_name) {
+                            return Err(FusionError::Syntax { message: format!("Duplicate field '{}' in struct pattern", field_name), span: nested.span });
+                        }
+                        let (_, field_type) = definition.fields.iter().find(|(n, _)| n == field_name)
+                            .ok_or_else(|| FusionError::Syntax { message: format!("Struct '{}' has no field '{}'", name, field_name), span: nested.span })?;
+                        let specialized = self.substitute_generic_type(field_type, &substitutions);
+                        bindings.extend(self.check_pattern(nested, &specialized)?);
+                    }
+                }
                 Type::Unknown => {
                     for (_, nested) in fields {
                         bindings.extend(self.check_pattern(nested, &Type::Unknown)?);
@@ -1231,8 +1324,17 @@ impl TypeChecker {
                 if matches!(expected, Type::Option(_) | Type::Result(_, _)) {
                     return self.check_builtin_variant_pattern(name, names, expected, pattern.span);
                 }
-                let enum_name = match expected {
-                    Type::Enum(name) => name,
+                let (enum_name, enum_substitutions) = match expected {
+                    Type::Enum(name) => (name.as_str(), HashMap::new()),
+                    Type::Applied(constructor, arguments) => match constructor.as_ref() {
+                        Type::Enum(name) => {
+                            let definition = self.enum_definition(name).ok_or_else(|| FusionError::Syntax {
+                                message: format!("Unknown enum '{}'", name), span: pattern.span,
+                            })?;
+                            (name.as_str(), definition.generic_parameters.iter().cloned().zip(arguments.iter().cloned()).collect())
+                        }
+                        _ => return Err(FusionError::TypeMismatch { expected: "enum".into(), found: expected.name(), span: pattern.span }),
+                    },
                     Type::Unknown => {
                         for nested in names {
                             bindings.extend(self.check_pattern(nested, &Type::Unknown)?);
@@ -1301,7 +1403,8 @@ impl TypeChecker {
                 }
 
                 for (nested_pattern, field_type) in names.iter().zip(&variant.fields) {
-                    bindings.extend(self.check_pattern(nested_pattern, field_type)?);
+                    let specialized = self.substitute_generic_type(field_type, &enum_substitutions);
+                    bindings.extend(self.check_pattern(nested_pattern, &specialized)?);
                 }
             }
         }
@@ -1846,6 +1949,16 @@ impl TypeChecker {
                 }
                 _ => false,
             },
+            Type::Applied(constructor, arguments) => match found {
+                Type::Applied(found_constructor, found_arguments) => {
+                    arguments.len() == found_arguments.len()
+                        && Self::unify_function_value_type(constructor, found_constructor, substitutions)
+                        && arguments.iter().zip(found_arguments).all(|(expected, found)| {
+                            Self::unify_function_value_type(expected, found, substitutions)
+                        })
+                }
+                _ => false,
+            },
             Type::Tuple(items) => match found {
                 Type::Tuple(found_items) if items.len() == found_items.len() => items
                     .iter()
@@ -2114,7 +2227,17 @@ impl TypeChecker {
         generic_arguments: &[TypeAnnotation],
         span: Span,
     ) -> Result<Type, FusionError> {
-        let object_type = self.infer_expression(object)?;
+        let inferred_object_type = self.infer_expression(object)?;
+        let (object_type, receiver_substitutions) = match inferred_object_type {
+            Type::Applied(constructor, arguments) => match constructor.as_ref() {
+                Type::Struct(name) => {
+                    let parameters = self.struct_definition(name).map(|d| d.generic_parameters.clone()).unwrap_or_default();
+                    (Type::Struct(name.clone()), parameters.into_iter().zip(arguments).collect())
+                }
+                _ => (*constructor, HashMap::new()),
+            },
+            other => (other, HashMap::new()),
+        };
         if !generic_arguments.is_empty() {
             return Err(FusionError::Syntax {
                 message: format!(
@@ -2690,41 +2813,30 @@ impl TypeChecker {
                 }),
             },
             Type::Struct(type_name) => {
-                let signature = self
-                    .method_signature(&type_name, method)
-                    .cloned()
-                    .ok_or_else(|| FusionError::Syntax {
-                        message: format!("Unknown method '{}' for type '{}'", method, type_name),
-                        span,
-                    })?;
+                let signature = self.method_signature(&type_name, method).cloned().ok_or_else(|| FusionError::Syntax {
+                    message: format!("Unknown method '{}' for type '{}'", method, type_name), span,
+                })?;
                 if signature.parameters.len() != arguments.len() + 1 {
-                    return Err(FusionError::Syntax {
-                        message: format!(
-                            "Method '{}.{}' expects {} explicit arguments",
-                            type_name,
-                            method,
-                            signature.parameters.len().saturating_sub(1)
-                        ),
-                        span,
-                    });
+                    return Err(FusionError::Syntax { message: format!("Method '{}.{}' expects {} explicit arguments", type_name, method, signature.parameters.len().saturating_sub(1)), span });
                 }
-                let receiver_type = Type::Struct(type_name.clone());
+                let receiver_type = if receiver_substitutions.is_empty() { Type::Struct(type_name.clone()) } else {
+                    let args = self.struct_definition(&type_name).map(|d| d.generic_parameters.iter().map(|p| receiver_substitutions.get(p).cloned().unwrap_or(Type::Unknown)).collect()).unwrap_or_default();
+                    Type::Applied(Box::new(Type::Struct(type_name.clone())), args)
+                };
                 if let Some(first) = signature.parameters.first() {
-                    let first_type = first.clone();
-                    let _ = receiver_type;
-                    if !self.types_compatible(&first_type, &Type::Struct(type_name.clone()))
-                        && !matches!(first_type, Type::Unknown | Type::Generic(_))
-                    {
-                        return Err(self.type_mismatch(first_type.name(), type_name, span));
+                    let specialized = self.substitute_generic_type(first, &receiver_substitutions);
+                    if !self.types_compatible(&specialized, &receiver_type) && !matches!(specialized, Type::Unknown | Type::Generic(_)) {
+                        return Err(self.type_mismatch(specialized.name(), receiver_type.name(), span));
                     }
                 }
-                for (param, arg) in signature.parameters.iter().skip(1).zip(arguments) {
-                    let found = self.infer_expression(arg)?;
-                    if !self.types_compatible(&param, &found) {
-                        return Err(self.type_mismatch(param.name(), found.name(), arg.span()));
+                for (parameter, argument) in signature.parameters.iter().skip(1).zip(arguments) {
+                    let expected = self.substitute_generic_type(parameter, &receiver_substitutions);
+                    let found = self.infer_expression(argument)?;
+                    if !self.types_compatible(&expected, &found) {
+                        return Err(self.type_mismatch(expected.name(), found.name(), argument.span()));
                     }
                 }
-                Ok(signature.return_type)
+                Ok(self.substitute_generic_type(&signature.return_type, &receiver_substitutions))
             }
             Type::Unknown => Ok(Type::Unknown),
             other => Err(FusionError::Syntax {
@@ -2740,65 +2852,42 @@ impl TypeChecker {
         fields: &[(String, Expression)],
         span: Span,
     ) -> Result<Type, FusionError> {
-        let definition =
-            self.environment
-                .structs
-                .get(name)
-                .cloned()
-                .ok_or_else(|| FusionError::Syntax {
-                    message: format!("Unknown struct '{}'", name),
-                    span,
-                })?;
-
+        let definition = self.environment.structs.get(name).cloned().ok_or_else(|| FusionError::Syntax {
+            message: format!("Unknown struct '{}'", name), span,
+        })?;
         if fields.len() != definition.fields.len() {
-            return Err(FusionError::Syntax {
-                message: format!(
-                    "Struct '{}' expects {} fields, found {}",
-                    name,
-                    definition.fields.len(),
-                    fields.len()
-                ),
-                span,
-            });
+            return Err(FusionError::Syntax { message: format!("Struct '{}' expects {} fields, found {}", name, definition.fields.len(), fields.len()), span });
         }
-
         let mut supplied = HashSet::new();
-
+        let mut substitutions = HashMap::new();
         for (field_name, expression) in fields {
             if !supplied.insert(field_name.clone()) {
-                return Err(FusionError::Syntax {
-                    message: format!("Duplicate field '{}'", field_name),
-                    span,
-                });
+                return Err(FusionError::Syntax { message: format!("Duplicate field '{}'", field_name), span });
             }
-
-            let expected = definition
-                .fields
-                .iter()
-                .find(|(name, _)| name == field_name)
-                .map(|(_, ty)| ty.clone())
-                .ok_or_else(|| FusionError::Syntax {
-                    message: format!("Struct '{}' has no field '{}'", name, field_name),
-                    span,
+            let expected = definition.fields.iter().find(|(field, _)| field == field_name)
+                .map(|(_, ty)| ty.clone()).ok_or_else(|| FusionError::Syntax {
+                    message: format!("Struct '{}' has no field '{}'", name, field_name), span,
                 })?;
-
             let found = self.infer_expression(expression)?;
-
-            if !self.types_compatible(&expected, &found) {
+            if !Self::unify_function_value_type(&expected, &found, &mut substitutions) {
                 return Err(self.type_mismatch(expected.name(), found.name(), expression.span()));
             }
-        }
-
-        for (field_name, _) in &definition.fields {
-            if !supplied.contains(field_name) {
-                return Err(FusionError::Syntax {
-                    message: format!("Missing field '{}' in struct '{}'", field_name, name),
-                    span,
-                });
+            let specialized = self.substitute_generic_type(&expected, &substitutions);
+            if !self.types_compatible(&specialized, &found) {
+                return Err(self.type_mismatch(specialized.name(), found.name(), expression.span()));
             }
         }
-
-        Ok(Type::Struct(name.to_string()))
+        for (field_name, _) in &definition.fields {
+            if !supplied.contains(field_name) {
+                return Err(FusionError::Syntax { message: format!("Missing field '{}' in struct '{}'", field_name, name), span });
+            }
+        }
+        if definition.generic_parameters.is_empty() {
+            Ok(Type::Struct(name.to_string()))
+        } else {
+            let arguments = definition.generic_parameters.iter().map(|parameter| substitutions.get(parameter).cloned().unwrap_or(Type::Unknown)).collect();
+            Ok(Type::Applied(Box::new(Type::Struct(name.to_string())), arguments))
+        }
     }
 
     fn infer_enum_constructor(
@@ -2808,45 +2897,32 @@ impl TypeChecker {
         arguments: &[Expression],
         span: Span,
     ) -> Result<Type, FusionError> {
-        let definition =
-            self.enum_definition(enum_name)
-                .cloned()
-                .ok_or_else(|| FusionError::Syntax {
-                    message: format!("Unknown enum '{}'", enum_name),
-                    span,
-                })?;
-
-        let variant_definition =
-            definition
-                .variants
-                .get(variant)
-                .cloned()
-                .ok_or_else(|| FusionError::Syntax {
-                    message: format!("Enum '{}' has no variant '{}'", enum_name, variant),
-                    span,
-                })?;
-
+        let definition = self.enum_definition(enum_name).cloned().ok_or_else(|| FusionError::Syntax {
+            message: format!("Unknown enum '{}'", enum_name), span,
+        })?;
+        let variant_definition = definition.variants.get(variant).cloned().ok_or_else(|| FusionError::Syntax {
+            message: format!("Enum '{}' has no variant '{}'", enum_name, variant), span,
+        })?;
         if arguments.len() != variant_definition.fields.len() {
-            return Err(FusionError::Syntax {
-                message: format!(
-                    "Variant '{}' expects {} arguments, found {}",
-                    variant,
-                    variant_definition.fields.len(),
-                    arguments.len()
-                ),
-                span,
-            });
+            return Err(FusionError::Syntax { message: format!("Variant '{}' expects {} arguments, found {}", variant, variant_definition.fields.len(), arguments.len()), span });
         }
-
+        let mut substitutions = HashMap::new();
         for (expected, argument) in variant_definition.fields.iter().zip(arguments) {
             let found = self.infer_expression(argument)?;
-
-            if !self.types_compatible(expected, &found) {
+            if !Self::unify_function_value_type(expected, &found, &mut substitutions) {
                 return Err(self.type_mismatch(expected.name(), found.name(), argument.span()));
             }
+            let specialized = self.substitute_generic_type(expected, &substitutions);
+            if !self.types_compatible(&specialized, &found) {
+                return Err(self.type_mismatch(specialized.name(), found.name(), argument.span()));
+            }
         }
-
-        Ok(Type::Enum(enum_name.to_string()))
+        if definition.generic_parameters.is_empty() {
+            Ok(Type::Enum(enum_name.to_string()))
+        } else {
+            let arguments = definition.generic_parameters.iter().map(|parameter| substitutions.get(parameter).cloned().unwrap_or(Type::Unknown)).collect();
+            Ok(Type::Applied(Box::new(Type::Enum(enum_name.to_string())), arguments))
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -3542,12 +3618,16 @@ impl TypeChecker {
                             .enum_definition(enum_name)
                             .map(|definition| {
                                 !definition.variants.is_empty()
-                                    && definition
-                                        .variants
-                                        .keys()
-                                        .all(|name| covered_variants.contains(name))
+                                    && definition.variants.keys().all(|name| covered_variants.contains(name))
                             })
                             .unwrap_or(false),
+                        Type::Applied(constructor, _) if matches!(constructor.as_ref(), Type::Enum(_)) => {
+                            let Type::Enum(enum_name) = constructor.as_ref() else { unreachable!() };
+                            self.enum_definition(enum_name).map(|definition| {
+                                !definition.variants.is_empty()
+                                    && definition.variants.keys().all(|name| covered_variants.contains(name))
+                            }).unwrap_or(false)
+                        }
                         _ => false,
                     };
                     if finite_domain_covered {
@@ -3593,6 +3673,19 @@ impl TypeChecker {
                                 variant_name
                             ),
                             span,
+                        });
+                    }
+                }
+            }
+            Type::Applied(constructor, _) if matches!(constructor.as_ref(), Type::Enum(_)) => {
+                let Type::Enum(enum_name) = *constructor else { unreachable!() };
+                let definition = self.enum_definition(&enum_name).ok_or_else(|| FusionError::Syntax {
+                    message: format!("Unknown enum '{}'", enum_name), span,
+                })?;
+                for variant_name in definition.variants.keys() {
+                    if !covered_variants.contains(variant_name) {
+                        return Err(FusionError::Syntax {
+                            message: format!("Non-exhaustive match: missing variant '{}'", variant_name), span,
                         });
                     }
                 }
@@ -3704,15 +3797,21 @@ impl TypeChecker {
                                 for arm in arms.iter().filter(|arm| arm.guard.is_none()) {
                                     Self::collect_variant_coverage(&arm.pattern, &mut covered);
                                 }
-                                self.enum_definition(name)
-                                    .map(|definition| {
-                                        !definition.variants.is_empty()
-                                            && definition
-                                                .variants
-                                                .keys()
-                                                .all(|variant| covered.contains(variant))
-                                    })
-                                    .unwrap_or(false)
+                                self.enum_definition(name).map(|definition| {
+                                    !definition.variants.is_empty()
+                                        && definition.variants.keys().all(|variant| covered.contains(variant))
+                                }).unwrap_or(false)
+                            }
+                            Type::Applied(ref constructor, _) if matches!(constructor.as_ref(), Type::Enum(_)) => {
+                                let Type::Enum(name) = constructor.as_ref() else { unreachable!() };
+                                let mut covered = HashSet::new();
+                                for arm in arms.iter().filter(|arm| arm.guard.is_none()) {
+                                    Self::collect_variant_coverage(&arm.pattern, &mut covered);
+                                }
+                                self.enum_definition(name).map(|definition| {
+                                    !definition.variants.is_empty()
+                                        && definition.variants.keys().all(|variant| covered.contains(variant))
+                                }).unwrap_or(false)
                             }
                             _ => false,
                         }
@@ -4092,6 +4191,7 @@ impl TypeChecker {
         for statement in &program.statements {
             if let Statement::Struct {
                 name,
+                generic_parameters,
                 derives,
                 span,
                 ..
@@ -4124,13 +4224,13 @@ impl TypeChecker {
 
                 self.environment
                     .structs
-                    .insert(name.clone(), StructDefinition { fields: Vec::new() });
+                    .insert(name.clone(), StructDefinition { generic_parameters: generic_parameters.clone(), fields: Vec::new() });
             }
         }
 
         // Pass 2: register enum names.
         for statement in &program.statements {
-            if let Statement::Enum { name, span, .. } = statement {
+            if let Statement::Enum { name, generic_parameters, span, .. } = statement {
                 if self.environment.enums.contains_key(name) {
                     return Err(FusionError::Syntax {
                         message: format!("Duplicate enum '{}'", name),
@@ -4141,6 +4241,7 @@ impl TypeChecker {
                 self.environment.enums.insert(
                     name.clone(),
                     EnumDefinition {
+                        generic_parameters: generic_parameters.clone(),
                         variants: HashMap::new(),
                     },
                 );
@@ -4150,7 +4251,7 @@ impl TypeChecker {
         // Pass 3: resolve struct fields.
         for statement in &program.statements {
             if let Statement::Struct {
-                name, fields, span, ..
+                name, generic_parameters, fields, span, ..
             } = statement
             {
                 let mut seen = HashSet::new();
@@ -4164,7 +4265,7 @@ impl TypeChecker {
                         });
                     }
 
-                    let field_type = self.convert_annotation(&field.type_name, field.span)?;
+                    let field_type = self.convert_annotation_with_generics(&field.type_name, generic_parameters, field.span)?;
 
                     resolved_fields.push((field.name.clone(), field_type));
                 }
@@ -4186,6 +4287,7 @@ impl TypeChecker {
         for statement in &program.statements {
             if let Statement::Enum {
                 name,
+                generic_parameters,
                 variants,
                 span,
             } = statement
@@ -4203,7 +4305,7 @@ impl TypeChecker {
                     let mut resolved_fields = Vec::new();
 
                     for field_type_name in &variant.fields {
-                        resolved_fields.push(self.convert_annotation(field_type_name, variant.span)?);
+                        resolved_fields.push(self.convert_annotation_with_generics(field_type_name, generic_parameters, variant.span)?);
                     }
 
                     resolved_variants.insert(
@@ -4740,6 +4842,7 @@ mod hir_nominal_identity_tests {
         let program = Program {
             statements: vec![Statement::Struct {
                 name: "models_Point".into(),
+                generic_parameters: vec![],
                 fields: Vec::new(),
                 derives: Vec::new(),
                 span: Span::default(),
@@ -4831,6 +4934,7 @@ mod hir_nominal_identity_tests {
         checker.environment.enums.insert(
             "Choice".into(),
             EnumDefinition {
+                generic_parameters: Vec::new(),
                 variants: HashMap::from([
                     (
                         "Some".into(),
@@ -4959,6 +5063,61 @@ mod foreign_declaration_typecheck_tests {
     use super::*;
     use crate::lexer::{BlockMode, Lexer};
     use crate::parser::Parser;
+
+    #[test]
+    fn generic_struct_and_enum_declarations_retain_type_parameters() {
+        let source = "struct Box<T>:\n    value: T\nenum Maybe<T>:\n    Some(T)\n    Nothing\nmain:\n    print(1)\n";
+        let mut lexer = Lexer::new(source, BlockMode::Unknown);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().expect("source should parse");
+
+        let mut checker = TypeChecker::new();
+        checker.check(&program).expect("generic declarations should type-check");
+
+        let structure = checker.environment.structs.get("Box").unwrap();
+        assert_eq!(structure.generic_parameters, vec!["T"]);
+        assert_eq!(structure.fields, vec![("value".into(), Type::Generic("T".into()))]);
+
+        let enumeration = checker.environment.enums.get("Maybe").unwrap();
+        assert_eq!(enumeration.generic_parameters, vec!["T"]);
+        assert_eq!(enumeration.variants["Some"].fields, vec![Type::Generic("T".into())]);
+    }
+
+    #[test]
+    fn user_defined_generic_applications_preserve_arguments_and_validate_arity() {
+        let source = "struct Box<T>:\n    value: T\nenum Either<T, E>:\n    Left(T)\n    Right(E)\nstruct Marker:\n    marker: num\nmain:\n    print(1)\n";
+        let mut lexer = Lexer::new(source, BlockMode::Unknown);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().expect("source should parse");
+        let mut checker = TypeChecker::new();
+        checker.check(&program).expect("generic declarations should type-check");
+
+        let span = Span::default();
+        let box_num = checker.convert_type_spelling("Box<num>", &[], false, span).unwrap();
+        assert_eq!(box_num, Type::Applied(
+            Box::new(Type::Struct("Box".into())),
+            vec![Type::Num],
+        ));
+        let nested = checker.convert_type_spelling("Either<Box<string>, num[]>", &[], false, span).unwrap();
+        assert_eq!(nested.name(), "Either<Box<string>, num[]>");
+        let box_string = checker.convert_type_spelling("Box<string>", &[], false, span).unwrap();
+        assert!(!checker.types_compatible(&box_num, &box_string));
+        assert!(checker.types_compatible(&box_num, &Type::Struct("Box".into())));
+        let substituted = checker.substitute_generic_type(
+            &checker.convert_type_spelling("Either<T, Box<T>>", &["T".into()], false, span).unwrap(),
+            &HashMap::from([("T".to_string(), Type::Num)]),
+        );
+        assert_eq!(substituted.name(), "Either<num, Box<num>>");
+
+        let wrong_arity = checker.convert_type_spelling("Either<num>", &[], false, span);
+        assert!(wrong_arity.is_err());
+        let missing_arguments = checker.convert_type_spelling("Box", &[], false, span);
+        assert!(missing_arguments.is_err());
+        let unexpected_arguments = checker.convert_type_spelling("Marker<num>", &[], false, span);
+        assert!(unexpected_arguments.is_err());
+    }
 
     #[test]
     fn registers_a_valid_c_foreign_signature() {

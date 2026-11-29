@@ -14,6 +14,8 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     Struct(String),
     Enum(String),
+    /// A user-defined nominal type with concrete type arguments.
+    Applied(Box<Type>, Vec<Type>),
     Generic(String),
     File,
     TcpStream,
@@ -26,10 +28,12 @@ pub enum Type {
 
 #[derive(Debug, Clone)]
 pub struct StructDefinition {
+    pub generic_parameters: Vec<String>,
     pub fields: Vec<(String, Type)>,
 }
 #[derive(Debug, Clone)]
 pub struct EnumDefinition {
+    pub generic_parameters: Vec<String>,
     pub variants: HashMap<String, EnumVariantDefinition>,
 }
 #[derive(Debug, Clone)]
@@ -55,6 +59,11 @@ impl Type {
             Type::Result(o, e) => format!("Result<{}, {}>", o.name(), e.name()),
             Type::Struct(n) => n.clone(),
             Type::Enum(n) => n.clone(),
+            Type::Applied(constructor, arguments) => format!(
+                "{}<{}>",
+                constructor.name(),
+                arguments.iter().map(Type::name).collect::<Vec<_>>().join(", ")
+            ),
             Type::Generic(n) => n.clone(),
             Type::File => "File".into(),
             Type::TcpStream => "TcpStream".into(),

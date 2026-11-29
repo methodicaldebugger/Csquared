@@ -44,9 +44,6 @@ pub struct Parser {
     loop_depth: usize,
     /// Additional declarations produced by a single `extern` block.
     pending_statements: Vec<Statement>,
-    /// Type parameters of the struct, enum or impl being parsed. Their bare uses are currently
-    /// lowered to `unknown` for compatibility, while nested type applications are preserved.
-    erased_type_parameters: Vec<String>,
     /// Anonymous function bodies are hoisted, while closure expressions retain capture metadata.
     hoisted_functions: Vec<Statement>,
     lambda_counter: usize,
@@ -126,7 +123,6 @@ impl Parser {
             function_depth: 0,
             loop_depth: 0,
             pending_statements: Vec::new(),
-            erased_type_parameters: Vec::new(),
             hoisted_functions: Vec::new(),
             lambda_counter: 0,
             try_counter: 0,
@@ -314,9 +310,7 @@ impl Parser {
     /// generic user types are implemented; the surrounding type tree is retained.
     fn parse_type(&mut self) -> Result<TypeAnnotation, ParseError> {
         let expression = self.parse_type_expr()?;
-        Ok(TypeAnnotation::new(
-            expression.erase_generics(&self.erased_type_parameters),
-        ))
+        Ok(TypeAnnotation::new(expression))
     }
 
     /// Parse an optional `<T, U>` list of type parameters after a struct, enum or impl type
@@ -1491,8 +1485,6 @@ impl Parser {
         // Struct field delimiters are part of the type declaration syntax, not
         // the file's executable block style. A module may therefore use
         // `struct Point { ... }` alongside indentation-style function bodies.
-        let outer_type_parameters =
-            std::mem::replace(&mut self.erased_type_parameters, type_parameters);
         let fields = match style {
             BlockStyle::Indentation => {
                 self.skip_newlines();
@@ -1503,10 +1495,10 @@ impl Parser {
 
             BlockStyle::Unknown => unreachable!(),
         };
-        self.erased_type_parameters = outer_type_parameters;
 
         Ok(Statement::Struct {
             name,
+            generic_parameters: type_parameters,
             fields,
             derives: Vec::new(),
             span: self.span_from(start),
@@ -1656,8 +1648,6 @@ impl Parser {
 
         // Enum variant delimiters are likewise independent of executable block
         // style (see parse_struct).
-        let outer_type_parameters =
-            std::mem::replace(&mut self.erased_type_parameters, type_parameters);
         let variants = match style {
             BlockStyle::Indentation => {
                 self.skip_newlines();
@@ -1668,10 +1658,10 @@ impl Parser {
 
             BlockStyle::Unknown => unreachable!(),
         };
-        self.erased_type_parameters = outer_type_parameters;
 
         Ok(Statement::Enum {
             name,
+            generic_parameters: type_parameters,
             variants,
             span: self.span_from(start),
         })
@@ -2848,8 +2838,8 @@ impl Parser {
         let first_name =
             self.parse_qualified_identifier("Expected type or trait name after 'impl'")?;
 
-        // `impl Stack<T>:` / `impl Trait for Stack<T>:` declare the type parameters used by
-        // the methods; they are erased like the type's own (see `parse_type_parameter_list`).
+        // `impl Stack<T>:` / `impl Trait for Stack<T>:` declare type parameters
+        // shared by the methods in this implementation block.
         let mut type_parameters = self.parse_type_parameter_list()?;
         let (trait_name, type_name) = if self.consume(&Token::For) {
             let type_name = self.parse_qualified_identifier("Expected type name after 'for'")?;
@@ -2874,9 +2864,7 @@ impl Parser {
 
         self.use_block_style(style)?;
 
-        let outer_type_parameters =
-            std::mem::replace(&mut self.erased_type_parameters, type_parameters);
-        let methods = match style {
+        let mut methods = match style {
             BlockStyle::Indentation => {
                 self.skip_newlines();
                 self.parse_indentation_block()?
@@ -2886,7 +2874,19 @@ impl Parser {
 
             BlockStyle::Unknown => unreachable!(),
         };
-        self.erased_type_parameters = outer_type_parameters;
+
+        // Impl-level parameters are in scope in every method signature and body.
+        // The AST currently stores generic parameters on functions, so merge the
+        // impl parameters into each method's generic scope at this boundary.
+        for method in &mut methods {
+            if let Statement::Function { generic_parameters, .. } = method {
+                for parameter in &type_parameters {
+                    if !generic_parameters.contains(parameter) {
+                        generic_parameters.push(parameter.clone());
+                    }
+                }
+            }
+        }
 
         Ok(Statement::Impl {
             trait_name,

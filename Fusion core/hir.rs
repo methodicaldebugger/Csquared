@@ -448,6 +448,7 @@ pub enum HirStatement {
     Struct {
         identity: Option<HirDefinitionId>,
         name: String,
+        generic_parameters: Vec<String>,
         fields: Vec<HirStructField>,
         derives: Vec<String>,
         span: Span,
@@ -456,6 +457,7 @@ pub enum HirStatement {
     Enum {
         identity: Option<HirDefinitionId>,
         name: String,
+        generic_parameters: Vec<String>,
         variants: Vec<HirEnumVariant>,
         span: Span,
     },

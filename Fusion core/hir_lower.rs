@@ -346,12 +346,14 @@ impl HirLowerer {
             }
             Statement::Struct {
                 name,
+                generic_parameters,
                 fields,
                 derives,
                 span,
             } => Ok(HirStatement::Struct {
                 identity: self.identity(name, HirDefinitionKind::Struct),
                 name: name.clone(),
+                generic_parameters: generic_parameters.clone(),
                 fields: fields
                     .iter()
                     .map(|field| HirStructField {
@@ -373,11 +375,13 @@ impl HirLowerer {
             }),
             Statement::Enum {
                 name,
+                generic_parameters,
                 variants,
                 span,
             } => Ok(HirStatement::Enum {
                 identity: self.identity(name, HirDefinitionKind::Enum),
                 name: name.clone(),
+                generic_parameters: generic_parameters.clone(),
                 variants: variants
                     .iter()
                     .map(|variant| HirEnumVariant {
@@ -867,6 +871,7 @@ mod tests {
             span,
         };
         let structure = Statement::Struct {
+            generic_parameters: vec![],
             name: "Point".into(),
             fields: vec![StructField {
                 name: "x".into(),
@@ -898,6 +903,7 @@ mod tests {
             span,
         };
         let enumeration = Statement::Enum {
+            generic_parameters: vec![],
             name: "Choice".into(),
             variants: vec![EnumVariant {
                 name: "Ready".into(),
@@ -1120,6 +1126,7 @@ mod tests {
     fn project_lowering_resolves_calls_and_checks_nominal_signatures() {
         let span = Span::new(10, 20);
         let point = Statement::Struct {
+            generic_parameters: vec![],
             name: "Point".into(),
             fields: vec![StructField {
                 name: "x".into(),
@@ -1212,6 +1219,7 @@ mod tests {
     fn project_lowering_rejects_known_nominal_argument_mismatch() {
         let span = Span::new(0, 1);
         let make_struct = |name: &str| Statement::Struct {
+            generic_parameters: vec![],
             name: name.into(),
             fields: vec![],
             derives: vec![],
@@ -1278,6 +1286,7 @@ mod tests {
     fn project_lowering_resolves_nominal_method_calls_to_method_ids() {
         let span = Span::new(3, 8);
         let point = Statement::Struct {
+            generic_parameters: vec![],
             name: "Point".into(),
             fields: vec![],
             derives: vec![],
