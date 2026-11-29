@@ -559,12 +559,14 @@ impl TypeChecker {
     ///
     /// All type spellings go through `TypeExpr`, so there is exactly one place that knows the
     /// type grammar and exactly one place (`convert_type_expr`) that gives it meaning.
+    #[cfg(test)]
     fn convert_type(&self, name: &str, span: Span) -> Result<Type, FusionError> {
         self.convert_type_spelling(name, &[], false, span)
     }
 
     /// Like `convert_type`, additionally resolving the enclosing declaration's generic
     /// parameters and `Self` (the latter stays unchecked, as before).
+    #[cfg(test)]
     fn convert_type_with_generics(
         &self,
         name: &str,
@@ -574,6 +576,7 @@ impl TypeChecker {
         self.convert_type_spelling(name, generic_parameters, true, span)
     }
 
+    #[cfg(test)]
     fn convert_type_spelling(
         &self,
         name: &str,
@@ -2577,15 +2580,6 @@ impl TypeChecker {
                     }
                     check_callback(self, &arguments[0])?;
                     Ok(Type::Option(inner))
-                }
-                "count" => {
-                    if !arguments.is_empty() {
-                        return Err(FusionError::Syntax {
-                            message: "count expects no arguments".into(),
-                            span,
-                        });
-                    }
-                    Ok(Type::Num)
                 }
                 "take" | "skip" => {
                     if arguments.len() != 1 {

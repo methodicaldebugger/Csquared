@@ -473,7 +473,7 @@ pub fn load_project_with_package_roots(
             }
         })
         .collect();
-    let mut program = Program {
+    let program = Program {
         statements: loader.statements,
         span,
         modules: module_info,
@@ -1231,34 +1231,6 @@ fn find_exported_type_provider<'a>(
     None
 }
 
-fn rewrite_type_spelling(value: &mut String, names: &HashMap<String, String>) {
-    if let Some(replacement) = names.get(value) {
-        *value = replacement.clone();
-        return;
-    }
-    // Preserve generic/container syntax while replacing complete type-name
-    // tokens (including dotted module aliases) inside e.g. `Array<Point>`.
-    let mut output = String::with_capacity(value.len());
-    let chars: Vec<char> = value.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
-            {
-                i += 1;
-            }
-            let token: String = chars[start..i].iter().collect();
-            output.push_str(names.get(&token).map(String::as_str).unwrap_or(&token));
-        } else {
-            output.push(chars[i]);
-            i += 1;
-        }
-    }
-    *value = output;
-}
-
 fn rewrite_type_annotation(value: &mut crate::ast::TypeAnnotation, names: &HashMap<String, String>) {
     value.rewrite_names(names);
 }
@@ -1879,8 +1851,7 @@ fn rewrite_expression_module_calls(
         | E::Float { .. }
         | E::Boolean { .. }
         | E::String { .. }
-        | E::Identifier { .. }
-        | E::Closure { .. } => {}
+        | E::Identifier { .. } => {}
     }
     if let Some(replacement) = replacement {
         *expression = replacement;

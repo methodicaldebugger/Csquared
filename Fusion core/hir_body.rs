@@ -1066,7 +1066,7 @@ mod tests {
     fn annotates_tuple_expression_shapes() {
         let expression =
             HirExpression::Tuple(vec![HirExpression::Number(1), HirExpression::Boolean(true)]);
-        let mut builder = BodyBuilder {
+        let builder = BodyBuilder {
             module: "app",
             resolved_locals: &[],
             resolved_calls: &[],

@@ -1389,7 +1389,7 @@ entry:
         parameter_types: &[crate::hir::HirType],
         return_type: &crate::hir::HirType,
     ) -> Result<String, FusionError> {
-        use crate::hir::{HirExpression as E, HirStatement as S, HirTerminator as T};
+        use crate::hir::{HirStatement as S, HirTerminator as T};
         let return_type = hir_scalar_llvm_type(return_type)
             .ok_or_else(|| self.unsupported("unsupported HIR function return type"))?;
         let parameter_types: Vec<LlType> = parameter_types
@@ -3129,7 +3129,6 @@ entry:
                     self.array_types = arrays;
                 }
             }
-            _ => return Err(self.unsupported("unsupported pattern kind in LLVM match lowering")),
         }
         Ok(())
     }

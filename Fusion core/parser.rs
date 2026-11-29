@@ -3829,7 +3829,7 @@ impl Parser {
             span: Span::new(program_start, program_end),
             modules: Vec::new(),
         };
-        let mut expanded = crate::trait_defaults::expand_trait_defaults(
+        let expanded = crate::trait_defaults::expand_trait_defaults(
             crate::derive_expansion::expand_derives(program),
         );
         Ok(expanded)
