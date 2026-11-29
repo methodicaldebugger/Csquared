@@ -53,6 +53,10 @@ pub struct TypeEnvironment {
     pub structs_by_id: HashMap<crate::hir::HirDefinitionId, StructDefinition>,
     pub enums_by_id: HashMap<crate::hir::HirDefinitionId, EnumDefinition>,
     pub methods: HashMap<(String, String), FunctionType>,
+    /// Generic parameter names from each impl target, keyed by receiver symbol and method.
+    /// This preserves renamed impl parameters (for example `impl Stack<Item>`) so
+    /// they can be mapped to the receiver's concrete type arguments at call sites.
+    pub method_impl_generic_parameters: HashMap<(String, String), Vec<String>>,
     /// Project method signatures keyed by the receiver's stable declaration ID.
     /// The string-keyed map above remains a compatibility path for standalone programs.
     pub methods_by_id: HashMap<(crate::hir::HirDefinitionId, String), FunctionType>,
@@ -232,6 +236,7 @@ impl TypeChecker {
                 structs_by_id: HashMap::new(),
                 enums_by_id: HashMap::new(),
                 methods: HashMap::new(),
+                method_impl_generic_parameters: HashMap::new(),
                 methods_by_id: HashMap::new(),
                 method_definition_ids: HashMap::new(),
                 traits: HashMap::new(),
@@ -798,9 +803,11 @@ impl TypeChecker {
             },
             _ => return None,
         };
-        let parameters = self.environment.structs.get(name)
+        // Resolve through the identity-aware accessors so project declarations use
+        // the same authoritative registry as field and method lookup.
+        let parameters = self.struct_definition(name)
             .map(|definition| definition.generic_parameters.as_slice())
-            .or_else(|| self.environment.enums.get(name).map(|definition| definition.generic_parameters.as_slice()))?;
+            .or_else(|| self.enum_definition(name).map(|definition| definition.generic_parameters.as_slice()))?;
         if !arguments.is_empty() && arguments.len() != parameters.len() {
             return None;
         }
@@ -820,6 +827,17 @@ impl TypeChecker {
             Type::Array(inner) => {
                 Type::Array(Box::new(self.substitute_generic_type(inner, substitutions)))
             }
+
+            // Tuple members can themselves contain generic parameters. Keep
+            // substitution recursive here just as it is for arrays and nominal
+            // applications; otherwise a field like `(T, Option<T>)` leaks `T`
+            // into property access and method argument checking.
+            Type::Tuple(items) => Type::Tuple(
+                items
+                    .iter()
+                    .map(|item| self.substitute_generic_type(item, substitutions))
+                    .collect(),
+            ),
 
             Type::Iterator(inner) => {
                 Type::Iterator(Box::new(self.substitute_generic_type(inner, substitutions)))
@@ -1042,7 +1060,7 @@ impl TypeChecker {
                 }),
             };
         };
-        let definition = self.environment.structs.get(&name)
+        let definition = self.struct_definition(&name)
             .ok_or_else(|| FusionError::Syntax {
                 message: format!("Unknown struct '{}'", name), span,
             })?;
@@ -1911,6 +1929,15 @@ impl TypeChecker {
         found: &Type,
         substitutions: &mut HashMap<String, Type>,
     ) -> bool {
+        // Unknown is an absence of type information, not a concrete generic
+        // argument. In composite values such as `(T, Option<T>)`, inference may
+        // learn `T = num` from the first tuple member while `Some(...)` still has
+        // `Option<unknown>` at the second. The unknown member must not overwrite
+        // or contradict the concrete substitution already learned.
+        if matches!(expected, Type::Unknown) || matches!(found, Type::Unknown) {
+            return true;
+        }
+
         match expected {
             Type::Generic(name) => match substitutions.get(name) {
                 Some(existing) => existing == found,
@@ -2228,25 +2255,18 @@ impl TypeChecker {
         span: Span,
     ) -> Result<Type, FusionError> {
         let inferred_object_type = self.infer_expression(object)?;
-        let (object_type, receiver_substitutions) = match inferred_object_type {
-            Type::Applied(constructor, arguments) => match constructor.as_ref() {
-                Type::Struct(name) => {
-                    let parameters = self.struct_definition(name).map(|d| d.generic_parameters.clone()).unwrap_or_default();
-                    (Type::Struct(name.clone()), parameters.into_iter().zip(arguments).collect())
-                }
-                _ => (*constructor, HashMap::new()),
-            },
-            other => (other, HashMap::new()),
+        // Resolve applied struct *and enum* receivers through the same nominal
+        // metadata path used by property access. Keep the applied receiver type
+        // intact for the self-parameter check below; only the dispatch key is
+        // reduced to its nominal constructor.
+        let object_type = match &inferred_object_type {
+            Type::Applied(constructor, _) => constructor.as_ref().clone(),
+            other => other.clone(),
         };
-        if !generic_arguments.is_empty() {
-            return Err(FusionError::Syntax {
-                message: format!(
-                    "Method '{}' does not currently support explicit generic arguments",
-                    method
-                ),
-                span,
-            });
-        }
+        let receiver_substitutions = self
+            .nominal_type_and_substitutions(&inferred_object_type)
+            .map(|(_, substitutions)| substitutions)
+            .unwrap_or_default();
         let check_callback = |checker: &mut Self, expr: &Expression| -> Result<(), FusionError> {
             match expr {
                 Expression::Identifier { name, .. }
@@ -2812,31 +2832,106 @@ impl TypeChecker {
                     span,
                 }),
             },
-            Type::Struct(type_name) => {
+            Type::Struct(type_name) | Type::Enum(type_name) => {
                 let signature = self.method_signature(&type_name, method).cloned().ok_or_else(|| FusionError::Syntax {
                     message: format!("Unknown method '{}' for type '{}'", method, type_name), span,
                 })?;
                 if signature.parameters.len() != arguments.len() + 1 {
                     return Err(FusionError::Syntax { message: format!("Method '{}.{}' expects {} explicit arguments", type_name, method, signature.parameters.len().saturating_sub(1)), span });
                 }
-                let receiver_type = if receiver_substitutions.is_empty() { Type::Struct(type_name.clone()) } else {
-                    let args = self.struct_definition(&type_name).map(|d| d.generic_parameters.iter().map(|p| receiver_substitutions.get(p).cloned().unwrap_or(Type::Unknown)).collect()).unwrap_or_default();
-                    Type::Applied(Box::new(Type::Struct(type_name.clone())), args)
-                };
+
+                // Impl-level parameters are appended to each method's generic
+                // parameter list by the parser. The receiver declaration tells
+                // us which names belong to the impl; any remaining names are
+                // method-level generics and can be inferred from call arguments.
+                let receiver_parameters = self
+                    .struct_definition(&type_name)
+                    .map(|definition| definition.generic_parameters.clone())
+                    .or_else(|| self.enum_definition(&type_name).map(|definition| definition.generic_parameters.clone()))
+                    .unwrap_or_default();
+                let impl_parameters = self
+                    .environment
+                    .method_impl_generic_parameters
+                    .get(&(type_name.clone(), method.to_string()))
+                    .cloned()
+                    .unwrap_or_else(|| receiver_parameters.clone());
+                let method_parameters: Vec<String> = signature
+                    .generic_parameters
+                    .iter()
+                    .filter(|parameter| !impl_parameters.contains(parameter))
+                    .cloned()
+                    .collect();
+                // The impl may rename receiver parameters: `impl Stack<Item>`
+                // specializes `Stack<T>` by binding Item to the concrete T.
+                let mut substitutions = HashMap::new();
+                for (declared_parameter, impl_parameter) in
+                    receiver_parameters.iter().zip(impl_parameters.iter())
+                {
+                    if let Some(concrete) = receiver_substitutions.get(declared_parameter) {
+                        substitutions.insert(impl_parameter.clone(), concrete.clone());
+                    }
+                }
+
+                if !generic_arguments.is_empty() {
+                    if generic_arguments.len() != method_parameters.len() {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Method '{}.{}' expects {} explicit generic arguments, found {}",
+                                type_name, method, method_parameters.len(), generic_arguments.len()
+                            ),
+                            span,
+                        });
+                    }
+                    let visible_generics = self.current_generic_parameters.clone();
+                    for (parameter, argument) in method_parameters.iter().zip(generic_arguments) {
+                        let resolved = self.convert_annotation_with_generics(
+                            argument,
+                            &visible_generics,
+                            span,
+                        )?;
+                        substitutions.insert(parameter.clone(), resolved);
+                    }
+                }
+
+                let receiver_type = inferred_object_type.clone();
                 if let Some(first) = signature.parameters.first() {
-                    let specialized = self.substitute_generic_type(first, &receiver_substitutions);
-                    if !self.types_compatible(&specialized, &receiver_type) && !matches!(specialized, Type::Unknown | Type::Generic(_)) {
+                    let specialized = self.substitute_generic_type(first, &substitutions);
+                    if !self.types_compatible(&specialized, &receiver_type)
+                        && !matches!(specialized, Type::Unknown | Type::Generic(_))
+                    {
                         return Err(self.type_mismatch(specialized.name(), receiver_type.name(), span));
                     }
                 }
+
                 for (parameter, argument) in signature.parameters.iter().skip(1).zip(arguments) {
-                    let expected = self.substitute_generic_type(parameter, &receiver_substitutions);
+                    let expected = self.substitute_generic_type(parameter, &substitutions);
                     let found = self.infer_expression(argument)?;
-                    if !self.types_compatible(&expected, &found) {
+                    // Infer method-level generic parameters recursively through
+                    // arrays, tuples, functions and applied nominal types. Impl
+                    // parameters are already bound by the receiver and therefore
+                    // must agree with that binding rather than being rebound.
+                    if !Self::unify_function_value_type(&expected, &found, &mut substitutions) {
                         return Err(self.type_mismatch(expected.name(), found.name(), argument.span()));
                     }
+                    let specialized = self.substitute_generic_type(parameter, &substitutions);
+                    if !self.types_compatible(&specialized, &found) {
+                        return Err(self.type_mismatch(specialized.name(), found.name(), argument.span()));
+                    }
                 }
-                Ok(self.substitute_generic_type(&signature.return_type, &receiver_substitutions))
+
+                for parameter in &method_parameters {
+                    if !substitutions.contains_key(parameter) {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Cannot infer generic type argument '{}' for method '{}.{}'; provide it explicitly",
+                                parameter, type_name, method
+                            ),
+                            span,
+                        });
+                    }
+                }
+
+                Ok(self.substitute_generic_type(&signature.return_type, &substitutions))
             }
             Type::Unknown => Ok(Type::Unknown),
             other => Err(FusionError::Syntax {
@@ -3993,6 +4088,7 @@ impl TypeChecker {
     fn check_impl(
         &mut self,
         trait_name: Option<&String>,
+        impl_generic_parameters: &[String],
         type_name: &str,
         methods: &[Statement],
         span: Span,
@@ -4002,6 +4098,32 @@ impl TypeChecker {
                 message: format!("Cannot implement methods for unknown type '{}'", type_name),
                 span,
             });
+        }
+
+        let receiver_generic_parameters = self
+            .struct_definition(type_name)
+            .map(|definition| definition.generic_parameters.clone())
+            .or_else(|| self.enum_definition(type_name).map(|definition| definition.generic_parameters.clone()))
+            .unwrap_or_default();
+        if receiver_generic_parameters.len() != impl_generic_parameters.len() {
+            return Err(FusionError::Syntax {
+                message: format!(
+                    "Impl for '{}' requires {} generic parameters, found {}",
+                    type_name,
+                    receiver_generic_parameters.len(),
+                    impl_generic_parameters.len()
+                ),
+                span,
+            });
+        }
+        let mut seen_impl_parameters = HashSet::new();
+        for parameter in impl_generic_parameters {
+            if !seen_impl_parameters.insert(parameter) {
+                return Err(FusionError::Syntax {
+                    message: format!("Duplicate impl generic parameter '{}'", parameter),
+                    span,
+                });
+            }
         }
 
         if let Some(trait_name) = trait_name {
@@ -4067,6 +4189,7 @@ impl TypeChecker {
                     self.environment
                         .methods
                         .insert((type_name.to_string(), name.clone()), signature.clone());
+                    let mut is_selected_for_dispatch = true;
                     if let Some(receiver_id) =
                         self.environment.nominal_type_ids.get(type_name).cloned()
                     {
@@ -4082,14 +4205,20 @@ impl TypeChecker {
                                 .get(trait_symbol)
                                 .map(|id| format!("{}::{}", id.module, id.name)),
                         };
-                        let is_selected = preferred
+                        is_selected_for_dispatch = preferred
                             .map(|id| id.scope.first().cloned() == current_scope)
                             .unwrap_or(true);
-                        if is_selected {
+                        if is_selected_for_dispatch {
                             self.environment
                                 .methods_by_id
                                 .insert((receiver_id, name.clone()), signature);
                         }
+                    }
+                    if is_selected_for_dispatch {
+                        self.environment.method_impl_generic_parameters.insert(
+                            (type_name.to_string(), name.clone()),
+                            impl_generic_parameters.to_vec(),
+                        );
                     }
                     self.check_function_body(
                         name,
@@ -4625,11 +4754,18 @@ impl TypeChecker {
 
                 Statement::Impl {
                     trait_name,
+                    generic_parameters,
                     type_name,
                     methods,
                     span,
                 } => {
-                    self.check_impl(trait_name.as_ref(), type_name, methods, *span)?;
+                    self.check_impl(
+                        trait_name.as_ref(),
+                        generic_parameters,
+                        type_name,
+                        methods,
+                        *span,
+                    )?;
                 }
 
                 Statement::Struct { .. } | Statement::Enum { .. } | Statement::Import { .. } => {}

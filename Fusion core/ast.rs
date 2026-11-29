@@ -271,6 +271,9 @@ pub enum Statement {
 
     Impl {
         trait_name: Option<String>,
+        /// Type parameters introduced by this impl target, in target argument order.
+        /// These are distinct from method-level generic parameters.
+        generic_parameters: Vec<String>,
         type_name: TypeAnnotation,
         methods: Vec<Statement>,
         span: Span,

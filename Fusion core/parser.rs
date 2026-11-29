@@ -2838,16 +2838,21 @@ impl Parser {
         let first_name =
             self.parse_qualified_identifier("Expected type or trait name after 'impl'")?;
 
-        // `impl Stack<T>:` / `impl Trait for Stack<T>:` declare type parameters
-        // shared by the methods in this implementation block.
-        let mut type_parameters = self.parse_type_parameter_list()?;
-        let (trait_name, type_name) = if self.consume(&Token::For) {
-            let type_name = self.parse_qualified_identifier("Expected type name after 'for'")?;
-            type_parameters.extend(self.parse_type_parameter_list()?);
-            (Some(first_name), type_name)
-        } else {
-            (None, first_name)
-        };
+        // `impl Stack<T>:` / `impl Trait for Stack<T>:` declare target
+        // parameters shared by the methods in this implementation block. Keep
+        // target parameters separate from any future trait-level parameters so
+        // receiver specialization always follows the target's argument order.
+        let first_parameters = self.parse_type_parameter_list()?;
+        let (trait_name, type_name, impl_generic_parameters, method_scope_parameters) =
+            if self.consume(&Token::For) {
+                let type_name = self.parse_qualified_identifier("Expected type name after 'for'")?;
+                let target_parameters = self.parse_type_parameter_list()?;
+                let mut method_parameters = first_parameters.clone();
+                method_parameters.extend(target_parameters.iter().cloned());
+                (Some(first_name), type_name, target_parameters, method_parameters)
+            } else {
+                (None, first_name, first_parameters.clone(), first_parameters.clone())
+            };
 
         let style = match self.current() {
             Token::Colon => {
@@ -2875,12 +2880,13 @@ impl Parser {
             BlockStyle::Unknown => unreachable!(),
         };
 
-        // Impl-level parameters are in scope in every method signature and body.
-        // The AST currently stores generic parameters on functions, so merge the
-        // impl parameters into each method's generic scope at this boundary.
+        // Parameters from both sides of `impl Trait<T> for Target<U>` are in
+        // scope in each method. For a plain `impl Target<T>`, this is simply the
+        // target parameter list. Preserve method-level parameters and append only
+        // the enclosing impl parameters.
         for method in &mut methods {
             if let Statement::Function { generic_parameters, .. } = method {
-                for parameter in &type_parameters {
+                for parameter in &method_scope_parameters {
                     if !generic_parameters.contains(parameter) {
                         generic_parameters.push(parameter.clone());
                     }
@@ -2890,6 +2896,7 @@ impl Parser {
 
         Ok(Statement::Impl {
             trait_name,
+            generic_parameters: impl_generic_parameters,
             type_name: type_name.into(),
             methods,
             span: self.span_from(start),
@@ -3703,6 +3710,14 @@ impl Parser {
                     };
 
                     let start = expression.span().start;
+                    // Explicit method type arguments use the same structured type
+                    // parser as named function calls, including primitive types such
+                    // as `string` and nested applications such as `Option<num>`.
+                    let generic_arguments = if self.looks_like_generic_call() {
+                        self.parse_generic_arguments()?
+                    } else {
+                        Vec::new()
+                    };
 
                     if self.current() == &Token::LeftParen {
                         let arguments = self.parse_arguments()?;
@@ -3712,7 +3727,7 @@ impl Parser {
                             object: Box::new(expression),
                             method: name,
                             arguments,
-                            generic_arguments: Vec::new(),
+                            generic_arguments,
                             span: Span::new(start, end),
                         };
                     } else {

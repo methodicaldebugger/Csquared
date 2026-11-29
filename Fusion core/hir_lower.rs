@@ -440,6 +440,7 @@ impl HirLowerer {
             }
             Statement::Impl {
                 trait_name,
+                generic_parameters,
                 type_name,
                 methods,
                 span,
@@ -492,6 +493,7 @@ impl HirLowerer {
                 }
                 Ok(HirStatement::Impl {
                     trait_name: trait_name.clone(),
+                    generic_parameters: generic_parameters.clone(),
                     type_name: HirTypeAnnotation::from(type_name.clone()),
                     methods: lowered_methods,
                     span: *span,
@@ -898,6 +900,7 @@ mod tests {
         };
         let implementation = Statement::Impl {
             trait_name: None,
+            generic_parameters: vec![],
             type_name: "Point".into(),
             methods: vec![method],
             span,
@@ -1310,6 +1313,7 @@ mod tests {
         };
         let implementation = Statement::Impl {
             trait_name: None,
+            generic_parameters: vec![],
             type_name: "Point".into(),
             methods: vec![method],
             span,

@@ -5696,6 +5696,7 @@ fn collect_resolved_calls_in_expression(
                         trait_name,
                         type_name,
                         methods,
+                        generic_parameters: impl_generic_parameters,
                         ..
                     } = statement
                     {
@@ -5745,6 +5746,7 @@ fn collect_resolved_calls_in_expression(
                                         parameters,
                                         return_type,
                                         is_async,
+                                        impl_generic_parameters,
                                     ));
                                     break;
                                 }
@@ -5755,7 +5757,7 @@ fn collect_resolved_calls_in_expression(
                         break;
                     }
                 }
-                let Some((generic_parameters, parameters, return_type, is_async)) = found else {
+                let Some((generic_parameters, parameters, return_type, is_async, impl_generic_parameters)) = found else {
                     return Err(format!(
                         "resolved method identity '{}::{}' has no declaration",
                         declaration.module, declaration.name
@@ -5779,14 +5781,21 @@ fn collect_resolved_calls_in_expression(
                         arguments.len()
                     ));
                 }
+                // Explicit generic arguments bind only the method's own generics;
+                // generics introduced by the `impl` header are bound by the receiver.
+                let method_generics: Vec<String> = generic_parameters
+                    .iter()
+                    .filter(|generic| !impl_generic_parameters.contains(generic))
+                    .cloned()
+                    .collect();
                 if !generic_arguments.is_empty()
-                    && generic_arguments.len() != generic_parameters.len()
+                    && generic_arguments.len() != method_generics.len()
                 {
                     return Err(format!(
                         "method '{}::{}' expects {} explicit generic arguments but received {}",
                         declaration.module,
                         declaration.name,
-                        generic_parameters.len(),
+                        method_generics.len(),
                         generic_arguments.len()
                     ));
                 }
@@ -5817,7 +5826,7 @@ fn collect_resolved_calls_in_expression(
                     }
                 }
                 let mut generic_bindings = HashMap::new();
-                for (generic, explicit) in generic_parameters.iter().zip(generic_arguments.iter()) {
+                for (generic, explicit) in method_generics.iter().zip(generic_arguments.iter()) {
                     generic_bindings.insert(
                         generic.clone(),
                         resolve_hir_explicit_generic_type_expr(project, module, explicit.expression())?,
@@ -6907,13 +6916,14 @@ fn infer_hir_structural_type_with_locals(
                 let impl_data = match statement {
                     Statement::Impl {
                         trait_name,
+                        generic_parameters: impl_generic_parameters,
                         type_name,
                         methods,
                         ..
-                    } => Some((trait_name, type_name, methods)),
+                    } => Some((trait_name, impl_generic_parameters, type_name, methods)),
                     _ => None,
                 };
-                let Some((trait_name, type_name, methods)) = impl_data else {
+                let Some((trait_name, impl_generic_parameters, type_name, methods)) = impl_data else {
                     continue;
                 };
                 if resolve_hir_type_name(project, &owner.name, type_name)?.as_ref()
@@ -6971,22 +6981,26 @@ fn infer_hir_structural_type_with_locals(
                     if user_parameters.len() != arguments.len() {
                         return Ok(T::Unknown);
                     }
+                    let method_generics: Vec<String> = generic_parameters
+                        .iter()
+                        .filter(|generic| !impl_generic_parameters.contains(generic))
+                        .cloned()
+                        .collect();
                     if !generic_arguments.is_empty()
-                        && generic_arguments.len() != generic_parameters.len()
+                        && generic_arguments.len() != method_generics.len()
                     {
                         return Err(format!(
                             "method '{}' expects {} explicit generic arguments but received {}",
                             method,
-                            generic_parameters.len(),
+                            method_generics.len(),
                             generic_arguments.len()
                         ));
                     }
                     let mut bindings = HashMap::new();
-                    let receiver_generics = hir_declared_generic_parameters(project, &receiver);
-                    for (generic, argument) in receiver_generics.iter().zip(receiver_arguments.iter()) {
+                    for (generic, argument) in impl_generic_parameters.iter().zip(receiver_arguments.iter()) {
                         bindings.insert(generic.clone(), argument.clone());
                     }
-                    for (generic, explicit) in generic_parameters.iter().zip(generic_arguments) {
+                    for (generic, explicit) in method_generics.iter().zip(generic_arguments) {
                         bindings.insert(
                             generic.clone(),
                             resolve_hir_explicit_generic_type_expr(project, module, explicit.expression())?,
@@ -7321,6 +7335,7 @@ fn infer_hir_method_call_return_type(
     for statement in &owner.statements {
         let Statement::Impl {
             trait_name,
+            generic_parameters: impl_generic_parameters,
             type_name,
             methods,
             ..
@@ -7381,18 +7396,27 @@ fn infer_hir_method_call_return_type(
             if user_parameters.len() != arguments.len() {
                 return Ok(crate::hir::HirType::Unknown);
             }
-            if !generic_arguments.is_empty() && generic_arguments.len() != generic_parameters.len()
+            let method_generics: Vec<String> = generic_parameters
+                .iter()
+                .filter(|generic| !impl_generic_parameters.contains(generic))
+                .cloned()
+                .collect();
+            if !generic_arguments.is_empty() && generic_arguments.len() != method_generics.len()
             {
                 return Err(format!(
                     "method '{}::{}' expects {} explicit generic arguments but received {}",
                     identity.module,
                     identity.name,
-                    generic_parameters.len(),
+                    method_generics.len(),
                     generic_arguments.len()
                 ));
             }
             let mut bindings = HashMap::new();
-            for (generic, explicit) in generic_parameters.iter().zip(generic_arguments.iter()) {
+            // This compatibility path only has nominal receiver identity, not
+            // concrete applied arguments. Leave impl parameters unbound so user
+            // arguments can still infer them when possible; the structural-local
+            // resolver performs exact receiver-based substitution.
+            for (generic, explicit) in method_generics.iter().zip(generic_arguments.iter()) {
                 bindings.insert(
                     generic.clone(),
                     resolve_hir_explicit_generic_type_expr(project, module, explicit.expression())?,

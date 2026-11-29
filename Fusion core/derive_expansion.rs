@@ -48,14 +48,24 @@ fn builtin_trait(name: &str, span: Span) -> Statement {
     }
 }
 
-fn generated_impl(trait_name: &str, type_name: &str, span: Span) -> Statement {
-    let self_param = parameter("self", type_name, span);
+fn generated_impl(
+    trait_name: &str,
+    type_name: &str,
+    generic_parameters: &[String],
+    span: Span,
+) -> Statement {
+    let applied_type = if generic_parameters.is_empty() {
+        type_name.to_string()
+    } else {
+        format!("{}<{}>", type_name, generic_parameters.join(", "))
+    };
+    let self_param = parameter("self", &applied_type, span);
     let self_expr = crate::ast::Expression::Identifier {
         name: "self".into(),
         span,
     };
     let (method_name, parameters, return_type, value) = match trait_name {
-        "Clone" => ("clone", vec![self_param], type_name.to_string(), self_expr),
+        "Clone" => ("clone", vec![self_param], applied_type.clone(), self_expr),
         "Debug" => (
             "debug",
             vec![self_param],
@@ -74,7 +84,7 @@ fn generated_impl(trait_name: &str, type_name: &str, span: Span) -> Statement {
             };
             (
                 "eq",
-                vec![self_param, parameter("other", type_name, span)],
+                vec![self_param, parameter("other", &applied_type, span)],
                 "bool".to_string(),
                 crate::ast::Expression::Call {
                     name: "__fusion_derive_eq".into(),
@@ -88,7 +98,7 @@ fn generated_impl(trait_name: &str, type_name: &str, span: Span) -> Statement {
     };
     let function = Statement::Function {
         name: method_name.into(),
-        generic_parameters: Vec::new(),
+        generic_parameters: generic_parameters.to_vec(),
         parameters,
         return_type: Some(return_type.into()),
         body: vec![Statement::Return {
@@ -102,6 +112,7 @@ fn generated_impl(trait_name: &str, type_name: &str, span: Span) -> Statement {
     };
     Statement::Impl {
         trait_name: Some(trait_name.to_string()),
+        generic_parameters: generic_parameters.to_vec(),
         type_name: type_name.into(),
         methods: vec![function],
         span,
@@ -132,6 +143,7 @@ pub fn expand_derives(mut program: Program) -> Program {
     for statement in &mut program.statements {
         if let Statement::Struct {
             name,
+            generic_parameters,
             derives,
             span: struct_span,
             ..
@@ -154,7 +166,12 @@ pub fn expand_derives(mut program: Program) -> Program {
                 {
                     generated_traits.push(builtin_trait(&trait_name, span));
                 }
-                generated_impls.push(generated_impl(&trait_name, name, *struct_span));
+                generated_impls.push(generated_impl(
+                    &trait_name,
+                    name,
+                    generic_parameters,
+                    *struct_span,
+                ));
             }
         }
     }

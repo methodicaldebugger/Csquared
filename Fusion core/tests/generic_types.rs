@@ -121,6 +121,83 @@ fn generic_types_survive_the_project_pipeline() {
     assert_eq!(run_as_project(STACK), vec!["2", "10"]);
 }
 
+
+const GENERIC_METHODS: &str = r#"struct Boxed<T>:
+    value: T
+
+impl Boxed<Item>:
+    fn echo<U>(self: Boxed<Item>, value: U) -> U:
+        return value
+
+    fn echo_array<U>(self: Boxed<Item>, value: U[]) -> U[]:
+        return value
+
+main:
+    b = Boxed(value: 7)
+    print(b.echo("inferred"))
+    print(b.echo<string>("explicit"))
+    print(b.echo_array(["nested"])[0])
+"#;
+
+const GENERIC_ENUM_METHODS: &str = r#"enum Maybe<T>:
+    Just(T)
+    Nothing
+
+impl Maybe<T>:
+    fn fallback(self: Maybe<T>, value: T) -> T:
+        match self:
+            Maybe::Just(item) => return item
+            Maybe::Nothing => return value
+
+main:
+    m = Maybe::Just(9)
+    print(m.fallback(2))
+    n = Maybe::Nothing
+    print(n.fallback(4))
+"#;
+
+#[test]
+fn generic_methods_infer_and_accept_explicit_method_type_arguments() {
+    assert_eq!(
+        run_single_file(GENERIC_METHODS),
+        vec!["inferred", "explicit", "nested"]
+    );
+    assert_eq!(
+        run_as_project(GENERIC_METHODS),
+        vec!["inferred", "explicit", "nested"]
+    );
+}
+
+#[test]
+fn generic_enum_impl_methods_specialize_applied_receiver_types() {
+    assert_eq!(
+        run_single_file(GENERIC_ENUM_METHODS),
+        vec!["9", "4"]
+    );
+    assert_eq!(
+        run_as_project(GENERIC_ENUM_METHODS),
+        vec!["9", "4"]
+    );
+}
+
+#[test]
+fn generic_method_type_parameters_must_be_consistent() {
+    let source = r#"struct Boxed<T>:
+    value: T
+
+impl Boxed<T>:
+    fn same<U>(self: Boxed<T>, first: U, second: U) -> U:
+        return first
+
+main:
+    b = Boxed(value: 1)
+    print(b.same(1, "wrong"))
+"#;
+    let error = fusion::compile_source(source)
+        .expect_err("one method generic parameter cannot have two concrete types");
+    assert!(error.contains("Type mismatch"), "{error}");
+}
+
 #[test]
 fn duplicate_type_parameters_are_rejected() {
     let error = fusion::compile_source("struct Bad<T, T>:\n    x: T\n\nmain:\n    print(1)\n")
@@ -186,4 +263,31 @@ main:
 ";
     let error = fusion::compile_source(source).expect_err("inconsistent enum payload types must be rejected");
     assert!(error.contains("Type mismatch"), "{error}");
+}
+
+
+#[test]
+fn generic_substitution_recurses_through_tuple_fields_and_enum_payloads() {
+    let source = "struct Packet<T>:
+    payload: (T, Option<T>)
+
+enum Envelope<T>:
+    Value((T, Option<T>))
+
+fn accept_packet(value: (num, Option<num>)):
+    return
+
+fn unpack(value: Envelope<num>) -> (num, Option<num>):
+    match value:
+        Envelope::Value(pair) => return pair
+
+main:
+    packet = Packet(payload: (42, Some(7)))
+    accept_packet(packet.payload)
+    envelope = Envelope::Value((10, Some(20)))
+    unpacked = unpack(envelope)
+    print(unpacked[0])
+";
+    assert_eq!(run_single_file(source), vec!["10"]);
+    assert_eq!(run_as_project(source), vec!["10"]);
 }

@@ -427,6 +427,7 @@ pub enum HirStatement {
 
     Impl {
         trait_name: Option<String>,
+        generic_parameters: Vec<String>,
         type_name: HirTypeAnnotation,
         methods: Vec<HirFunction>,
         span: Span,

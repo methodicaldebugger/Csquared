@@ -551,6 +551,51 @@ impl Interpreter {
     // Function handling
     // =========================================================================
 
+    fn type_expr_contains_generic_parameter(
+        expression: &crate::type_expr::TypeExpr,
+        generic_parameters: &[String],
+    ) -> bool {
+        use crate::type_expr::TypeExpr as X;
+
+        match expression {
+            X::Named { name, args } => {
+                (args.is_empty() && generic_parameters.iter().any(|generic| generic == name))
+                    || args.iter().any(|arg| {
+                        Self::type_expr_contains_generic_parameter(arg, generic_parameters)
+                    })
+            }
+            X::Array(inner) | X::Reference { inner, .. } => {
+                Self::type_expr_contains_generic_parameter(inner, generic_parameters)
+            }
+            X::Tuple(items) => items.iter().any(|item| {
+                Self::type_expr_contains_generic_parameter(item, generic_parameters)
+            }),
+            X::Function { params, ret } => {
+                params.iter().any(|param| {
+                    Self::type_expr_contains_generic_parameter(param, generic_parameters)
+                }) || Self::type_expr_contains_generic_parameter(ret, generic_parameters)
+            }
+            X::OpaquePointer => false,
+        }
+    }
+
+    /// Shared by parameter and return validation: true when the type annotation
+    /// is, or contains anywhere inside it, one of the in-scope generic parameters.
+    fn annotation_mentions_generic_parameter(
+        annotation: &str,
+        generic_parameters: &[String],
+    ) -> bool {
+        if generic_parameters.is_empty() {
+            return false;
+        }
+        match crate::type_expr::TypeExpr::parse(annotation) {
+            Ok(expression) => {
+                Self::type_expr_contains_generic_parameter(&expression, generic_parameters)
+            }
+            Err(_) => generic_parameters.iter().any(|name| name == annotation),
+        }
+    }
+
     fn check_parameter_type(
         &self,
         function_name: &str,
@@ -562,8 +607,9 @@ impl Interpreter {
             return;
         };
 
-        // Generic types are compile-time only.
-        if generic_parameters.iter().any(|name| name == expected.as_str()) {
+        // Generic types are compile-time only; skip runtime validation for any
+        // annotation that mentions a generic parameter (U, U[], (num, U), Option<U>).
+        if Self::annotation_mentions_generic_parameter(expected, generic_parameters) {
             return;
         }
 
@@ -3711,8 +3757,9 @@ impl Interpreter {
             return;
         };
 
-        // Generic return types are compile-time information.
-        if generic_parameters.iter().any(|name| name == expected.as_str()) {
+        // Generic return types are compile-time information. This covers nested
+        // uses such as `U[]`, `(num, U)` and `Option<U>`, not just bare `U`.
+        if Self::annotation_mentions_generic_parameter(expected, generic_parameters) {
             return;
         }
 
