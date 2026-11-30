@@ -67,12 +67,12 @@ impl HirLowerer {
                     let receiver_scope = crate::module_system::resolve_hir_type_name(
                         project,
                         &module.name,
-                        type_name,
+                        type_name.nominal_name().unwrap_or(type_name.as_str()),
                     )
                     .ok()
                     .flatten()
                     .map(|identity| format!("{}::{}", identity.module, identity.name))
-                    .unwrap_or_else(|| type_name.to_string());
+                    .unwrap_or_else(|| type_name.nominal_name().unwrap_or(type_name.as_str()).to_string());
                     let trait_scope = if let Some(trait_name) = trait_name {
                         let resolved = if let Some((qualifier, name)) = trait_name.split_once('.') {
                             crate::module_system::resolve_qualified_definition(
@@ -469,7 +469,7 @@ impl HirLowerer {
                         .unwrap_or_else(|| {
                             vec![
                                 trait_name.clone().unwrap_or_else(|| "inherent".into()),
-                                type_name.to_string(),
+                                type_name.nominal_name().unwrap_or(type_name.as_str()).to_string(),
                             ]
                         });
                     let identity = self.module.as_ref().map(|module| {

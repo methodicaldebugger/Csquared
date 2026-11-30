@@ -45,6 +45,15 @@ impl TypeAnnotation {
 
     pub fn expression(&self) -> &TypeExpr { &self.expression }
 
+    /// Return the outer nominal constructor for an impl target such as
+    /// `Container<Option<T>>`. Non-nominal targets are rejected by semantic checking.
+    pub fn nominal_name(&self) -> Option<&str> {
+        match &self.expression {
+            TypeExpr::Named { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &str { &self.spelling }
 
     /// Rewrite complete type-name tokens recursively, preserving all type structure.

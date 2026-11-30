@@ -286,25 +286,6 @@ impl Parser {
     // Type helpers
     // ------------------------------------------------------------
 
-    fn parse_qualified_identifier(&mut self, expected: &str) -> Result<String, ParseError> {
-        let mut name = match self.current() {
-            Token::Identifier(name) => name.clone(),
-            _ => return self.error(expected),
-        };
-        self.advance();
-        while self.consume(&Token::Dot) {
-            match self.current() {
-                Token::Identifier(part) => {
-                    name.push('.');
-                    name.push_str(part);
-                    self.advance();
-                }
-                _ => return self.error("Expected an identifier after '.'"),
-            }
-        }
-        Ok(name)
-    }
-
     /// Parse a type annotation directly into the AST's structured representation.
     /// Generic declaration parameters are still erased to `unknown` until semantic
     /// generic user types are implemented; the surrounding type tree is retained.
@@ -2835,61 +2816,86 @@ impl Parser {
         let start = self.current_span().start;
         self.advance();
 
-        let first_name =
-            self.parse_qualified_identifier("Expected type or trait name after 'impl'")?;
-
-        // `impl Stack<T>:` / `impl Trait for Stack<T>:` declare target
-        // parameters shared by the methods in this implementation block. Keep
-        // target parameters separate from any future trait-level parameters so
-        // receiver specialization always follows the target's argument order.
-        let first_parameters = self.parse_type_parameter_list()?;
-        let (trait_name, type_name, impl_generic_parameters, method_scope_parameters) =
-            if self.consume(&Token::For) {
-                let type_name = self.parse_qualified_identifier("Expected type name after 'for'")?;
-                let target_parameters = self.parse_type_parameter_list()?;
-                let mut method_parameters = first_parameters.clone();
-                method_parameters.extend(target_parameters.iter().cloned());
-                (Some(first_name), type_name, target_parameters, method_parameters)
-            } else {
-                (None, first_name, first_parameters.clone(), first_parameters.clone())
+        // Rust-style explicit impl parameters disambiguate generic variables from
+        // concrete nominal types in nested target patterns:
+        // `impl<T> Container<Option<T>>:`. The legacy `impl Boxed<Item>:` form
+        // remains supported and treats bare target arguments as impl parameters.
+        let explicit_parameters = self.parse_type_parameter_list()?;
+        let first_type = self.parse_type()?;
+        let (trait_name, target_type) = if self.consume(&Token::For) {
+            let trait_name = match first_type.expression() {
+                TypeExpr::Named { name, args } if args.is_empty() => name.clone(),
+                _ => return self.error("Trait implementation names must be unparameterized until generic traits are supported"),
             };
-
-        let style = match self.current() {
-            Token::Colon => {
-                self.advance();
-                BlockStyle::Indentation
-            }
-
-            Token::LeftBrace => BlockStyle::Braces,
-
-            _ => {
-                return self.error("Expected ':' or '{' after impl declaration");
-            }
+            (Some(trait_name), self.parse_type()?)
+        } else {
+            (None, first_type)
         };
 
+        let mut impl_generic_parameters = explicit_parameters;
+        if impl_generic_parameters.is_empty() {
+            fn collect_legacy_parameters(expr: &TypeExpr, output: &mut Vec<String>) {
+                const BUILTINS: &[&str] = &[
+                    "num", "float", "bool", "string", "void", "unknown",
+                    "Array", "Iterator", "Option", "Result", "HashMap", "Task",
+                ];
+                match expr {
+                    TypeExpr::Named { name, args } => {
+                        if args.is_empty() && !BUILTINS.contains(&name.as_str())
+                            && !output.contains(name)
+                        {
+                            output.push(name.clone());
+                        }
+                        for argument in args {
+                            collect_legacy_parameters(argument, output);
+                        }
+                    }
+                    TypeExpr::Array(inner) | TypeExpr::Reference { inner, .. } => {
+                        collect_legacy_parameters(inner, output);
+                    }
+                    TypeExpr::Tuple(items) => {
+                        for item in items { collect_legacy_parameters(item, output); }
+                    }
+                    TypeExpr::Function { params, ret } => {
+                        for parameter in params { collect_legacy_parameters(parameter, output); }
+                        collect_legacy_parameters(ret, output);
+                    }
+                    TypeExpr::OpaquePointer => {}
+                }
+            }
+            if let TypeExpr::Named { args, .. } = target_type.expression() {
+                for argument in args {
+                    collect_legacy_parameters(argument, &mut impl_generic_parameters);
+                }
+            }
+        }
+
+        let method_scope_parameters = impl_generic_parameters.clone();
+        let style = match self.current() {
+            Token::Colon => { self.advance(); BlockStyle::Indentation }
+            Token::LeftBrace => BlockStyle::Braces,
+            _ => return self.error("Expected ':' or '{' after impl declaration"),
+        };
         self.use_block_style(style)?;
 
         let mut methods = match style {
-            BlockStyle::Indentation => {
-                self.skip_newlines();
-                self.parse_indentation_block()?
-            }
-
+            BlockStyle::Indentation => { self.skip_newlines(); self.parse_indentation_block()? }
             BlockStyle::Braces => self.parse_brace_block()?,
-
             BlockStyle::Unknown => unreachable!(),
         };
 
-        // Parameters from both sides of `impl Trait<T> for Target<U>` are in
-        // scope in each method. For a plain `impl Target<T>`, this is simply the
-        // target parameter list. Preserve method-level parameters and append only
-        // the enclosing impl parameters.
+        // Impl parameters are visible in every method, but remain distinct from
+        // method-local parameters for call-site inference.
         for method in &mut methods {
             if let Statement::Function { generic_parameters, .. } = method {
                 for parameter in &method_scope_parameters {
-                    if !generic_parameters.contains(parameter) {
-                        generic_parameters.push(parameter.clone());
+                    if generic_parameters.contains(parameter) {
+                        return self.error(format!(
+                            "Method generic parameter '{}' cannot shadow an impl generic parameter",
+                            parameter
+                        ));
                     }
+                    generic_parameters.push(parameter.clone());
                 }
             }
         }
@@ -2897,7 +2903,7 @@ impl Parser {
         Ok(Statement::Impl {
             trait_name,
             generic_parameters: impl_generic_parameters,
-            type_name: type_name.into(),
+            type_name: target_type,
             methods,
             span: self.span_from(start),
         })

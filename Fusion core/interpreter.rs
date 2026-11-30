@@ -221,7 +221,14 @@ impl Interpreter {
                         ("Result", [ok, err]) => Type::Result(Box::new(ok.clone()), Box::new(err.clone())),
                         ("HashMap", [key, value]) => Type::HashMap(Box::new(key.clone()), Box::new(value.clone())),
                         (_, []) => interpreter.type_from_name(name),
-                        _ => Type::Applied(Box::new(Type::Struct(name.clone())), lowered),
+                        _ => {
+                            let constructor = if interpreter.enums.contains_key(name) {
+                                Type::Enum(name.clone())
+                            } else {
+                                Type::Struct(name.clone())
+                            };
+                            Type::Applied(Box::new(constructor), lowered)
+                        },
                     }
                 }
                 X::Array(inner) => Type::Array(Box::new(lower(interpreter, inner, generics))),
@@ -240,6 +247,204 @@ impl Interpreter {
             Ok(expression) => lower(self, &expression, generic_parameters),
             Err(_) => self.type_from_name(name),
         }
+    }
+
+    /// Reconstruct the most precise runtime type available for a value.
+    /// Generic arguments are carried by user-defined nominal values so dispatch
+    /// can distinguish applications such as `Container<Option<num>>`.
+    fn runtime_type_of_value(&self, value: &Value) -> Type {
+        match value {
+            Value::Number(_) | Value::Wide(_) => Type::Num,
+            Value::Float(_) => Type::Float,
+            Value::Boolean(_) => Type::Bool,
+            Value::String(_) => Type::String,
+            Value::Array(values) => Type::Array(Box::new(
+                values.first().map(|value| self.runtime_type_of_value(value))
+                    .unwrap_or(Type::Unknown),
+            )),
+            Value::Tuple(values) => Type::Tuple(
+                values.iter().map(|value| self.runtime_type_of_value(value)).collect(),
+            ),
+            Value::HashMap(entries) => {
+                let (key, value) = entries.first()
+                    .map(|(key, value)| (
+                        self.runtime_type_of_value(key),
+                        self.runtime_type_of_value(value),
+                    ))
+                    .unwrap_or((Type::Unknown, Type::Unknown));
+                Type::HashMap(Box::new(key), Box::new(value))
+            }
+            Value::Iterator(values) => Type::Iterator(Box::new(
+                values.first().map(|value| self.runtime_type_of_value(value))
+                    .unwrap_or(Type::Unknown),
+            )),
+            Value::Struct { name, type_arguments, .. } => {
+                if type_arguments.is_empty() {
+                    Type::Struct(name.clone())
+                } else {
+                    Type::Applied(Box::new(Type::Struct(name.clone())), type_arguments.clone())
+                }
+            }
+            Value::Enum {
+                enum_name,
+                variant,
+                type_arguments,
+                values,
+            } if enum_name == "Result" => {
+                if type_arguments.len() == 2 {
+                    Type::Result(
+                        Box::new(type_arguments[0].clone()),
+                        Box::new(type_arguments[1].clone()),
+                    )
+                } else {
+                    let payload_type = values.first()
+                        .map(|value| self.runtime_type_of_value(value))
+                        .unwrap_or(Type::Unknown);
+                    match variant.as_str() {
+                        "Ok" => Type::Result(Box::new(payload_type), Box::new(Type::Unknown)),
+                        "Err" => Type::Result(Box::new(Type::Unknown), Box::new(payload_type)),
+                        _ => Type::Enum(enum_name.clone()),
+                    }
+                }
+            }
+            Value::Enum { enum_name, type_arguments, .. } => {
+                if type_arguments.is_empty() {
+                    Type::Enum(enum_name.clone())
+                } else {
+                    Type::Applied(Box::new(Type::Enum(enum_name.clone())), type_arguments.clone())
+                }
+            }
+            Value::Option(Some(value)) => {
+                Type::Option(Box::new(self.runtime_type_of_value(value)))
+            }
+            Value::Option(None) => Type::Option(Box::new(Type::Unknown)),
+            Value::File(_) => Type::File,
+            Value::TcpStream(_) => Type::TcpStream,
+            Value::Task(value) => Type::Task(Box::new(self.runtime_type_of_value(value))),
+            Value::Function(_) | Value::Builtin(_) | Value::None => Type::Unknown,
+        }
+    }
+
+    fn runtime_type_compatible(expected: &Type, actual: &Type) -> bool {
+        if matches!(expected, Type::Unknown | Type::Generic(_))
+            || matches!(actual, Type::Unknown)
+        {
+            return true;
+        }
+        match (expected, actual) {
+            (Type::Array(a), Type::Array(b))
+            | (Type::Iterator(a), Type::Iterator(b))
+            | (Type::Option(a), Type::Option(b))
+            | (Type::Task(a), Type::Task(b)) => Self::runtime_type_compatible(a, b),
+            (Type::Tuple(a), Type::Tuple(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(a, b)| Self::runtime_type_compatible(a, b))
+            }
+            (Type::HashMap(ak, av), Type::HashMap(bk, bv)) => {
+                Self::runtime_type_compatible(ak, bk)
+                    && Self::runtime_type_compatible(av, bv)
+            }
+            (Type::Result(ao, ae), Type::Result(bo, be)) => {
+                Self::runtime_type_compatible(ao, bo)
+                    && Self::runtime_type_compatible(ae, be)
+            }
+            (Type::Applied(ac, aa), Type::Applied(bc, ba)) => {
+                Self::runtime_type_compatible(ac, bc)
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba).all(|(a, b)| Self::runtime_type_compatible(a, b))
+            }
+            (Type::Struct(a), Type::Struct(b)) | (Type::Enum(a), Type::Enum(b)) => a == b,
+            (Type::Applied(ac, _), other) | (other, Type::Applied(ac, _)) => {
+                Self::runtime_type_compatible(ac, other)
+            }
+            _ => expected == actual,
+        }
+    }
+
+    fn unify_runtime_generic_pattern(
+        pattern: &Type,
+        actual: &Type,
+        substitutions: &mut HashMap<String, Type>,
+    ) -> bool {
+        match pattern {
+            Type::Generic(name) => {
+                if let Some(previous) = substitutions.get(name).cloned() {
+                    if matches!(&previous, Type::Unknown) && !matches!(actual, Type::Unknown) {
+                        substitutions.insert(name.clone(), actual.clone());
+                        true
+                    } else if matches!(actual, Type::Unknown) {
+                        true
+                    } else {
+                        Self::runtime_type_compatible(&previous, actual)
+                            && Self::runtime_type_compatible(actual, &previous)
+                    }
+                } else {
+                    substitutions.insert(name.clone(), actual.clone());
+                    true
+                }
+            }
+            Type::Array(inner) => match actual {
+                Type::Array(actual) => Self::unify_runtime_generic_pattern(inner, actual, substitutions),
+                _ => false,
+            },
+            Type::Tuple(items) => match actual {
+                Type::Tuple(actual) if items.len() == actual.len() => items.iter()
+                    .zip(actual)
+                    .all(|(pattern, actual)| Self::unify_runtime_generic_pattern(pattern, actual, substitutions)),
+                _ => false,
+            },
+            Type::Iterator(inner) => match actual {
+                Type::Iterator(actual) => Self::unify_runtime_generic_pattern(inner, actual, substitutions),
+                _ => false,
+            },
+            Type::Option(inner) => match actual {
+                Type::Option(actual) => Self::unify_runtime_generic_pattern(inner, actual, substitutions),
+                _ => false,
+            },
+            Type::Task(inner) => match actual {
+                Type::Task(actual) => Self::unify_runtime_generic_pattern(inner, actual, substitutions),
+                _ => false,
+            },
+            Type::HashMap(key, value) => match actual {
+                Type::HashMap(actual_key, actual_value) =>
+                    Self::unify_runtime_generic_pattern(key, actual_key, substitutions)
+                    && Self::unify_runtime_generic_pattern(value, actual_value, substitutions),
+                _ => false,
+            },
+            Type::Result(ok, err) => match actual {
+                Type::Result(actual_ok, actual_err) =>
+                    Self::unify_runtime_generic_pattern(ok, actual_ok, substitutions)
+                    && Self::unify_runtime_generic_pattern(err, actual_err, substitutions),
+                _ => false,
+            },
+            Type::Applied(constructor, arguments) => match actual {
+                Type::Applied(actual_constructor, actual_arguments)
+                    if arguments.len() == actual_arguments.len() =>
+                {
+                    Self::unify_runtime_generic_pattern(constructor, actual_constructor, substitutions)
+                        && arguments.iter().zip(actual_arguments).all(|(pattern, actual)|
+                            Self::unify_runtime_generic_pattern(pattern, actual, substitutions))
+                }
+                _ => false,
+            },
+            _ => Self::runtime_type_compatible(pattern, actual),
+        }
+    }
+
+    fn infer_runtime_type_arguments(
+        &self,
+        generic_parameters: &[String],
+        patterns: &[Type],
+        values: &[Value],
+    ) -> Vec<Type> {
+        let mut substitutions = HashMap::new();
+        for (pattern, value) in patterns.iter().zip(values) {
+            let actual = self.runtime_type_of_value(value);
+            let _ = Self::unify_runtime_generic_pattern(pattern, &actual, &mut substitutions);
+        }
+        generic_parameters.iter()
+            .map(|parameter| substitutions.get(parameter).cloned().unwrap_or(Type::Unknown))
+            .collect()
     }
 
     fn type_from_name(&self, name: &str) -> Type {
@@ -381,6 +586,7 @@ impl Interpreter {
                         enum_name,
                         variant,
                         values,
+                        ..
                     } if enum_name == "Result" && values.len() == 1 => match variant.as_str() {
                         "Ok" => self.value_matches_type(&values[0], &args[0].to_string()),
                         "Err" => self.value_matches_type(&values[0], &args[1].to_string()),
@@ -477,6 +683,7 @@ impl Interpreter {
                 match object_value {
                     Value::Struct {
                         name: struct_name,
+                        type_arguments,
                         mut fields,
                     } => {
                         self.validate_struct_field_identity(&struct_name, name);
@@ -490,6 +697,7 @@ impl Interpreter {
                             variable_name,
                             Value::Struct {
                                 name: struct_name,
+                                type_arguments,
                                 fields,
                             },
                         ) {
@@ -513,6 +721,7 @@ impl Interpreter {
                 match object_value {
                     Value::Struct {
                         name: struct_name,
+                        type_arguments,
                         mut fields,
                     } => {
                         self.validate_struct_field_identity(&struct_name, parent_field);
@@ -530,6 +739,7 @@ impl Interpreter {
                             parent_field,
                             Value::Struct {
                                 name: struct_name,
+                                type_arguments,
                                 fields,
                             },
                         );
@@ -1012,6 +1222,7 @@ impl Interpreter {
                     fields.insert("id".to_string(), Value::Number(id));
                     return Value::Task(Box::new(Value::Struct {
                         name: "__PendingTask".to_string(),
+                        type_arguments: Vec::new(),
                         fields,
                     }));
                 }
@@ -1509,9 +1720,10 @@ impl Interpreter {
                             generic_parameters: generic_parameters.clone(),
                             is_async: *is_async,
                         };
+                        let receiver_name = type_name.nominal_name().unwrap_or(type_name.as_str());
                         self.methods
-                            .insert((type_name.to_string(), name.clone()), function.clone());
-                        if let Some(type_id) = self.type_definition_ids.get(type_name.as_str()).cloned() {
+                            .insert((receiver_name.to_string(), name.clone()), function.clone());
+                        if let Some(type_id) = self.type_definition_ids.get(receiver_name).cloned() {
                             let key = (type_id, name.clone());
                             let is_inherent = trait_name.is_none();
                             let replace = method_dispatch_priorities
@@ -2157,6 +2369,7 @@ impl Interpreter {
                     enum_name,
                     variant,
                     values,
+                    ..
                 },
             ) => {
                 let expected_name = format!("{}::{}", enum_name, variant);
@@ -2206,6 +2419,7 @@ impl Interpreter {
                 Value::Struct {
                     name: actual_name,
                     fields: actual_fields,
+                    ..
                 },
             ) => {
                 let same_type = match (
@@ -2405,6 +2619,7 @@ impl Interpreter {
                     Value::Struct {
                         name: struct_symbol,
                         fields,
+                        ..
                     } => {
                         self.validate_struct_field_identity(&struct_symbol, name);
                         fields
@@ -2439,7 +2654,7 @@ impl Interpreter {
             // behavior will be introduced with async/await support.
             Expression::Await { expression, .. } => match self.evaluate(expression) {
                 Value::Task(value) => match *value {
-                    Value::Struct { name, fields } if name == "__PendingTask" => {
+                    Value::Struct { name, fields, .. } if name == "__PendingTask" => {
                         let id = match fields.get("id") {
                             Some(Value::Number(id)) => *id,
                             _ => panic!("await: corrupt pending task"),
@@ -2508,8 +2723,20 @@ impl Interpreter {
                         fields.insert(field_name.clone(), value);
                     }
 
+                    let field_patterns: Vec<Type> = struct_definition.fields.iter()
+                        .map(|(_, ty)| ty.clone())
+                        .collect();
+                    let field_values: Vec<Value> = struct_definition.fields.iter()
+                        .filter_map(|(field_name, _)| fields.get(field_name).cloned())
+                        .collect();
+                    let type_arguments = self.infer_runtime_type_arguments(
+                        &struct_definition.generic_parameters,
+                        &field_patterns,
+                        &field_values,
+                    );
                     return Value::Struct {
                         name: name.clone(),
+                        type_arguments,
                         fields,
                     };
                 }
@@ -2569,8 +2796,21 @@ impl Interpreter {
                     }
                 }
 
+                let field_patterns: Vec<Type> = definition.fields.iter()
+                    .map(|(_, ty)| ty.clone())
+                    .collect();
+                let field_values: Vec<Value> = definition.fields.iter()
+                    .filter_map(|(field_name, _)| result.get(field_name).cloned())
+                    .collect();
+                let type_arguments = self.infer_runtime_type_arguments(
+                    &definition.generic_parameters,
+                    &field_patterns,
+                    &field_values,
+                );
+
                 Value::Struct {
                     name: name.clone(),
+                    type_arguments,
                     fields: result,
                 }
             }
@@ -2636,9 +2876,16 @@ impl Interpreter {
                     values.push(value);
                 }
 
+                let type_arguments = self.infer_runtime_type_arguments(
+                    &enum_definition.generic_parameters,
+                    &variant_definition.fields,
+                    &values,
+                );
+
                 Value::Enum {
                     enum_name: enum_name.clone(),
                     variant: variant.clone(),
+                    type_arguments,
                     values,
                 }
             }
@@ -2789,15 +3036,20 @@ impl Interpreter {
 
             Type::Function(_, _) => matches!(value, Value::Function(_) | Value::Builtin(_)),
 
-            // Runtime values still carry the nominal constructor rather than their
-            // generic arguments. Static checking validates the applied arguments.
-            Type::Applied(constructor, _) => self.value_matches_type_value(value, constructor),
+            // Applied nominal values retain their inferred generic arguments.
+            // Unknown arguments remain permissive for legacy values produced by
+            // builtins or deserialization paths that do not carry type metadata.
+            Type::Applied(_, _) => {
+                let actual = self.runtime_type_of_value(value);
+                Self::runtime_type_compatible(expected, &actual)
+            },
 
             Type::Result(ok, err) => match value {
                 Value::Enum {
                     enum_name,
                     variant,
                     values,
+                    ..
                 } if enum_name == "Result" && values.len() == 1 => match variant.as_str() {
                     "Ok" => self.value_matches_type_value(&values[0], ok),
                     "Err" => self.value_matches_type_value(&values[0], err),
@@ -4066,7 +4318,7 @@ fn serialize_value(v: &Value) -> String {
             )
         }
 
-        Value::Struct { name, fields } => {
+        Value::Struct { name, fields, .. } => {
             format!(
                 "{{\"__type\":\"{}\",{}}}",
                 name,
@@ -4082,6 +4334,7 @@ fn serialize_value(v: &Value) -> String {
             enum_name,
             variant,
             values,
+            ..
         } => {
             format!(
                 "{{\"__enum\":\"{}\",\"variant\":\"{}\",\"values\":[{}]}}",
@@ -4260,14 +4513,17 @@ fn values_equal(left: &Value, right: &Value) -> bool {
         (
             Value::Struct {
                 name: an,
+                type_arguments: at,
                 fields: af,
             },
             Value::Struct {
                 name: bn,
+                type_arguments: bt,
                 fields: bf,
             },
         ) => {
             an == bn
+                && at == bt
                 && af.len() == bf.len()
                 && af
                     .iter()
@@ -4277,16 +4533,19 @@ fn values_equal(left: &Value, right: &Value) -> bool {
             Value::Enum {
                 enum_name: an,
                 variant: av,
+                type_arguments: at,
                 values: ax,
             },
             Value::Enum {
                 enum_name: bn,
                 variant: bv,
+                type_arguments: bt,
                 values: bx,
             },
         ) => {
             an == bn
                 && av == bv
+                && at == bt
                 && ax.len() == bx.len()
                 && ax.iter().zip(bx).all(|(x, y)| values_equal(x, y))
         }
@@ -4383,6 +4642,61 @@ mod call_depth_tests {
         let mut interpreter = Interpreter::new();
         interpreter.set_max_call_depth(3);
         interpreter.execute(&program);
+    }
+
+    #[test]
+    fn runtime_values_preserve_applied_generic_type_arguments() {
+        let interpreter = Interpreter::new();
+        let value = Value::Struct {
+            name: "Container".to_string(),
+            type_arguments: vec![Type::Option(Box::new(Type::Num))],
+            fields: HashMap::new(),
+        };
+        assert_eq!(
+            interpreter.runtime_type_of_value(&value),
+            Type::Applied(
+                Box::new(Type::Struct("Container".to_string())),
+                vec![Type::Option(Box::new(Type::Num))],
+            )
+        );
+
+        let enum_value = Value::Enum {
+            enum_name: "Maybe".to_string(),
+            variant: "Just".to_string(),
+            type_arguments: vec![Type::Option(Box::new(Type::String))],
+            values: vec![Value::Option(Some(Box::new(Value::String("x".to_string()))))],
+        };
+        assert_eq!(
+            interpreter.runtime_type_of_value(&enum_value),
+            Type::Applied(
+                Box::new(Type::Enum("Maybe".to_string())),
+                vec![Type::Option(Box::new(Type::String))],
+            )
+        );
+
+        let inferred = interpreter.infer_runtime_type_arguments(
+            &["T".to_string()],
+            &[Type::Generic("T".to_string())],
+            &[Value::Option(Some(Box::new(Value::Number(7))))],
+        );
+        assert_eq!(inferred, vec![Type::Option(Box::new(Type::Num))]);
+    }
+
+    #[test]
+    fn runtime_generic_inference_refines_unknown_nested_arguments() {
+        let interpreter = Interpreter::new();
+        let inferred = interpreter.infer_runtime_type_arguments(
+            &["T".to_string()],
+            &[
+                Type::Option(Box::new(Type::Generic("T".to_string()))),
+                Type::Option(Box::new(Type::Generic("T".to_string()))),
+            ],
+            &[
+                Value::Option(None),
+                Value::Option(Some(Box::new(Value::String("known".to_string())))),
+            ],
+        );
+        assert_eq!(inferred, vec![Type::String]);
     }
 
     #[test]

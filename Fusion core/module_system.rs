@@ -2864,14 +2864,14 @@ pub fn hir_symbol_index(project: &Project) -> crate::hir::HirSymbolIndex {
                             }).unwrap_or_else(|| name.clone())
                         }
                     }).unwrap_or_else(|| "inherent".into());
-                    let receiver_scope = if module.statements.iter().any(|item| matches!(item, Statement::Struct { name: local, .. } | Statement::Enum { name: local, .. } if local == type_name.as_str())) {
-                        format!("{}::{}", module.name, type_name)
+                    let receiver_scope = if module.statements.iter().any(|item| matches!(item, Statement::Struct { name: local, .. } | Statement::Enum { name: local, .. } if local == type_name.nominal_name().unwrap_or(type_name.as_str()))) {
+                        format!("{}::{}", module.name, type_name.nominal_name().unwrap_or(type_name.as_str()))
                     } else {
                         module.imports.iter().find_map(|import| {
                             let target = resolve_import_target(&project.modules, module, &import.path)?;
-                            find_exported_type_provider(&project.modules, target, type_name, &mut HashSet::new())
-                                .map(|provider| format!("{}::{}", provider.name, type_name))
-                        }).unwrap_or_else(|| type_name.to_string())
+                            find_exported_type_provider(&project.modules, target, type_name.nominal_name().unwrap_or(type_name.as_str()), &mut HashSet::new())
+                                .map(|provider| format!("{}::{}", provider.name, type_name.nominal_name().unwrap_or(type_name.as_str())))
+                        }).unwrap_or_else(|| type_name.nominal_name().unwrap_or(type_name.as_str()).to_string())
                     };
                     let scope = vec![trait_scope, receiver_scope];
                     for method in methods {
@@ -2968,7 +2968,7 @@ pub fn resolve_hir_method_by_id(
             else {
                 continue;
             };
-            let Some(impl_receiver) = resolve_hir_type_name(project, &module.name, type_name)?
+            let Some(impl_receiver) = resolve_hir_type_name(project, &module.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?
             else {
                 continue;
             };
@@ -3062,7 +3062,7 @@ pub fn backend_method_definition_ids(
                 ..
             } = statement
             {
-                let Some(receiver_id) = type_ids.get(type_name.as_str()) else {
+                let Some(receiver_id) = type_ids.get(type_name.nominal_name().unwrap_or(type_name.as_str())) else {
                     continue;
                 };
                 let trait_scope = trait_name
@@ -3090,7 +3090,7 @@ pub fn backend_method_definition_ids(
                 ];
                 for method in methods {
                     if let Statement::Function { name, .. } = method {
-                        let key = (type_name.to_string(), name.clone());
+                        let key = (type_name.nominal_name().unwrap_or(type_name.as_str()).to_string(), name.clone());
                         let candidate = Id::scoped(
                             module.name.clone(),
                             scope.clone(),
@@ -3351,7 +3351,7 @@ fn project_has_inherent_method(
                 ..
             } = statement
             {
-                if resolve_hir_type_name(project, &module.name, type_name)?.as_ref() == Some(receiver_id)
+                if resolve_hir_type_name(project, &module.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?.as_ref() == Some(receiver_id)
                     && methods.iter().any(|method| matches!(method, Statement::Function { name, .. } if name == method_name)) {
                     return Ok(true);
                 }
@@ -3391,7 +3391,7 @@ pub fn validate_hir_trait_implementations(
                 } else {
                     resolve_unqualified_definition(project, &module.name, trait_name, Kind::Trait)?
                 };
-                let receiver_id = resolve_hir_type_name(project, &module.name, type_name)?
+                let receiver_id = resolve_hir_type_name(project, &module.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?
                     .ok_or_else(|| {
                         format!(
                             "impl receiver '{}' in module '{}' is not a declared nominal type",
@@ -5181,7 +5181,7 @@ fn collect_resolved_calls_in_statements(
             S::Impl {
                 type_name, methods, ..
             } => {
-                let receiver_identity = resolve_hir_type_name(project, module, type_name)?;
+                let receiver_identity = resolve_hir_type_name(project, module, type_name.nominal_name().unwrap_or(type_name.as_str()))?;
                 for method in methods {
                     if let S::Function {
                         parameters, body, ..
@@ -5671,7 +5671,7 @@ fn collect_resolved_calls_in_expression(
                         ..
                     } = statement
                     {
-                        if resolve_hir_type_name(project, &owner.name, type_name)?.as_ref()
+                        if resolve_hir_type_name(project, &owner.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?.as_ref()
                             != Some(&receiver_type)
                         {
                             continue;
@@ -6897,7 +6897,7 @@ fn infer_hir_structural_type_with_locals(
                 let Some((trait_name, impl_generic_parameters, type_name, methods)) = impl_data else {
                     continue;
                 };
-                if resolve_hir_type_name(project, &owner.name, type_name)?.as_ref()
+                if resolve_hir_type_name(project, &owner.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?.as_ref()
                     != Some(&receiver)
                 {
                     continue;
@@ -7314,7 +7314,7 @@ fn infer_hir_method_call_return_type(
         else {
             continue;
         };
-        if resolve_hir_type_name(project, &owner.name, type_name)?.as_ref() != Some(&receiver) {
+        if resolve_hir_type_name(project, &owner.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?.as_ref() != Some(&receiver) {
             continue;
         }
         let scope = if let Some(trait_name) = trait_name {
@@ -7505,7 +7505,7 @@ fn infer_hir_expression_type(
                         ..
                     } = statement
                     {
-                        if resolve_hir_type_name(project, &owner.name, type_name)?.as_ref()
+                        if resolve_hir_type_name(project, &owner.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?.as_ref()
                             != Some(&receiver_id)
                         {
                             continue;

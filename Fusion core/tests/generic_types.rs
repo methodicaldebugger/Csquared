@@ -291,3 +291,86 @@ main:
     assert_eq!(run_single_file(source), vec!["10"]);
     assert_eq!(run_as_project(source), vec!["10"]);
 }
+
+const NESTED_IMPL_TARGET: &str = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<Option<T>>:
+    fn unwrap_or(self: Container<Option<T>>, fallback: T) -> T:
+        match self.value:
+            Some(value) => return value
+            None => return fallback
+
+main:
+    present = Container(value: Some(12))
+    absent = Container(value: None)
+    print(present.unwrap_or(3))
+    print(absent.unwrap_or(7))
+"#;
+
+#[test]
+fn impl_targets_can_specialize_nested_generic_arguments() {
+    assert_eq!(run_single_file(NESTED_IMPL_TARGET), vec!["12", "7"]);
+    assert_eq!(run_as_project(NESTED_IMPL_TARGET), vec!["12", "7"]);
+}
+
+#[test]
+fn nested_impl_target_rejects_nonmatching_receiver_types() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<Option<T>>:
+    fn unwrap_or(self: Container<Option<T>>, fallback: T) -> T:
+        return fallback
+
+main:
+    value = Container(value: 12)
+    print(value.unwrap_or(3))
+"#;
+    let error = fusion::compile_source(source)
+        .expect_err("Container<num> must not match impl Container<Option<T>>");
+    assert!(error.contains("not available for receiver type") || error.contains("Type mismatch"), "{error}");
+}
+
+
+#[test]
+fn overlapping_generic_impl_targets_are_rejected_with_coherence_diagnostic() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<T>:
+    fn inspect(self: Container<T>) -> num:
+        return 1
+
+impl<T> Container<Option<T>>:
+    fn inspect(self: Container<Option<T>>) -> num:
+        return 2
+
+main:
+    print(1)
+"#;
+    let error = fusion::compile_source(source)
+        .expect_err("Container<T> overlaps Container<Option<U>>");
+    assert!(error.contains("Overlapping generic impl targets"), "{error}");
+}
+
+#[test]
+fn disjoint_same_method_specializations_are_rejected_until_runtime_dispatch_exists() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<Option<T>>:
+    fn inspect(self: Container<Option<T>>) -> num:
+        return 1
+
+impl<T> Container<Result<T, string>>:
+    fn inspect(self: Container<Result<T, string>>) -> num:
+        return 2
+
+main:
+    print(1)
+"#;
+    let error = fusion::compile_source(source)
+        .expect_err("disjoint same-name specializations must not silently overwrite dispatch");
+    assert!(error.contains("not yet dispatchable"), "{error}");
+}

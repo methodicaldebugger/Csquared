@@ -533,7 +533,7 @@ impl LLVMBackend {
                     if let Statement::Function { name, .. } = method {
                         let identity = self
                             .method_definition_ids
-                            .get(&(type_name.to_string(), name.clone()))
+                            .get(&(type_name.nominal_name().unwrap_or(type_name.as_str()).to_string(), name.clone()))
                             .cloned();
                         if let Some(identity) = identity {
                             let symbol = self
@@ -807,7 +807,7 @@ entry:
                         {
                             let identity = self
                                 .method_definition_ids
-                                .get(&(type_name.to_string(), name.clone()))
+                                .get(&(type_name.nominal_name().unwrap_or(type_name.as_str()).to_string(), name.clone()))
                                 .cloned();
                             let Some(identity) = identity else {
                                 continue;

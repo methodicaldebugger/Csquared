@@ -327,6 +327,7 @@ fn result_value(variant: &str, payload: Value) -> Value {
     Value::Enum {
         enum_name: "Result".to_string(),
         variant: variant.to_string(),
+        type_arguments: Vec::new(),
         values: vec![payload],
     }
 }
@@ -1035,7 +1036,7 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             _ => panic!("option_and_then() expects an Option"),
         },
         "result_map" => match &a[0] {
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
             {
                 result_value("Ok", interp.call_function_value(&a[1], vec![values[0].clone()]))
@@ -1044,7 +1045,7 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             _ => panic!("result_map() expects a Result"),
         },
         "result_map_err" => match &a[0] {
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Err" && values.len() == 1 =>
             {
                 result_value("Err", interp.call_function_value(&a[1], vec![values[0].clone()]))
@@ -1053,7 +1054,7 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             _ => panic!("result_map_err() expects a Result"),
         },
         "result_and_then" => match &a[0] {
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
             {
                 interp.call_function_value(&a[1], vec![values[0].clone()])
@@ -1070,11 +1071,13 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
         "Ok" => Value::Enum {
             enum_name: "Result".to_string(),
             variant: "Ok".to_string(),
+            type_arguments: Vec::new(),
             values: vec![a[0].clone()],
         },
         "Err" => Value::Enum {
             enum_name: "Result".to_string(),
             variant: "Err".to_string(),
+            type_arguments: Vec::new(),
             values: vec![a[0].clone()],
         },
         "result_is_ok" => Value::Boolean(matches!(
@@ -1086,12 +1089,12 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             Value::Enum { enum_name, variant, .. } if enum_name == "Result" && variant == "Err"
         )),
         "result_unwrap" => match &a[0] {
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
             {
                 values[0].clone()
             }
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Err" && values.len() == 1 =>
             {
                 panic!("result_unwrap() called on Err({})", values[0])
@@ -1099,12 +1102,12 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             _ => panic!("result_unwrap() expects a Result"),
         },
         "result_unwrap_err" => match &a[0] {
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Err" && values.len() == 1 =>
             {
                 values[0].clone()
             }
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
             {
                 panic!("result_unwrap_err() called on Ok({})", values[0])
@@ -1112,7 +1115,7 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             _ => panic!("result_unwrap_err() expects a Result"),
         },
         "result_unwrap_or" => match &a[0] {
-            Value::Enum { enum_name, variant, values }
+            Value::Enum { enum_name, variant, values, .. }
                 if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
             {
                 values[0].clone()

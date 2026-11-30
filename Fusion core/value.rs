@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::rc::Rc;
 
 use crate::wide_int::WideInt;
+use crate::types::Type;
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -23,12 +24,17 @@ pub enum Value {
 
     Struct {
         name: String,
+        /// Concrete generic arguments inferred at construction time. Empty for
+        /// non-generic structs and unknown only when runtime inference is impossible.
+        type_arguments: Vec<Type>,
         fields: HashMap<String, Value>,
     },
 
     Enum {
         enum_name: String,
         variant: String,
+        /// Concrete generic arguments inferred from the selected variant payload.
+        type_arguments: Vec<Type>,
         values: Vec<Value>,
     },
 
@@ -130,7 +136,7 @@ impl std::fmt::Display for Value {
                 write!(f, "]")
             }
 
-            Value::Struct { name, fields } => {
+            Value::Struct { name, fields, .. } => {
                 write!(f, "{} {{ ", name)?;
 
                 let mut entries: Vec<_> = fields.iter().collect();
@@ -151,6 +157,7 @@ impl std::fmt::Display for Value {
                 enum_name,
                 variant,
                 values,
+                ..
             } => {
                 write!(f, "{}::{}", enum_name, variant)?;
 
@@ -203,25 +210,29 @@ impl PartialEq for Value {
             (
                 Value::Struct {
                     name: an,
+                    type_arguments: at,
                     fields: af,
                 },
                 Value::Struct {
                     name: bn,
+                    type_arguments: bt,
                     fields: bf,
                 },
-            ) => an == bn && af == bf,
+            ) => an == bn && at == bt && af == bf,
             (
                 Value::Enum {
                     enum_name: ae,
                     variant: av,
+                    type_arguments: at,
                     values: ax,
                 },
                 Value::Enum {
                     enum_name: be,
                     variant: bv,
+                    type_arguments: bt,
                     values: bx,
                 },
-            ) => ae == be && av == bv && ax == bx,
+            ) => ae == be && av == bv && at == bt && ax == bx,
             (Value::Option(a), Value::Option(b)) => a == b,
             (Value::None, Value::None) => true,
             (Value::File(a), Value::File(b)) => Rc::ptr_eq(a, b),

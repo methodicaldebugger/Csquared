@@ -57,6 +57,9 @@ pub struct TypeEnvironment {
     /// This preserves renamed impl parameters (for example `impl Stack<Item>`) so
     /// they can be mapped to the receiver's concrete type arguments at call sites.
     pub method_impl_generic_parameters: HashMap<(String, String), Vec<String>>,
+    /// Structured semantic target pattern for each impl method, e.g.
+    /// `Container<Option<T>>`; call sites unify this against the concrete receiver.
+    pub method_impl_target_types: HashMap<(String, String), Type>,
     /// Project method signatures keyed by the receiver's stable declaration ID.
     /// The string-keyed map above remains a compatibility path for standalone programs.
     pub methods_by_id: HashMap<(crate::hir::HirDefinitionId, String), FunctionType>,
@@ -237,6 +240,7 @@ impl TypeChecker {
                 enums_by_id: HashMap::new(),
                 methods: HashMap::new(),
                 method_impl_generic_parameters: HashMap::new(),
+                method_impl_target_types: HashMap::new(),
                 methods_by_id: HashMap::new(),
                 method_definition_ids: HashMap::new(),
                 traits: HashMap::new(),
@@ -2855,14 +2859,31 @@ impl TypeChecker {
                     .filter(|parameter| !impl_parameters.contains(parameter))
                     .cloned()
                     .collect();
-                // The impl may rename receiver parameters: `impl Stack<Item>`
-                // specializes `Stack<T>` by binding Item to the concrete T.
+                // Match the complete impl target pattern against the concrete receiver.
+                // This handles renamed parameters (`impl Boxed<Item>`) and nested
+                // applications (`impl<T> Container<Option<T>>`) uniformly.
                 let mut substitutions = HashMap::new();
-                for (declared_parameter, impl_parameter) in
-                    receiver_parameters.iter().zip(impl_parameters.iter())
+                if let Some(target_pattern) = self.environment.method_impl_target_types
+                    .get(&(type_name.clone(), method.to_string()))
                 {
-                    if let Some(concrete) = receiver_substitutions.get(declared_parameter) {
-                        substitutions.insert(impl_parameter.clone(), concrete.clone());
+                    if !Self::unify_function_value_type(
+                        target_pattern, &inferred_object_type, &mut substitutions
+                    ) {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Method '{}.{}' is not available for receiver type '{}'",
+                                type_name, method, inferred_object_type.name()
+                            ),
+                            span,
+                        });
+                    }
+                } else {
+                    for (declared_parameter, impl_parameter) in
+                        receiver_parameters.iter().zip(impl_parameters.iter())
+                    {
+                        if let Some(concrete) = receiver_substitutions.get(declared_parameter) {
+                            substitutions.insert(impl_parameter.clone(), concrete.clone());
+                        }
                     }
                 }
 
@@ -4079,14 +4100,151 @@ impl TypeChecker {
         Ok(())
     }
 
+    fn check_impl_target_overlap(left: &Type, right: &Type) -> bool {
+        fn resolve(ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
+            match ty {
+                Type::Generic(name) => substitutions
+                    .get(name)
+                    .map(|bound| resolve(bound, substitutions))
+                    .unwrap_or_else(|| ty.clone()),
+                Type::Array(inner) => Type::Array(Box::new(resolve(inner, substitutions))),
+                Type::Tuple(items) => Type::Tuple(
+                    items.iter().map(|item| resolve(item, substitutions)).collect(),
+                ),
+                Type::Iterator(inner) => Type::Iterator(Box::new(resolve(inner, substitutions))),
+                Type::HashMap(key, value) => Type::HashMap(
+                    Box::new(resolve(key, substitutions)),
+                    Box::new(resolve(value, substitutions)),
+                ),
+                Type::Option(inner) => Type::Option(Box::new(resolve(inner, substitutions))),
+                Type::Result(ok, error) => Type::Result(
+                    Box::new(resolve(ok, substitutions)),
+                    Box::new(resolve(error, substitutions)),
+                ),
+                Type::Task(inner) => Type::Task(Box::new(resolve(inner, substitutions))),
+                Type::Applied(constructor, arguments) => Type::Applied(
+                    Box::new(resolve(constructor, substitutions)),
+                    arguments.iter().map(|arg| resolve(arg, substitutions)).collect(),
+                ),
+                Type::Function(parameters, result) => Type::Function(
+                    parameters.iter().map(|arg| resolve(arg, substitutions)).collect(),
+                    Box::new(resolve(result, substitutions)),
+                ),
+                _ => ty.clone(),
+            }
+        }
+
+        fn occurs(name: &str, ty: &Type, substitutions: &HashMap<String, Type>) -> bool {
+            match &resolve(ty, substitutions) {
+                Type::Generic(other) => other == name,
+                Type::Array(inner)
+                | Type::Iterator(inner)
+                | Type::Option(inner)
+                | Type::Task(inner) => occurs(name, inner, substitutions),
+                Type::Tuple(items) => items.iter().any(|item| occurs(name, item, substitutions)),
+                Type::HashMap(key, value) | Type::Result(key, value) => {
+                    occurs(name, key, substitutions) || occurs(name, value, substitutions)
+                }
+                Type::Applied(constructor, arguments) => {
+                    occurs(name, constructor, substitutions)
+                        || arguments.iter().any(|arg| occurs(name, arg, substitutions))
+                }
+                Type::Function(parameters, result) => {
+                    parameters.iter().any(|arg| occurs(name, arg, substitutions))
+                        || occurs(name, result, substitutions)
+                }
+                _ => false,
+            }
+        }
+
+        fn unify(left: &Type, right: &Type, substitutions: &mut HashMap<String, Type>) -> bool {
+            let left = resolve(left, substitutions);
+            let right = resolve(right, substitutions);
+            if left == right {
+                return true;
+            }
+            match (&left, &right) {
+                (Type::Generic(name), other) | (other, Type::Generic(name)) => {
+                    if occurs(name, other, substitutions) {
+                        return false;
+                    }
+                    substitutions.insert(name.clone(), other.clone());
+                    true
+                }
+                (Type::Array(a), Type::Array(b))
+                | (Type::Iterator(a), Type::Iterator(b))
+                | (Type::Option(a), Type::Option(b))
+                | (Type::Task(a), Type::Task(b)) => unify(a, b, substitutions),
+                (Type::Tuple(a), Type::Tuple(b)) => {
+                    a.len() == b.len()
+                        && a.iter().zip(b).all(|(a, b)| unify(a, b, substitutions))
+                }
+                (Type::HashMap(ak, av), Type::HashMap(bk, bv))
+                | (Type::Result(ak, av), Type::Result(bk, bv)) => {
+                    unify(ak, bk, substitutions) && unify(av, bv, substitutions)
+                }
+                (Type::Applied(ac, aa), Type::Applied(bc, ba)) => {
+                    aa.len() == ba.len()
+                        && unify(ac, bc, substitutions)
+                        && aa.iter().zip(ba).all(|(a, b)| unify(a, b, substitutions))
+                }
+                (Type::Function(ap, ar), Type::Function(bp, br)) => {
+                    ap.len() == bp.len()
+                        && ap.iter().zip(bp).all(|(a, b)| unify(a, b, substitutions))
+                        && unify(ar, br, substitutions)
+                }
+                (Type::Struct(a), Type::Struct(b)) | (Type::Enum(a), Type::Enum(b)) => a == b,
+                _ => false,
+            }
+        }
+
+        fn rename_variables(ty: &Type, prefix: &str) -> Type {
+            match ty {
+                Type::Generic(name) => Type::Generic(format!("{}{}", prefix, name)),
+                Type::Array(inner) => Type::Array(Box::new(rename_variables(inner, prefix))),
+                Type::Tuple(items) => Type::Tuple(
+                    items.iter().map(|item| rename_variables(item, prefix)).collect(),
+                ),
+                Type::Iterator(inner) => Type::Iterator(Box::new(rename_variables(inner, prefix))),
+                Type::HashMap(key, value) => Type::HashMap(
+                    Box::new(rename_variables(key, prefix)),
+                    Box::new(rename_variables(value, prefix)),
+                ),
+                Type::Option(inner) => Type::Option(Box::new(rename_variables(inner, prefix))),
+                Type::Result(ok, error) => Type::Result(
+                    Box::new(rename_variables(ok, prefix)),
+                    Box::new(rename_variables(error, prefix)),
+                ),
+                Type::Task(inner) => Type::Task(Box::new(rename_variables(inner, prefix))),
+                Type::Applied(constructor, arguments) => Type::Applied(
+                    Box::new(rename_variables(constructor, prefix)),
+                    arguments.iter().map(|arg| rename_variables(arg, prefix)).collect(),
+                ),
+                Type::Function(parameters, result) => Type::Function(
+                    parameters.iter().map(|arg| rename_variables(arg, prefix)).collect(),
+                    Box::new(rename_variables(result, prefix)),
+                ),
+                _ => ty.clone(),
+            }
+        }
+
+        let left = rename_variables(left, "__impl_left::");
+        let right = rename_variables(right, "__impl_right::");
+        unify(&left, &right, &mut HashMap::new())
+    }
+
     fn check_impl(
         &mut self,
         trait_name: Option<&String>,
         impl_generic_parameters: &[String],
-        type_name: &str,
+        target_annotation: &TypeAnnotation,
         methods: &[Statement],
         span: Span,
     ) -> Result<(), FusionError> {
+        let type_name = target_annotation.nominal_name().ok_or_else(|| FusionError::Syntax {
+            message: format!("Impl target '{}' must be a nominal type application", target_annotation),
+            span,
+        })?;
         if !self.has_struct_definition(type_name) && !self.has_enum_definition(type_name) {
             return Err(FusionError::Syntax {
                 message: format!("Cannot implement methods for unknown type '{}'", type_name),
@@ -4094,21 +4252,28 @@ impl TypeChecker {
             });
         }
 
-        let receiver_generic_parameters = self
-            .struct_definition(type_name)
-            .map(|definition| definition.generic_parameters.clone())
-            .or_else(|| self.enum_definition(type_name).map(|definition| definition.generic_parameters.clone()))
-            .unwrap_or_default();
-        if receiver_generic_parameters.len() != impl_generic_parameters.len() {
+        let target_pattern = self.convert_annotation_with_generics(
+            target_annotation, impl_generic_parameters, span
+        )?;
+        let (resolved_target_name, _) = self.nominal_type_and_substitutions(&target_pattern)
+            .ok_or_else(|| FusionError::Syntax {
+                message: format!("Invalid impl target pattern '{}'", target_annotation),
+                span,
+            })?;
+        if resolved_target_name != type_name {
             return Err(FusionError::Syntax {
-                message: format!(
-                    "Impl for '{}' requires {} generic parameters, found {}",
-                    type_name,
-                    receiver_generic_parameters.len(),
-                    impl_generic_parameters.len()
-                ),
+                message: format!("Impl target '{}' does not resolve to '{}'", target_annotation, type_name),
                 span,
             });
+        }
+        // Ensure every declared impl parameter participates in the target pattern.
+        for parameter in impl_generic_parameters {
+            if !target_annotation.expression().mentions(parameter) {
+                return Err(FusionError::Syntax {
+                    message: format!("Impl generic parameter '{}' is not used in target '{}'", parameter, target_annotation),
+                    span,
+                });
+            }
         }
         let mut seen_impl_parameters = HashSet::new();
         for parameter in impl_generic_parameters {
@@ -4119,7 +4284,6 @@ impl TypeChecker {
                 });
             }
         }
-
         if let Some(trait_name) = trait_name {
             if self.trait_methods(trait_name).is_none() {
                 return Err(FusionError::Syntax {
@@ -4209,9 +4373,31 @@ impl TypeChecker {
                         }
                     }
                     if is_selected_for_dispatch {
+                        let target_key = (type_name.to_string(), name.clone());
+                        if let Some(existing) = self.environment.method_impl_target_types.get(&target_key) {
+                            let message = if existing == &target_pattern {
+                                format!(
+                                    "Duplicate implementation of method '{}.{}' for target '{}'",
+                                    type_name, name, target_pattern.name()
+                                )
+                            } else if Self::check_impl_target_overlap(existing, &target_pattern) {
+                                format!(
+                                    "Overlapping generic impl targets for method '{}.{}': '{}' overlaps '{}'",
+                                    type_name, name, existing.name(), target_pattern.name()
+                                )
+                            } else {
+                                format!(
+                                    "Disjoint specialized impl targets for method '{}.{}' are not yet dispatchable: '{}' and '{}'",
+                                    type_name, name, existing.name(), target_pattern.name()
+                                )
+                            };
+                            return Err(FusionError::Syntax { message, span: *span });
+                        }
                         self.environment.method_impl_generic_parameters.insert(
-                            (type_name.to_string(), name.clone()),
-                            impl_generic_parameters.to_vec(),
+                            target_key.clone(), impl_generic_parameters.to_vec(),
+                        );
+                        self.environment.method_impl_target_types.insert(
+                            target_key, target_pattern.clone(),
                         );
                     }
                     self.check_function_body(
