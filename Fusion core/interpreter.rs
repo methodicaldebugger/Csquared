@@ -63,8 +63,12 @@ pub struct Interpreter {
     /// Stable source declaration identities for internal nominal type symbols.
     type_definition_ids: HashMap<String, crate::hir::HirDefinitionId>,
     methods: HashMap<(String, String), Function>,
+    /// All disjoint specialized implementations for a nominal receiver and method.
+    specialized_methods: HashMap<(String, String), Vec<SpecializedMethod>>,
     /// Method dispatch indexed by the receiver's stable HIR nominal identity.
     methods_by_type_id: HashMap<(crate::hir::HirDefinitionId, String), Function>,
+    specialized_methods_by_type_id:
+        HashMap<(crate::hir::HirDefinitionId, String), Vec<SpecializedMethod>>,
     method_definition_ids: HashMap<(String, String), crate::hir::HirDefinitionId>,
     trait_definition_ids: HashMap<String, crate::hir::HirDefinitionId>,
     constant_definition_ids: HashMap<String, crate::hir::HirDefinitionId>,
@@ -129,13 +133,19 @@ pub fn run_with_large_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     })
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Function {
     pub parameters: Vec<Parameter>,
     pub return_type: Option<String>,
     pub body: Vec<Statement>,
     pub generic_parameters: Vec<String>,
     pub is_async: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SpecializedMethod {
+    target_pattern: Type,
+    function: Function,
 }
 
 fn split_top_level_type_list(input: &str) -> Vec<&str> {
@@ -173,7 +183,9 @@ impl Interpreter {
             structs_by_id: HashMap::new(),
             type_definition_ids: HashMap::new(),
             methods: HashMap::new(),
+            specialized_methods: HashMap::new(),
             methods_by_type_id: HashMap::new(),
+            specialized_methods_by_type_id: HashMap::new(),
             method_definition_ids: HashMap::new(),
             trait_definition_ids: HashMap::new(),
             constant_definition_ids: HashMap::new(),
@@ -428,6 +440,48 @@ impl Interpreter {
                 _ => false,
             },
             _ => Self::runtime_type_compatible(pattern, actual),
+        }
+    }
+
+    /// Resolve a method against the receiver's complete runtime type. `None`
+    /// means this nominal method has no specialized candidates and the legacy
+    /// nominal dispatch table may be used. `Some(Err(..))` means candidates
+    /// exist but runtime metadata does not identify exactly one implementation.
+    fn resolve_specialized_method(
+        &self,
+        receiver_name: &str,
+        method: &str,
+        receiver: &Value,
+    ) -> Option<Result<Function, String>> {
+        let candidates = if let Some(type_id) = self.type_definition_ids.get(receiver_name) {
+            self.specialized_methods_by_type_id
+                .get(&(type_id.clone(), method.to_string()))
+        } else {
+            self.specialized_methods
+                .get(&(receiver_name.to_string(), method.to_string()))
+        }?;
+        let actual = self.runtime_type_of_value(receiver);
+        let matching: Vec<&SpecializedMethod> = candidates
+            .iter()
+            .filter(|candidate| {
+                let mut substitutions = HashMap::new();
+                Self::unify_runtime_generic_pattern(
+                    &candidate.target_pattern,
+                    &actual,
+                    &mut substitutions,
+                )
+            })
+            .collect();
+        match matching.as_slice() {
+            [candidate] => Some(Ok(candidate.function.clone())),
+            [] => Some(Err(format!(
+                "No specialized implementation of '{}.{}' matches runtime receiver type '{}'",
+                receiver_name, method, actual.name()
+            ))),
+            _ => Some(Err(format!(
+                "Ambiguous specialized dispatch for '{}.{}' on runtime receiver type '{}'",
+                receiver_name, method, actual.name()
+            ))),
         }
     }
 
@@ -1561,6 +1615,8 @@ impl Interpreter {
         self.structs_by_id.clear();
         self.enums_by_id.clear();
         self.methods_by_type_id.clear();
+        self.specialized_methods.clear();
+        self.specialized_methods_by_type_id.clear();
         // ---------------------------------------------------------------------
         // Pass 1: register structs
         // ---------------------------------------------------------------------
@@ -1695,11 +1751,17 @@ impl Interpreter {
         for statement in &program.statements {
             if let Statement::Impl {
                 trait_name,
+                generic_parameters: impl_generic_parameters,
                 type_name,
                 methods,
                 ..
             } = statement
             {
+                let receiver_name = type_name.nominal_name().unwrap_or(type_name.as_str());
+                let target_pattern = self.type_from_name_with_generics(
+                    type_name.as_str(),
+                    impl_generic_parameters,
+                );
                 for method in methods {
                     if let Statement::Function {
                         name,
@@ -1711,8 +1773,9 @@ impl Interpreter {
                         ..
                     } = method
                     {
-                        // The parser merges impl-level type parameters into each method's
-                        // generic scope, so retain that complete set for runtime validation.
+                        // The parser merges impl-level parameters into each method's
+                        // generic scope. Keep the impl target pattern separately so
+                        // runtime dispatch can distinguish disjoint specializations.
                         let function = Function {
                             parameters: parameters.clone(),
                             return_type: return_type.as_deref().map(str::to_owned),
@@ -1720,21 +1783,47 @@ impl Interpreter {
                             generic_parameters: generic_parameters.clone(),
                             is_async: *is_async,
                         };
-                        let receiver_name = type_name.nominal_name().unwrap_or(type_name.as_str());
-                        self.methods
-                            .insert((receiver_name.to_string(), name.clone()), function.clone());
+                        let is_inherent = trait_name.is_none();
+                        let mut register_candidate = true;
                         if let Some(type_id) = self.type_definition_ids.get(receiver_name).cloned() {
-                            let key = (type_id, name.clone());
-                            let is_inherent = trait_name.is_none();
-                            let replace = method_dispatch_priorities
-                                .get(&key)
-                                .map_or(true, |existing_inherent| {
-                                    is_inherent && !*existing_inherent
-                                });
-                            if replace {
-                                self.methods_by_type_id.insert(key.clone(), function);
-                                method_dispatch_priorities.insert(key, is_inherent);
+                            let key = (type_id.clone(), name.clone());
+                            match method_dispatch_priorities.get(&key).copied() {
+                                Some(true) if !is_inherent => register_candidate = false,
+                                Some(false) if is_inherent => {
+                                    self.specialized_methods_by_type_id.remove(&key);
+                                    method_dispatch_priorities.insert(key.clone(), true);
+                                }
+                                Some(_) => {}
+                                None => {
+                                    method_dispatch_priorities.insert(key.clone(), is_inherent);
+                                }
                             }
+                            if register_candidate {
+                                self.specialized_methods_by_type_id
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .push(SpecializedMethod {
+                                        target_pattern: target_pattern.clone(),
+                                        function: function.clone(),
+                                    });
+                                // Compatibility fallback for code paths which still use
+                                // nominal-only method lookup.
+                                self.methods_by_type_id.insert(key, function.clone());
+                            }
+                        } else if register_candidate {
+                            self.specialized_methods
+                                .entry((receiver_name.to_string(), name.clone()))
+                                .or_default()
+                                .push(SpecializedMethod {
+                                    target_pattern: target_pattern.clone(),
+                                    function: function.clone(),
+                                });
+                        }
+                        if register_candidate {
+                            self.methods.insert(
+                                (receiver_name.to_string(), name.clone()),
+                                function,
+                            );
                         }
                     }
                 }
@@ -3308,17 +3397,22 @@ impl Interpreter {
             | Value::Enum {
                 enum_name: name, ..
             } => {
-                let function = match self.type_definition_ids.get(&name) {
-                    Some(type_id) => self
-                        .methods_by_type_id
-                        .get(&(type_id.clone(), method.to_string()))
-                        .cloned(),
-                    None => self
-                        .methods
-                        .get(&(name.clone(), method.to_string()))
-                        .cloned(),
-                }
-                .unwrap_or_else(|| panic!("Unknown method '{}.{}'", name, method));
+                let specialized = self.resolve_specialized_method(&name, method, &object_value);
+                let function = match specialized {
+                    Some(Ok(function)) => function,
+                    Some(Err(message)) => panic!("{}", message),
+                    None => match self.type_definition_ids.get(&name) {
+                        Some(type_id) => self
+                            .methods_by_type_id
+                            .get(&(type_id.clone(), method.to_string()))
+                            .cloned(),
+                        None => self
+                            .methods
+                            .get(&(name.clone(), method.to_string()))
+                            .cloned(),
+                    }
+                    .unwrap_or_else(|| panic!("Unknown method '{}.{}'", name, method)),
+                };
                 let mut values = Vec::with_capacity(arguments.len() + 1);
                 values.push(object_value);
                 values.extend(arguments.iter().map(|a| self.evaluate(a)));

@@ -355,7 +355,7 @@ main:
 }
 
 #[test]
-fn disjoint_same_method_specializations_are_rejected_until_runtime_dispatch_exists() {
+fn disjoint_same_method_specializations_are_accepted_when_targets_do_not_overlap() {
     let source = r#"struct Container<T>:
     value: T
 
@@ -370,7 +370,57 @@ impl<T> Container<Result<T, string>>:
 main:
     print(1)
 "#;
+    fusion::compile_source(source)
+        .expect("disjoint same-name specializations should be accepted by coherence checking");
+}
+
+
+const DISJOINT_SPECIALIZED_METHODS: &str = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<Option<T>>:
+    fn kind(self: Container<Option<T>>) -> string:
+        return "optional"
+
+impl Container<num>:
+    fn kind(self: Container<num>) -> string:
+        return "numeric"
+
+main:
+    optional = Container(value: Some(42))
+    numeric = Container(value: 42)
+    print(optional.kind())
+    print(numeric.kind())
+"#;
+
+#[test]
+fn disjoint_specialized_impls_dispatch_by_complete_runtime_receiver_type() {
+    let expected = vec!["optional", "numeric"];
+    assert_eq!(run_single_file(DISJOINT_SPECIALIZED_METHODS), expected);
+    assert_eq!(run_as_project(DISJOINT_SPECIALIZED_METHODS), expected);
+}
+
+#[test]
+fn specialized_impl_dispatch_rejects_receivers_without_a_matching_target() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<Option<T>>:
+    fn kind(self: Container<Option<T>>) -> string:
+        return "optional"
+
+impl Container<num>:
+    fn kind(self: Container<num>) -> string:
+        return "numeric"
+
+main:
+    text = Container(value: "not supported")
+    print(text.kind())
+"#;
     let error = fusion::compile_source(source)
-        .expect_err("disjoint same-name specializations must not silently overwrite dispatch");
-    assert!(error.contains("not yet dispatchable"), "{error}");
+        .expect_err("no specialized impl target should match Container<string>");
+    assert!(
+        error.contains("No implementation") || error.contains("not available"),
+        "{error}"
+    );
 }

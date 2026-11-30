@@ -41,6 +41,13 @@ pub struct FunctionType {
 }
 
 #[derive(Debug, Clone)]
+pub struct MethodImplCandidate {
+    pub target_pattern: Type,
+    pub signature: FunctionType,
+    pub impl_generic_parameters: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TypeEnvironment {
     pub scopes: Vec<HashMap<String, VariableInfo>>,
     pub functions: HashMap<String, FunctionType>,
@@ -60,6 +67,8 @@ pub struct TypeEnvironment {
     /// Structured semantic target pattern for each impl method, e.g.
     /// `Container<Option<T>>`; call sites unify this against the concrete receiver.
     pub method_impl_target_types: HashMap<(String, String), Type>,
+    /// All non-overlapping specialized implementations for each nominal method.
+    pub method_impl_candidates: HashMap<(String, String), Vec<MethodImplCandidate>>,
     /// Project method signatures keyed by the receiver's stable declaration ID.
     /// The string-keyed map above remains a compatibility path for standalone programs.
     pub methods_by_id: HashMap<(crate::hir::HirDefinitionId, String), FunctionType>,
@@ -241,6 +250,7 @@ impl TypeChecker {
                 methods: HashMap::new(),
                 method_impl_generic_parameters: HashMap::new(),
                 method_impl_target_types: HashMap::new(),
+                method_impl_candidates: HashMap::new(),
                 methods_by_id: HashMap::new(),
                 method_definition_ids: HashMap::new(),
                 traits: HashMap::new(),
@@ -1931,6 +1941,86 @@ impl TypeChecker {
         None
     }
 
+    /// Strict structural matching for impl-target selection. Unlike generic
+    /// argument inference, concrete mismatches must fail here: a `num` target
+    /// must never match an `Option<num>` receiver.
+    fn match_impl_target_pattern(
+        pattern: &Type,
+        actual: &Type,
+        substitutions: &mut HashMap<String, Type>,
+    ) -> bool {
+        if matches!(pattern, Type::Unknown) || matches!(actual, Type::Unknown) {
+            if let Type::Generic(name) = pattern {
+                substitutions.entry(name.clone()).or_insert(Type::Unknown);
+            }
+            return true;
+        }
+        match pattern {
+            Type::Generic(name) => {
+                match substitutions.get(name).cloned() {
+                    Some(Type::Unknown) if !matches!(actual, Type::Unknown) => {
+                        substitutions.insert(name.clone(), actual.clone());
+                        true
+                    }
+                    Some(_previous) if matches!(actual, Type::Unknown) => true,
+                    Some(previous) => previous == *actual,
+                    None => {
+                        substitutions.insert(name.clone(), actual.clone());
+                        true
+                    }
+                }
+            }
+            Type::Array(inner) => matches!(actual, Type::Array(found)
+                if Self::match_impl_target_pattern(inner, found, substitutions)),
+            Type::Iterator(inner) => matches!(actual, Type::Iterator(found)
+                if Self::match_impl_target_pattern(inner, found, substitutions)),
+            Type::Option(inner) => matches!(actual, Type::Option(found)
+                if Self::match_impl_target_pattern(inner, found, substitutions)),
+            Type::Task(inner) => matches!(actual, Type::Task(found)
+                if Self::match_impl_target_pattern(inner, found, substitutions)),
+            Type::Tuple(items) => match actual {
+                Type::Tuple(found) if items.len() == found.len() => items.iter()
+                    .zip(found)
+                    .all(|(left, right)| Self::match_impl_target_pattern(left, right, substitutions)),
+                _ => false,
+            },
+            Type::HashMap(key, value) => match actual {
+                Type::HashMap(found_key, found_value) =>
+                    Self::match_impl_target_pattern(key, found_key, substitutions)
+                    && Self::match_impl_target_pattern(value, found_value, substitutions),
+                _ => false,
+            },
+            Type::Result(ok, error) => match actual {
+                Type::Result(found_ok, found_error) =>
+                    Self::match_impl_target_pattern(ok, found_ok, substitutions)
+                    && Self::match_impl_target_pattern(error, found_error, substitutions),
+                _ => false,
+            },
+            Type::Applied(constructor, arguments) => match actual {
+                Type::Applied(found_constructor, found_arguments)
+                    if arguments.len() == found_arguments.len() =>
+                {
+                    Self::match_impl_target_pattern(constructor, found_constructor, substitutions)
+                        && arguments.iter().zip(found_arguments).all(|(left, right)| {
+                            Self::match_impl_target_pattern(left, right, substitutions)
+                        })
+                }
+                _ => false,
+            },
+            Type::Function(parameters, result) => match actual {
+                Type::Function(found_parameters, found_result)
+                    if parameters.len() == found_parameters.len() =>
+                {
+                    parameters.iter().zip(found_parameters).all(|(left, right)| {
+                        Self::match_impl_target_pattern(left, right, substitutions)
+                    }) && Self::match_impl_target_pattern(result, found_result, substitutions)
+                }
+                _ => false,
+            },
+            _ => pattern == actual,
+        }
+    }
+
     fn unify_function_value_type(
         expected: &Type,
         found: &Type,
@@ -2831,53 +2921,86 @@ impl TypeChecker {
                 }),
             },
             Type::Struct(type_name) | Type::Enum(type_name) => {
-                let signature = self.method_signature(&type_name, method).cloned().ok_or_else(|| FusionError::Syntax {
-                    message: format!("Unknown method '{}' for type '{}'", method, type_name), span,
-                })?;
-                if signature.parameters.len() != arguments.len() + 1 {
-                    return Err(FusionError::Syntax { message: format!("Method '{}.{}' expects {} explicit arguments", type_name, method, signature.parameters.len().saturating_sub(1)), span });
-                }
-
-                // Impl-level parameters are appended to each method's generic
-                // parameter list by the parser. The receiver declaration tells
-                // us which names belong to the impl; any remaining names are
-                // method-level generics and can be inferred from call arguments.
+                // Select an implementation by unifying every candidate's complete
+                // target pattern with the applied receiver type. Disjoint candidates
+                // are safe because coherence validation has already rejected overlap.
+                let candidate_key = (type_name.clone(), method.to_string());
                 let receiver_parameters = self
                     .struct_definition(&type_name)
                     .map(|definition| definition.generic_parameters.clone())
                     .or_else(|| self.enum_definition(&type_name).map(|definition| definition.generic_parameters.clone()))
                     .unwrap_or_default();
-                let impl_parameters = self
-                    .environment
-                    .method_impl_generic_parameters
-                    .get(&(type_name.clone(), method.to_string()))
-                    .cloned()
-                    .unwrap_or_else(|| receiver_parameters.clone());
+                let selected_candidate = if let Some(candidates) =
+                    self.environment.method_impl_candidates.get(&candidate_key)
+                {
+                    let matching: Vec<_> = candidates.iter().filter_map(|candidate| {
+                        let mut substitutions = HashMap::new();
+                        Self::match_impl_target_pattern(
+                            &candidate.target_pattern,
+                            &inferred_object_type,
+                            &mut substitutions,
+                        ).then_some((candidate.clone(), substitutions))
+                    }).collect();
+                    match matching.as_slice() {
+                        [(candidate, substitutions)] => {
+                            Some((candidate.clone(), substitutions.clone()))
+                        }
+                        [] => {
+                            return Err(FusionError::Syntax {
+                                message: format!(
+                                    "Method '{}.{}' is not available for receiver type '{}'",
+                                    type_name, method, inferred_object_type.name()
+                                ),
+                                span,
+                            });
+                        }
+                        _ => {
+                            return Err(FusionError::Syntax {
+                                message: format!(
+                                    "Ambiguous implementations of '{}.{}' for receiver type '{}'",
+                                    type_name, method, inferred_object_type.name()
+                                ),
+                                span,
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let (signature, impl_parameters, mut substitutions) =
+                    if let Some((candidate, substitutions)) = selected_candidate {
+                        (
+                            candidate.signature,
+                            candidate.impl_generic_parameters,
+                            substitutions,
+                        )
+                    } else {
+                        let signature = self.method_signature(&type_name, method).cloned()
+                            .ok_or_else(|| FusionError::Syntax {
+                                message: format!("Unknown method '{}' for type '{}'", method, type_name),
+                                span,
+                            })?;
+                        let impl_parameters = self.environment
+                            .method_impl_generic_parameters
+                            .get(&candidate_key)
+                            .cloned()
+                            .unwrap_or_else(|| receiver_parameters.clone());
+                        (signature, impl_parameters, HashMap::new())
+                    };
+                if signature.parameters.len() != arguments.len() + 1 {
+                    return Err(FusionError::Syntax { message: format!("Method '{}.{}' expects {} explicit arguments", type_name, method, signature.parameters.len().saturating_sub(1)), span });
+                }
+
                 let method_parameters: Vec<String> = signature
                     .generic_parameters
                     .iter()
                     .filter(|parameter| !impl_parameters.contains(parameter))
                     .cloned()
                     .collect();
-                // Match the complete impl target pattern against the concrete receiver.
-                // This handles renamed parameters (`impl Boxed<Item>`) and nested
-                // applications (`impl<T> Container<Option<T>>`) uniformly.
-                let mut substitutions = HashMap::new();
-                if let Some(target_pattern) = self.environment.method_impl_target_types
-                    .get(&(type_name.clone(), method.to_string()))
-                {
-                    if !Self::unify_function_value_type(
-                        target_pattern, &inferred_object_type, &mut substitutions
-                    ) {
-                        return Err(FusionError::Syntax {
-                            message: format!(
-                                "Method '{}.{}' is not available for receiver type '{}'",
-                                type_name, method, inferred_object_type.name()
-                            ),
-                            span,
-                        });
-                    }
-                } else {
+                // Legacy methods without a candidate target still derive impl
+                // substitutions from the nominal receiver's declared arguments.
+                if substitutions.is_empty() {
                     for (declared_parameter, impl_parameter) in
                         receiver_parameters.iter().zip(impl_parameters.iter())
                     {
@@ -4369,36 +4492,56 @@ impl TypeChecker {
                         if is_selected_for_dispatch {
                             self.environment
                                 .methods_by_id
-                                .insert((receiver_id, name.clone()), signature);
+                                .insert((receiver_id, name.clone()), signature.clone());
                         }
                     }
                     if is_selected_for_dispatch {
                         let target_key = (type_name.to_string(), name.clone());
-                        if let Some(existing) = self.environment.method_impl_target_types.get(&target_key) {
-                            let message = if existing == &target_pattern {
-                                format!(
-                                    "Duplicate implementation of method '{}.{}' for target '{}'",
-                                    type_name, name, target_pattern.name()
-                                )
-                            } else if Self::check_impl_target_overlap(existing, &target_pattern) {
-                                format!(
-                                    "Overlapping generic impl targets for method '{}.{}': '{}' overlaps '{}'",
-                                    type_name, name, existing.name(), target_pattern.name()
-                                )
-                            } else {
-                                format!(
-                                    "Disjoint specialized impl targets for method '{}.{}' are not yet dispatchable: '{}' and '{}'",
-                                    type_name, name, existing.name(), target_pattern.name()
-                                )
-                            };
-                            return Err(FusionError::Syntax { message, span: *span });
+                        let existing_candidates = self.environment
+                            .method_impl_candidates
+                            .get(&target_key)
+                            .cloned()
+                            .unwrap_or_default();
+                        for existing in &existing_candidates {
+                            if existing.target_pattern == target_pattern {
+                                return Err(FusionError::Syntax {
+                                    message: format!(
+                                        "Duplicate implementation of method '{}.{}' for target '{}'",
+                                        type_name, name, target_pattern.name()
+                                    ),
+                                    span: *span,
+                                });
+                            }
+                            if Self::check_impl_target_overlap(
+                                &existing.target_pattern,
+                                &target_pattern,
+                            ) {
+                                return Err(FusionError::Syntax {
+                                    message: format!(
+                                        "Overlapping generic impl targets for method '{}.{}': '{}' overlaps '{}'",
+                                        type_name, name, existing.target_pattern.name(), target_pattern.name()
+                                    ),
+                                    span: *span,
+                                });
+                            }
                         }
-                        self.environment.method_impl_generic_parameters.insert(
-                            target_key.clone(), impl_generic_parameters.to_vec(),
-                        );
-                        self.environment.method_impl_target_types.insert(
-                            target_key, target_pattern.clone(),
-                        );
+                        self.environment.method_impl_candidates
+                            .entry(target_key.clone())
+                            .or_default()
+                            .push(MethodImplCandidate {
+                                target_pattern: target_pattern.clone(),
+                                signature: signature.clone(),
+                                impl_generic_parameters: impl_generic_parameters.to_vec(),
+                            });
+                        // Preserve the first-candidate compatibility metadata for
+                        // HIR and older nominal-only method lookup paths. Actual
+                        // generic method checking uses the candidate list below.
+                        self.environment.method_impl_generic_parameters
+                            .entry(target_key.clone())
+                            .or_insert_with(|| impl_generic_parameters.to_vec());
+                        self.environment.method_impl_target_types
+                            .entry(target_key)
+                            .or_insert_with(|| target_pattern.clone());
                     }
                     self.check_function_body(
                         name,

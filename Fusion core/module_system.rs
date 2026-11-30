@@ -3017,10 +3017,22 @@ pub fn resolve_hir_method_by_id(
             }
         }
     }
-    if inherent.len() == 1 {
-        return Ok(inherent.remove(0));
+    // Several disjoint generic inherent impls may provide the same method
+    // name for one nominal receiver (for example Container<num> and
+    // Container<string>). They intentionally share the same nominal HIR
+    // method identity; concrete selection is performed later using the full
+    // applied receiver type. Collapse those identical identities here rather
+    // than treating the specialized candidates as an ambiguity.
+    let mut unique_inherent = Vec::new();
+    for method in inherent {
+        if !unique_inherent.contains(&method) {
+            unique_inherent.push(method);
+        }
     }
-    if inherent.len() > 1 {
+    if unique_inherent.len() == 1 {
+        return Ok(unique_inherent.remove(0));
+    }
+    if unique_inherent.len() > 1 {
         return Err(format!(
             "ambiguous inherent method '{}.{}'",
             receiver_id.name, method_name
