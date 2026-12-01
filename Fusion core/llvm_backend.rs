@@ -1172,6 +1172,10 @@ entry:
 
     fn emit_preamble(&mut self) {
         self.module.push_str("; Fusion LLVM IR\n");
+        // Stage 3.1 establishes the canonical first-class callable value. It is
+        // intentionally not used for source function storage/calls until the
+        // subsequent ordinary-function-value and indirect-call stages.
+        self.module.push_str("%FusionCallable = type { ptr, ptr }\n");
         // Keep source declaration identities visible in generated artifacts.
         // This deterministic manifest is also consumed by downstream tooling
         // that needs to map backend symbols back to module-qualified types.
@@ -4243,6 +4247,17 @@ fn llvm_escape(s: &str) -> String {
 mod hir_layout_tests {
     use super::*;
     use crate::hir::{HirDefinitionId, HirDefinitionKind};
+
+    #[test]
+    fn emitted_module_declares_the_native_callable_pair() {
+        let source = "main:\n    print(42)\n";
+        let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let mut parser = crate::parser::Parser::new(tokens);
+        let program = parser.parse().expect("source should parse");
+        let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
+        assert!(ir.contains("%FusionCallable = type { ptr, ptr }"));
+    }
 
     #[test]
     fn emits_c_abi_declaration_and_width_converting_call() {

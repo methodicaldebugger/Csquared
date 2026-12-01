@@ -261,6 +261,44 @@ impl Interpreter {
         }
     }
 
+    /// Merge two observations of a runtime type. Unknown information can be
+    /// refined by a later concrete observation, including inside nested types.
+    /// Conflicting observations deliberately become Unknown rather than letting
+    /// the first element of a collection dictate an incorrect generic argument.
+    fn merge_runtime_types(left: &Type, right: &Type) -> Type {
+        if matches!(left, Type::Unknown) { return right.clone(); }
+        if matches!(right, Type::Unknown) { return left.clone(); }
+        match (left, right) {
+            (Type::Array(a), Type::Array(b)) => Type::Array(Box::new(Self::merge_runtime_types(a, b))),
+            (Type::Iterator(a), Type::Iterator(b)) => Type::Iterator(Box::new(Self::merge_runtime_types(a, b))),
+            (Type::Option(a), Type::Option(b)) => Type::Option(Box::new(Self::merge_runtime_types(a, b))),
+            (Type::Task(a), Type::Task(b)) => Type::Task(Box::new(Self::merge_runtime_types(a, b))),
+            (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => Type::Tuple(
+                a.iter().zip(b).map(|(a, b)| Self::merge_runtime_types(a, b)).collect()
+            ),
+            (Type::HashMap(ak, av), Type::HashMap(bk, bv)) => Type::HashMap(
+                Box::new(Self::merge_runtime_types(ak, bk)),
+                Box::new(Self::merge_runtime_types(av, bv)),
+            ),
+            (Type::Result(ao, ae), Type::Result(bo, be)) => Type::Result(
+                Box::new(Self::merge_runtime_types(ao, bo)),
+                Box::new(Self::merge_runtime_types(ae, be)),
+            ),
+            (Type::Applied(ac, aa), Type::Applied(bc, ba)) if aa.len() == ba.len() => {
+                Type::Applied(
+                    Box::new(Self::merge_runtime_types(ac, bc)),
+                    aa.iter().zip(ba).map(|(a, b)| Self::merge_runtime_types(a, b)).collect(),
+                )
+            }
+            (Type::Function(ap, ar), Type::Function(bp, br)) if ap.len() == bp.len() => Type::Function(
+                ap.iter().zip(bp).map(|(a, b)| Self::merge_runtime_types(a, b)).collect(),
+                Box::new(Self::merge_runtime_types(ar, br)),
+            ),
+            _ if left == right => left.clone(),
+            _ => Type::Unknown,
+        }
+    }
+
     /// Reconstruct the most precise runtime type available for a value.
     /// Generic arguments are carried by user-defined nominal values so dispatch
     /// can distinguish applications such as `Container<Option<num>>`.
@@ -271,23 +309,25 @@ impl Interpreter {
             Value::Boolean(_) => Type::Bool,
             Value::String(_) => Type::String,
             Value::Array(values) => Type::Array(Box::new(
-                values.first().map(|value| self.runtime_type_of_value(value))
+                values.iter().map(|value| self.runtime_type_of_value(value))
+                    .reduce(|left, right| Self::merge_runtime_types(&left, &right))
                     .unwrap_or(Type::Unknown),
             )),
             Value::Tuple(values) => Type::Tuple(
                 values.iter().map(|value| self.runtime_type_of_value(value)).collect(),
             ),
             Value::HashMap(entries) => {
-                let (key, value) = entries.first()
-                    .map(|(key, value)| (
-                        self.runtime_type_of_value(key),
-                        self.runtime_type_of_value(value),
-                    ))
-                    .unwrap_or((Type::Unknown, Type::Unknown));
+                let (key, value) = entries.iter().map(|(key, value)| (
+                    self.runtime_type_of_value(key), self.runtime_type_of_value(value),
+                )).reduce(|(left_key, left_value), (right_key, right_value)| (
+                    Self::merge_runtime_types(&left_key, &right_key),
+                    Self::merge_runtime_types(&left_value, &right_value),
+                )).unwrap_or((Type::Unknown, Type::Unknown));
                 Type::HashMap(Box::new(key), Box::new(value))
             }
             Value::Iterator(values) => Type::Iterator(Box::new(
-                values.first().map(|value| self.runtime_type_of_value(value))
+                values.iter().map(|value| self.runtime_type_of_value(value))
+                    .reduce(|left, right| Self::merge_runtime_types(&left, &right))
                     .unwrap_or(Type::Unknown),
             )),
             Value::Struct { name, type_arguments, .. } => {
@@ -436,6 +476,21 @@ impl Interpreter {
                     Self::unify_runtime_generic_pattern(constructor, actual_constructor, substitutions)
                         && arguments.iter().zip(actual_arguments).all(|(pattern, actual)|
                             Self::unify_runtime_generic_pattern(pattern, actual, substitutions))
+                }
+                _ => false,
+            },
+            // Function signatures can themselves be specialized impl targets.
+            // Recurse through parameters and the return type so repeated generic
+            // variables are bound consistently, just as they are by static
+            // impl-target matching. A compatibility-only check here would miss
+            // substitutions and could accept fn(num) -> string for fn(T) -> T.
+            Type::Function(parameters, result) => match actual {
+                Type::Function(actual_parameters, actual_result)
+                    if parameters.len() == actual_parameters.len() =>
+                {
+                    parameters.iter().zip(actual_parameters).all(|(pattern, actual)|
+                        Self::unify_runtime_generic_pattern(pattern, actual, substitutions))
+                        && Self::unify_runtime_generic_pattern(result, actual_result, substitutions)
                 }
                 _ => false,
             },
@@ -4739,6 +4794,50 @@ mod call_depth_tests {
     }
 
     #[test]
+    fn runtime_collection_types_merge_nested_unknowns_across_all_elements() {
+        let interpreter = Interpreter::new();
+        let array = Value::Array(vec![
+            Value::Option(None),
+            Value::Option(Some(Box::new(Value::String("known".to_string())))),
+        ]);
+        assert_eq!(
+            interpreter.runtime_type_of_value(&array),
+            Type::Array(Box::new(Type::Option(Box::new(Type::String))))
+        );
+
+        let map = Value::HashMap(vec![
+            (Value::String("first".to_string()), Value::Option(None)),
+            (Value::String("second".to_string()), Value::Option(Some(Box::new(Value::Number(9))))),
+        ]);
+        assert_eq!(
+            interpreter.runtime_type_of_value(&map),
+            Type::HashMap(
+                Box::new(Type::String),
+                Box::new(Type::Option(Box::new(Type::Num))),
+            )
+        );
+
+        let iterator = Value::Iterator(vec![
+            Value::Option(None),
+            Value::Option(Some(Box::new(Value::Boolean(true)))),
+        ]);
+        assert_eq!(
+            interpreter.runtime_type_of_value(&iterator),
+            Type::Iterator(Box::new(Type::Option(Box::new(Type::Bool))))
+        );
+    }
+
+    #[test]
+    fn conflicting_runtime_collection_observations_do_not_claim_a_concrete_type() {
+        let interpreter = Interpreter::new();
+        let array = Value::Array(vec![Value::Number(1), Value::String("two".to_string())]);
+        assert_eq!(
+            interpreter.runtime_type_of_value(&array),
+            Type::Array(Box::new(Type::Unknown))
+        );
+    }
+
+    #[test]
     fn runtime_values_preserve_applied_generic_type_arguments() {
         let interpreter = Interpreter::new();
         let value = Value::Struct {
@@ -4802,5 +4901,122 @@ mod call_depth_tests {
     #[should_panic(expected = "boom")]
     fn run_with_large_stack_propagates_panics_unchanged() {
         run_with_large_stack(|| -> () { panic!("boom") });
+    }
+}
+
+
+#[cfg(test)]
+mod runtime_dispatch_pattern_parity_tests {
+    use super::*;
+
+    fn cases() -> Vec<(&'static str, Type, Type, bool)> {
+        vec![
+            (
+                "repeated generic tuple matches equal arguments",
+                Type::Tuple(vec![Type::Generic("T".into()), Type::Generic("T".into())]),
+                Type::Tuple(vec![Type::Num, Type::Num]),
+                true,
+            ),
+            (
+                "repeated generic tuple rejects unequal arguments",
+                Type::Tuple(vec![Type::Generic("T".into()), Type::Generic("T".into())]),
+                Type::Tuple(vec![Type::Num, Type::String]),
+                false,
+            ),
+            (
+                "unknown nested observation can be refined",
+                Type::Tuple(vec![
+                    Type::Generic("T".into()),
+                    Type::Option(Box::new(Type::Generic("T".into()))),
+                ]),
+                Type::Tuple(vec![Type::Num, Type::Option(Box::new(Type::Unknown))]),
+                true,
+            ),
+            (
+                "nested array and option pattern matches",
+                Type::Array(Box::new(Type::Option(Box::new(Type::Generic("T".into()))))),
+                Type::Array(Box::new(Type::Option(Box::new(Type::String)))),
+                true,
+            ),
+            (
+                "map and result pattern matches repeated generic",
+                Type::HashMap(
+                    Box::new(Type::Generic("T".into())),
+                    Box::new(Type::Result(
+                        Box::new(Type::Generic("T".into())),
+                        Box::new(Type::String),
+                    )),
+                ),
+                Type::HashMap(
+                    Box::new(Type::Num),
+                    Box::new(Type::Result(Box::new(Type::Num), Box::new(Type::String))),
+                ),
+                true,
+            ),
+            (
+                "map and result pattern rejects conflicting repeated generic",
+                Type::HashMap(
+                    Box::new(Type::Generic("T".into())),
+                    Box::new(Type::Result(
+                        Box::new(Type::Generic("T".into())),
+                        Box::new(Type::String),
+                    )),
+                ),
+                Type::HashMap(
+                    Box::new(Type::Num),
+                    Box::new(Type::Result(Box::new(Type::Bool), Box::new(Type::String))),
+                ),
+                false,
+            ),
+            (
+                "function parameter and return share one generic",
+                Type::Function(
+                    vec![Type::Generic("T".into())],
+                    Box::new(Type::Generic("T".into())),
+                ),
+                Type::Function(vec![Type::Num], Box::new(Type::Num)),
+                true,
+            ),
+            (
+                "function parameter and return reject inconsistent generic",
+                Type::Function(
+                    vec![Type::Generic("T".into())],
+                    Box::new(Type::Generic("T".into())),
+                ),
+                Type::Function(vec![Type::Num], Box::new(Type::String)),
+                false,
+            ),
+            (
+                "applied nominal pattern checks constructor and arguments",
+                Type::Applied(
+                    Box::new(Type::Struct("Box".into())),
+                    vec![Type::Generic("T".into())],
+                ),
+                Type::Applied(Box::new(Type::Struct("Box".into())), vec![Type::Num]),
+                true,
+            ),
+            (
+                "applied nominal pattern rejects a different constructor",
+                Type::Applied(
+                    Box::new(Type::Struct("Box".into())),
+                    vec![Type::Generic("T".into())],
+                ),
+                Type::Applied(Box::new(Type::Struct("Crate".into())), vec![Type::Num]),
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn runtime_impl_pattern_matching_covers_dispatch_conformance_matrix() {
+        for (label, pattern, actual, expected) in cases() {
+            let mut substitutions = HashMap::new();
+            let matched = Interpreter::unify_runtime_generic_pattern(
+                &pattern,
+                &actual,
+                &mut substitutions,
+            );
+            assert_eq!(matched, expected, "runtime matcher: {label}");
+        }
     }
 }

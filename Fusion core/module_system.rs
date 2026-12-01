@@ -2386,16 +2386,28 @@ fn statement_span(statement: &Statement) -> crate::span::Span {
 }
 
 #[cfg(test)]
+fn unique_test_nonce() -> String {
+    // Timestamps alone can collide when tests run in parallel (coarse clock
+    // resolution, notably on Windows), so tests would share one temp
+    // directory and clobber each other's files. A process-wide counter makes
+    // every call unique.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{}-{}", nanos, COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-modules-{}-{}",
                 std::process::id(),
@@ -8584,15 +8596,11 @@ fn find_exported_definition_provider<'a>(
 mod qualified_hir_resolution_tests {
     use super::*;
     use crate::hir::HirDefinitionKind;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-resolve-{}-{}",
                 std::process::id(),
@@ -8780,15 +8788,11 @@ mod qualified_hir_resolution_tests {
 mod unqualified_hir_resolution_tests {
     use super::*;
     use crate::hir::HirDefinitionKind;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-unqualified-{}-{}",
                 std::process::id(),
@@ -8863,15 +8867,11 @@ mod unqualified_hir_resolution_tests {
 mod hir_type_registry_tests {
     use super::*;
     use crate::hir::{HirDefinitionId, HirDefinitionKind, HirTypeShape};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-types-{}-{}",
                 std::process::id(),
@@ -8974,15 +8974,11 @@ mod hir_type_registry_tests {
 mod hir_type_name_resolution_tests {
     use super::*;
     use crate::hir::{HirDefinitionId, HirDefinitionKind};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-type-name-{}-{}",
                 std::process::id(),
@@ -9057,15 +9053,11 @@ mod hir_type_name_resolution_tests {
 mod hir_member_resolution_tests {
     use super::*;
     use crate::hir::{HirDefinitionId, HirDefinitionKind};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-members-{}-{}",
                 std::process::id(),
@@ -9142,15 +9134,11 @@ mod hir_member_resolution_tests {
 #[cfg(test)]
 mod hir_type_reference_validation_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-type-refs-{}-{}",
                 std::process::id(),
@@ -9210,15 +9198,11 @@ mod hir_type_reference_validation_tests {
 #[cfg(test)]
 mod hir_constructor_resolution_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-constructors-{}-{}",
                 std::process::id(),
@@ -9355,15 +9339,11 @@ mod hir_constructor_resolution_tests {
 #[cfg(test)]
 mod hir_expression_member_resolution_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-members-{}-{}",
                 std::process::id(),
@@ -9441,15 +9421,11 @@ mod hir_expression_member_resolution_tests {
 mod hir_expression_type_propagation_tests {
     use super::*;
     use crate::hir::HirDefinitionKind;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-type-flow-{}-{}",
                 std::process::id(),
@@ -9515,15 +9491,11 @@ mod hir_expression_type_propagation_tests {
 mod hir_pattern_binding_type_tests {
     use super::*;
     use crate::hir::HirDefinitionKind;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-pattern-binding-types-{}-{}",
                 std::process::id(),
@@ -9612,15 +9584,11 @@ mod hir_pattern_binding_type_tests {
 #[cfg(test)]
 mod hir_nominal_value_validation_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-nominal-values-{}-{}",
                 std::process::id(),
@@ -9753,15 +9721,11 @@ mod backend_type_identity_tests {
 #[cfg(test)]
 mod hir_trait_signature_validation_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-trait-signatures-{}-{}",
                 std::process::id(),
@@ -10047,15 +10011,11 @@ mod hir_structural_type_tests {
 mod hir_structural_local_environment_tests {
     use super::*;
     use crate::hir::HirType as T;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempProject(PathBuf);
     impl TempProject {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = unique_test_nonce();
             let path = std::env::temp_dir().join(format!(
                 "fusion-hir-local-types-{}-{}",
                 std::process::id(),

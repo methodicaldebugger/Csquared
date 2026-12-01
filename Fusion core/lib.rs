@@ -17,6 +17,7 @@ pub mod ir;
 pub mod lexer;
 pub mod llvm_backend;
 pub mod module_system;
+pub mod native_callable;
 pub mod name_resolution;
 pub mod net_ext;
 pub mod os_ext;
@@ -550,7 +551,13 @@ fn extract_package_llvm_unit(
             selected_globals.push(definition.clone());
         }
     }
-    if selected.is_empty() && selected_globals.is_empty() && type_definitions.is_empty() {
+    // The callable pair is a shared ABI declaration emitted by every LLVM
+    // module. It is not package-owned content and must not make an otherwise
+    // empty package look as though it contains functions or nominal types.
+    let has_package_type_definitions = type_definitions
+        .iter()
+        .any(|definition| !definition.starts_with("%FusionCallable = type "));
+    if selected.is_empty() && selected_globals.is_empty() && !has_package_type_definitions {
         // A package can legitimately contain only an application entrypoint or
         // declarations. If nominal types exist, retain their stable identified
         // layouts even when no package function currently constructs them.

@@ -401,6 +401,24 @@ fn disjoint_specialized_impls_dispatch_by_complete_runtime_receiver_type() {
 }
 
 #[test]
+fn specialized_dispatch_refines_unknowns_from_later_collection_elements() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<Option<T>[]>:
+    fn kind(self: Container<Option<T>[]>) -> string:
+        return "optional strings"
+
+main:
+    values = Container(value: [None, Some("known")])
+    print(values.kind())
+"#;
+    let expected = vec!["optional strings"];
+    assert_eq!(run_single_file(source), expected);
+    assert_eq!(run_as_project(source), expected);
+}
+
+#[test]
 fn specialized_impl_dispatch_rejects_receivers_without_a_matching_target() {
     let source = r#"struct Container<T>:
     value: T
@@ -423,4 +441,62 @@ main:
         error.contains("No implementation") || error.contains("not available"),
         "{error}"
     );
+}
+
+#[test]
+fn static_and_runtime_dispatch_agree_on_repeated_generic_variables() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<(T, T)>:
+    fn kind(self: Container<(T, T)>) -> string:
+        return "repeated"
+
+main:
+    matching = Container(value: (10, 20))
+    print(matching.kind())
+"#;
+    let expected = vec!["repeated"];
+    assert_eq!(run_single_file(source), expected);
+    assert_eq!(run_as_project(source), expected);
+}
+
+#[test]
+fn static_dispatch_rejects_repeated_generic_variable_mismatch() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<(T, T)>:
+    fn kind(self: Container<(T, T)>) -> string:
+        return "repeated"
+
+main:
+    mismatching = Container(value: (10, "twenty"))
+    print(mismatching.kind())
+"#;
+    let error = fusion::compile_source(source)
+        .expect_err("one impl type variable cannot match both num and string");
+    assert!(
+        error.contains("not available for receiver type")
+            || error.contains("No implementation"),
+        "{error}"
+    );
+}
+
+#[test]
+fn specialized_receiver_and_method_generics_remain_independent_at_runtime() {
+    let source = r#"struct Container<T>:
+    value: T
+
+impl<T> Container<Option<T>>:
+    fn echo<U>(self: Container<Option<T>>, value: U) -> U:
+        return value
+
+main:
+    optional = Container(value: Some(42))
+    print(optional.echo<string>("method generic"))
+"#;
+    let expected = vec!["method generic"];
+    assert_eq!(run_single_file(source), expected);
+    assert_eq!(run_as_project(source), expected);
 }

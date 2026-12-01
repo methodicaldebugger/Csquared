@@ -5900,3 +5900,120 @@ mod type_expression_conversion_tests {
     }
 
 }
+
+
+#[cfg(test)]
+mod specialized_dispatch_pattern_parity_tests {
+    use super::*;
+
+    fn cases() -> Vec<(&'static str, Type, Type, bool)> {
+        vec![
+            (
+                "repeated generic tuple matches equal arguments",
+                Type::Tuple(vec![Type::Generic("T".into()), Type::Generic("T".into())]),
+                Type::Tuple(vec![Type::Num, Type::Num]),
+                true,
+            ),
+            (
+                "repeated generic tuple rejects unequal arguments",
+                Type::Tuple(vec![Type::Generic("T".into()), Type::Generic("T".into())]),
+                Type::Tuple(vec![Type::Num, Type::String]),
+                false,
+            ),
+            (
+                "unknown nested observation can be refined",
+                Type::Tuple(vec![
+                    Type::Generic("T".into()),
+                    Type::Option(Box::new(Type::Generic("T".into()))),
+                ]),
+                Type::Tuple(vec![Type::Num, Type::Option(Box::new(Type::Unknown))]),
+                true,
+            ),
+            (
+                "nested array and option pattern matches",
+                Type::Array(Box::new(Type::Option(Box::new(Type::Generic("T".into()))))),
+                Type::Array(Box::new(Type::Option(Box::new(Type::String)))),
+                true,
+            ),
+            (
+                "map and result pattern matches repeated generic",
+                Type::HashMap(
+                    Box::new(Type::Generic("T".into())),
+                    Box::new(Type::Result(
+                        Box::new(Type::Generic("T".into())),
+                        Box::new(Type::String),
+                    )),
+                ),
+                Type::HashMap(
+                    Box::new(Type::Num),
+                    Box::new(Type::Result(Box::new(Type::Num), Box::new(Type::String))),
+                ),
+                true,
+            ),
+            (
+                "map and result pattern rejects conflicting repeated generic",
+                Type::HashMap(
+                    Box::new(Type::Generic("T".into())),
+                    Box::new(Type::Result(
+                        Box::new(Type::Generic("T".into())),
+                        Box::new(Type::String),
+                    )),
+                ),
+                Type::HashMap(
+                    Box::new(Type::Num),
+                    Box::new(Type::Result(Box::new(Type::Bool), Box::new(Type::String))),
+                ),
+                false,
+            ),
+            (
+                "function parameter and return share one generic",
+                Type::Function(
+                    vec![Type::Generic("T".into())],
+                    Box::new(Type::Generic("T".into())),
+                ),
+                Type::Function(vec![Type::Num], Box::new(Type::Num)),
+                true,
+            ),
+            (
+                "function parameter and return reject inconsistent generic",
+                Type::Function(
+                    vec![Type::Generic("T".into())],
+                    Box::new(Type::Generic("T".into())),
+                ),
+                Type::Function(vec![Type::Num], Box::new(Type::String)),
+                false,
+            ),
+            (
+                "applied nominal pattern checks constructor and arguments",
+                Type::Applied(
+                    Box::new(Type::Struct("Box".into())),
+                    vec![Type::Generic("T".into())],
+                ),
+                Type::Applied(Box::new(Type::Struct("Box".into())), vec![Type::Num]),
+                true,
+            ),
+            (
+                "applied nominal pattern rejects a different constructor",
+                Type::Applied(
+                    Box::new(Type::Struct("Box".into())),
+                    vec![Type::Generic("T".into())],
+                ),
+                Type::Applied(Box::new(Type::Struct("Crate".into())), vec![Type::Num]),
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn static_impl_pattern_matching_covers_dispatch_conformance_matrix() {
+        for (label, pattern, actual, expected) in cases() {
+            let mut substitutions = HashMap::new();
+            let matched = TypeChecker::match_impl_target_pattern(
+                &pattern,
+                &actual,
+                &mut substitutions,
+            );
+            assert_eq!(matched, expected, "static matcher: {label}");
+        }
+    }
+}
