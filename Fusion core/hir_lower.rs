@@ -141,6 +141,8 @@ impl HirLowerer {
             });
         }
         let resolved_calls = crate::module_system::resolve_hir_calls(project)?;
+        let resolved_function_references =
+            crate::module_system::resolve_hir_function_references(project)?;
         let resolved_local_types = crate::module_system::resolve_hir_local_types(project)?;
         let bodies = crate::hir_body::build_project_bodies_with_calls(
             &modules,
@@ -151,6 +153,7 @@ impl HirLowerer {
             entry_module: project.entry_module.clone(),
             modules,
             resolved_calls,
+            resolved_function_references,
             resolved_local_types,
             bodies,
         })
@@ -697,10 +700,16 @@ impl HirLowerer {
             Expression::Float { value, .. } => HirExpression::Float(*value),
             Expression::Boolean { value, .. } => HirExpression::Boolean(*value),
             Expression::String { value, .. } => HirExpression::String(value.clone()),
-            Expression::Identifier { name, .. } => HirExpression::Identifier(name.clone()),
+            Expression::Identifier { name, span } => HirExpression::Identifier {
+                name: name.clone(),
+                span: Some(*span),
+            },
             // Preserve the hoisted code symbol in compatibility HIR. The interpreter carries
             // captures separately; native closure environments and indirect calls are future work.
-            Expression::Closure { name, .. } => HirExpression::Identifier(name.clone()),
+            Expression::Closure { name, span, .. } => HirExpression::Identifier {
+                name: name.clone(),
+                span: Some(*span),
+            },
             Expression::Array { elements, .. } => HirExpression::Array(
                 elements
                     .iter()

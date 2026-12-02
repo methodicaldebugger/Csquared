@@ -2672,6 +2672,61 @@ mod tests {
     }
 
     #[test]
+    fn hir_function_value_references_resolve_qualified_imports() {
+        let p = TempProject::new();
+        p.write(
+            "main.fusion",
+            "import math\nfn local() -> num:\n    return 5\nmain:\n    let operation = math.double\n    let local_operation = local\n    print(1)\n",
+        );
+        p.write(
+            "math.fusion",
+            "pub fn double(value: num) -> num:\n    return value * 2\n",
+        );
+        let project = load_project_with_metadata(p.0.join("main.fusion")).unwrap();
+        let references = resolve_hir_function_references(&project).unwrap();
+        let resolved = references
+            .iter()
+            .find(|reference| reference.module == "crate")
+            .expect("qualified function value should resolve");
+        assert_eq!(resolved.declaration.module, "math");
+        assert_eq!(resolved.declaration.name, "double");
+        assert_eq!(
+            resolved.declaration.kind,
+            crate::hir::HirDefinitionKind::Function
+        );
+        assert_eq!(
+            resolved.signature,
+            crate::hir::HirType::Function {
+                parameters: vec![crate::hir::HirType::Num],
+                return_type: Box::new(crate::hir::HirType::Num),
+            }
+        );
+        assert!(resolved.generic_parameters.is_empty());
+        assert!(!resolved.is_async);
+        let local = references
+            .iter()
+            .find(|reference| reference.module == "crate" && reference.declaration.name == "local")
+            .expect("local function value should resolve");
+        assert_eq!(local.declaration.module, "crate");
+    }
+
+    #[test]
+    fn hir_function_value_references_respect_local_shadowing() {
+        let p = TempProject::new();
+        p.write(
+            "main.fusion",
+            "fn helper() -> num:\n    return 7\nmain:\n    let helper = 3\n    let operation = helper\n    print(operation)\n",
+        );
+        let project = load_project_with_metadata(p.0.join("main.fusion")).unwrap();
+        let references = resolve_hir_function_references(&project).unwrap();
+        assert!(
+            references.is_empty(),
+            "a local variable must shadow the same-named function value: {:?}",
+            references
+        );
+    }
+
+    #[test]
     fn hir_index_keeps_declarations_module_qualified() {
         let p = TempProject::new();
         p.write(
@@ -5091,6 +5146,373 @@ fn resolve_function_identity(
             Err(error) => Err(error),
         }
     }
+}
+
+
+fn resolved_function_value_signature(
+    project: &Project,
+    declaration: &crate::hir::HirDefinitionId,
+) -> Result<(Vec<String>, crate::hir::HirType, bool), String> {
+    use crate::hir::HirType;
+    let owner = project
+        .modules
+        .iter()
+        .find(|candidate| candidate.name == declaration.module)
+        .ok_or_else(|| format!("function module '{}' is not loaded", declaration.module))?;
+    for statement in &owner.statements {
+        if let Statement::Function {
+            name,
+            generic_parameters,
+            parameters,
+            return_type,
+            is_async,
+            ..
+        } = statement
+        {
+            if name == &mangle_function(&owner.name, &declaration.name)
+                || name == &declaration.name
+            {
+                let parameter_types = parameters
+                    .iter()
+                    .map(|parameter| match &parameter.type_name {
+                        Some(annotation) => resolve_hir_type_expr(
+                            project,
+                            &owner.name,
+                            annotation.expression(),
+                            generic_parameters,
+                        ),
+                        None => Ok(HirType::Unknown),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let result_type = match return_type {
+                    Some(annotation) => resolve_hir_type_expr(
+                        project,
+                        &owner.name,
+                        annotation.expression(),
+                        generic_parameters,
+                    )?,
+                    None => HirType::Void,
+                };
+                return Ok((
+                    generic_parameters.clone(),
+                    HirType::Function {
+                        parameters: parameter_types,
+                        return_type: Box::new(result_type),
+                    },
+                    *is_async,
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "resolved function identity '{}::{}' has no declaration",
+        declaration.module, declaration.name
+    ))
+}
+
+/// Resolve bare function identifiers independently of call sites. These records
+/// are consumed by backend stages that lower functions as values.
+pub fn resolve_hir_function_references(
+    project: &Project,
+) -> Result<Vec<crate::hir::HirResolvedFunctionReference>, String> {
+    let mut resolved = Vec::new();
+    for module in &project.modules {
+        let mut shadowed = std::collections::HashSet::new();
+        collect_function_references_in_statements(
+            project,
+            &module.name,
+            &module.statements,
+            &mut shadowed,
+            &mut resolved,
+        )?;
+    }
+    resolved.sort_by(|a, b| {
+        (&a.module, a.span.start, a.span.end, &a.declaration).cmp(&(
+            &b.module,
+            b.span.start,
+            b.span.end,
+            &b.declaration,
+        ))
+    });
+    resolved.dedup_by(|a, b| a.module == b.module && a.span == b.span);
+    Ok(resolved)
+}
+
+fn collect_function_references_in_statements(
+    project: &Project,
+    module: &str,
+    statements: &[Statement],
+    shadowed: &mut std::collections::HashSet<String>,
+    output: &mut Vec<crate::hir::HirResolvedFunctionReference>,
+) -> Result<(), String> {
+    use crate::ast::Statement as S;
+    for statement in statements {
+        match statement {
+            S::VariableDeclarations { declarations, .. } => {
+                for declaration in declarations {
+                    if let Some(value) = &declaration.value {
+                        collect_function_references_in_expression(
+                            project, module, value, shadowed, output,
+                        )?;
+                    }
+                    shadowed.insert(declaration.name.clone());
+                }
+            }
+            S::ConstDeclaration { name, value, .. } => {
+                collect_function_references_in_expression(
+                    project, module, value, shadowed, output,
+                )?;
+                shadowed.insert(name.clone());
+            }
+            S::Assignment { target, value, .. } => {
+                // An assignment target is a binding/reference location, not a
+                // function value. Its RHS may still contain function values.
+                collect_function_references_in_expression(
+                    project, module, value, shadowed, output,
+                )?;
+                if let crate::ast::Expression::Identifier { name, .. } = target {
+                    shadowed.insert(name.clone());
+                }
+            }
+            S::Function { parameters, body, .. } => {
+                let mut nested = shadowed.clone();
+                for parameter in parameters {
+                    nested.insert(parameter.name.clone());
+                }
+                collect_function_references_in_statements(
+                    project, module, body, &mut nested, output,
+                )?;
+            }
+            S::Main { body, .. } => {
+                let mut main_scope = shadowed.clone();
+                collect_function_references_in_statements(
+                    project, module, body, &mut main_scope, output,
+                )?;
+            }
+            S::Impl { methods, .. } => {
+                for method in methods {
+                    if let S::Function { parameters, body, .. } = method {
+                        let mut nested = shadowed.clone();
+                        for parameter in parameters {
+                            nested.insert(parameter.name.clone());
+                        }
+                        collect_function_references_in_statements(
+                            project, module, body, &mut nested, output,
+                        )?;
+                    }
+                }
+            }
+            S::Match { expression, arms, .. } => {
+                collect_function_references_in_expression(
+                    project, module, expression, shadowed, output,
+                )?;
+                for arm in arms {
+                    let mut nested = shadowed.clone();
+                    collect_pattern_names(&arm.pattern, &mut nested);
+                    if let Some(guard) = &arm.guard {
+                        collect_function_references_in_expression(
+                            project, module, guard, &nested, output,
+                        )?;
+                    }
+                    collect_function_references_in_statements(
+                        project, module, &arm.body, &mut nested, output,
+                    )?;
+                }
+            }
+            S::If { condition, body, else_body, .. } => {
+                collect_function_references_in_expression(
+                    project, module, condition, shadowed, output,
+                )?;
+                let mut then_scope = shadowed.clone();
+                collect_function_references_in_statements(
+                    project, module, body, &mut then_scope, output,
+                )?;
+                if let Some(other) = else_body {
+                    let mut else_scope = shadowed.clone();
+                    collect_function_references_in_statements(
+                        project, module, other, &mut else_scope, output,
+                    )?;
+                }
+            }
+            S::While { condition, body, .. } => {
+                collect_function_references_in_expression(
+                    project, module, condition, shadowed, output,
+                )?;
+                let mut nested = shadowed.clone();
+                collect_function_references_in_statements(
+                    project, module, body, &mut nested, output,
+                )?;
+            }
+            S::For { variable, start, end, body, .. } => {
+                collect_function_references_in_expression(
+                    project, module, start, shadowed, output,
+                )?;
+                collect_function_references_in_expression(
+                    project, module, end, shadowed, output,
+                )?;
+                let mut nested = shadowed.clone();
+                nested.insert(variable.clone());
+                collect_function_references_in_statements(
+                    project, module, body, &mut nested, output,
+                )?;
+            }
+            S::ForEach { variable, iterable, body, .. } => {
+                collect_function_references_in_expression(
+                    project, module, iterable, shadowed, output,
+                )?;
+                let mut nested = shadowed.clone();
+                nested.insert(variable.clone());
+                collect_function_references_in_statements(
+                    project, module, body, &mut nested, output,
+                )?;
+            }
+            S::Expression { expression, .. }
+            | S::Call { expression, .. }
+            | S::Defer { expression, .. } => {
+                collect_function_references_in_expression(
+                    project, module, expression, shadowed, output,
+                )?;
+            }
+            S::Return { value: Some(value), .. } => {
+                collect_function_references_in_expression(
+                    project, module, value, shadowed, output,
+                )?;
+            }
+            S::Return { value: None, .. }
+            | S::Import { .. }
+            | S::Struct { .. }
+            | S::Enum { .. }
+            | S::Trait { .. }
+            | S::Break { .. }
+            | S::Continue { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_pattern_names(
+    pattern: &crate::ast::Pattern,
+    names: &mut std::collections::HashSet<String>,
+) {
+    use crate::ast::PatternKind as P;
+    match &pattern.kind {
+        P::Identifier(name) => { names.insert(name.clone()); }
+        P::Variant { bindings, .. } | P::Tuple(bindings) | P::Or(bindings) => {
+            for binding in bindings { collect_pattern_names(binding, names); }
+        }
+        P::Struct { fields, .. } => {
+            for (_, binding) in fields { collect_pattern_names(binding, names); }
+        }
+        P::At { name, pattern } => {
+            names.insert(name.clone());
+            collect_pattern_names(pattern, names);
+        }
+        P::Wildcard | P::Number(_) | P::Float(_) | P::String(_) | P::Boolean(_) | P::Range { .. } => {}
+    }
+}
+
+fn qualified_function_reference_name(
+    object: &crate::ast::Expression,
+    property: &str,
+) -> Option<(String, String)> {
+    use crate::ast::Expression as E;
+    match object {
+        E::Identifier { name, .. } => Some((format!("{}.{}", name, property), name.clone())),
+        E::Property { object, name, .. } => {
+            let (prefix, base) = qualified_function_reference_name(object, name)?;
+            Some((format!("{}.{}", prefix, property), base))
+        }
+        _ => None,
+    }
+}
+
+fn collect_function_references_in_expression(
+    project: &Project,
+    module: &str,
+    expression: &crate::ast::Expression,
+    shadowed: &std::collections::HashSet<String>,
+    output: &mut Vec<crate::hir::HirResolvedFunctionReference>,
+) -> Result<(), String> {
+    use crate::ast::Expression as E;
+    match expression {
+        E::Identifier { name, span } if !shadowed.contains(name) => {
+            if let Some(declaration) = resolve_function_identity(project, module, name)? {
+                let (generic_parameters, signature, is_async) =
+                    resolved_function_value_signature(project, &declaration)?;
+                output.push(crate::hir::HirResolvedFunctionReference {
+                    module: module.to_string(),
+                    span: *span,
+                    declaration,
+                    generic_parameters,
+                    signature,
+                    is_async,
+                });
+            }
+        }
+        E::Array { elements, .. } | E::Tuple { elements, .. } => {
+            for value in elements {
+                collect_function_references_in_expression(project, module, value, shadowed, output)?;
+            }
+        }
+        E::Index { array, index, .. } => {
+            collect_function_references_in_expression(project, module, array, shadowed, output)?;
+            collect_function_references_in_expression(project, module, index, shadowed, output)?;
+        }
+        E::Property { object, name, span } => {
+            if let Some((qualified, base)) = qualified_function_reference_name(object, name) {
+                if !shadowed.contains(&base) {
+                    if let Some(declaration) =
+                        resolve_function_identity(project, module, &qualified)?
+                    {
+                        let (generic_parameters, signature, is_async) =
+                            resolved_function_value_signature(project, &declaration)?;
+                        output.push(crate::hir::HirResolvedFunctionReference {
+                            module: module.to_string(),
+                            span: *span,
+                            declaration,
+                            generic_parameters,
+                            signature,
+                            is_async,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+            collect_function_references_in_expression(project, module, object, shadowed, output)?;
+        }
+        E::Await { expression: object, .. }
+        | E::Unary { expression: object, .. }
+        | E::Conversion { expression: object, .. } => {
+            collect_function_references_in_expression(project, module, object, shadowed, output)?;
+        }
+        E::Binary { left, right, .. } => {
+            collect_function_references_in_expression(project, module, left, shadowed, output)?;
+            collect_function_references_in_expression(project, module, right, shadowed, output)?;
+        }
+        E::StructConstructor { fields, .. } => {
+            for (_, value) in fields {
+                collect_function_references_in_expression(project, module, value, shadowed, output)?;
+            }
+        }
+        E::EnumConstructor { arguments, .. }
+        | E::Call { arguments, .. }
+        | E::MethodCall { arguments, .. } => {
+            for value in arguments {
+                collect_function_references_in_expression(project, module, value, shadowed, output)?;
+            }
+            if let E::MethodCall { object, .. } = expression {
+                collect_function_references_in_expression(project, module, object, shadowed, output)?;
+            }
+        }
+        E::Identifier { .. }
+        | E::Number { .. }
+        | E::WideNumber { .. }
+        | E::Float { .. }
+        | E::Boolean { .. }
+        | E::String { .. }
+        | E::Closure { .. } => {}
+    }
+    Ok(())
 }
 
 /// Resolve every project call site to its authoritative HIR declaration ID and

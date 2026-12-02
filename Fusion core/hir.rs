@@ -102,6 +102,9 @@ pub struct HirProject {
     /// Resolved call sites, keyed by source module and span. Backend stages
     /// consume declaration identities rather than repeating name lookup.
     pub resolved_calls: Vec<HirResolvedCall>,
+    /// Function-valued identifier occurrences resolved to their declaring definitions.
+    /// Keyed by source module and identifier span, like resolved call sites.
+    pub resolved_function_references: Vec<HirResolvedFunctionReference>,
     /// Structural types inferred for parameters and local bindings.
     pub resolved_local_types: Vec<HirResolvedLocalType>,
     /// Backend-oriented control-flow bodies derived from the source-preserving HIR.
@@ -299,6 +302,20 @@ pub struct HirResolvedCall {
     pub parameter_hir_types: Vec<HirType>,
     pub argument_hir_types: Vec<HirType>,
     pub return_hir_type: HirType,
+}
+
+/// A bare identifier expression that resolves to a function declaration.
+/// This is distinct from a call site: it is used when a function is treated as
+/// a value (stored, passed, returned, or captured).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirResolvedFunctionReference {
+    pub module: String,
+    pub span: Span,
+    pub declaration: HirDefinitionId,
+    pub generic_parameters: Vec<String>,
+    /// Complete structural callable signature from the declaring function.
+    pub signature: HirType,
+    pub is_async: bool,
 }
 
 /// Structural type assigned to a parameter or local declaration. The source span
@@ -583,7 +600,12 @@ pub enum HirExpression {
     Boolean(bool),
     String(String),
 
-    Identifier(String),
+    Identifier {
+        name: String,
+        /// Original source location when lowered from parsed syntax. Synthetic HIR
+        /// constructed by tests or backend passes may leave this absent.
+        span: Option<Span>,
+    },
 
     Array(Vec<HirExpression>),
 

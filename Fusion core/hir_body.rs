@@ -549,7 +549,7 @@ impl BodyBuilder<'_> {
             HirExpression::Float(_) => HirType::Float,
             HirExpression::Boolean(_) => HirType::Bool,
             HirExpression::String(_) => HirType::String,
-            HirExpression::Identifier(name) => {
+            HirExpression::Identifier { name, .. } => {
                 if let Some((id, ty)) = env.get(name) {
                     references.push(HirLocalReference {
                         path: path.clone(),
@@ -826,7 +826,7 @@ fn collect_call_references(
         | HirExpression::Float(_)
         | HirExpression::Boolean(_)
         | HirExpression::String(_)
-        | HirExpression::Identifier(_) => {}
+        | HirExpression::Identifier { .. } => {}
     }
 }
 
@@ -961,11 +961,11 @@ mod tests {
             return_type: None,
             is_async: false,
             body: vec![HirStatement::If {
-                condition: HirExpression::Identifier("enabled".into()),
+                condition: HirExpression::Identifier { name: "enabled".into(), span: None },
                 body: vec![HirStatement::VariableDeclaration {
                     name: "copy".into(),
                     declared_type: None,
-                    value: HirExpression::Identifier("enabled".into()),
+                    value: HirExpression::Identifier { name: "enabled".into(), span: None },
                     span: local_span,
                 }],
                 else_body: Some(vec![HirStatement::Expression {

@@ -1975,7 +1975,7 @@ entry:
                 }
                 Ok(collection)
             }
-            E::Identifier(_) => {
+            E::Identifier { .. } => {
                 let r = refs
                     .iter()
                     .find(|r| r.path == path)
@@ -4201,7 +4201,7 @@ fn hir_expr_scalar_type(
         crate::hir::HirExpression::String(_)
         | crate::hir::HirExpression::Array(_)
         | crate::hir::HirExpression::Tuple(_) => Some(LlType::Ptr),
-        crate::hir::HirExpression::Identifier(_) => refs
+        crate::hir::HirExpression::Identifier { .. } => refs
             .iter()
             .find(|r| r.path == path)
             .and_then(|r| slots.get(&r.local).map(|(ty, _)| *ty)),
@@ -5428,7 +5428,7 @@ mod hir_layout_tests {
                 HirBasicBlock {
                     id: 2,
                     operations: vec![],
-                    terminator: T::Return(Some(E::Identifier("i".into()))),
+                    terminator: T::Return(Some(E::Identifier { name: "i".into(), span: None })),
                     terminator_expression_types: vec![],
                     terminator_local_references: vec![HirLocalReference {
                         path: vec![0],
@@ -5565,7 +5565,7 @@ mod hir_layout_tests {
                     terminator: T::ForEach {
                         variable: "item".into(),
                         local: item,
-                        iterable: E::Identifier("values".into()),
+                        iterable: E::Identifier { name: "values".into(), span: None },
                         body: 1,
                         exit: 2,
                     },
@@ -5582,7 +5582,7 @@ mod hir_layout_tests {
                 HirBasicBlock {
                     id: 1,
                     operations: vec![],
-                    terminator: T::Return(Some(E::Identifier("item".into()))),
+                    terminator: T::Return(Some(E::Identifier { name: "item".into(), span: None })),
                     terminator_expression_types: vec![],
                     terminator_local_references: vec![HirLocalReference {
                         path: vec![0],
@@ -5628,7 +5628,7 @@ mod hir_layout_tests {
         let input = HirLocalId(0);
         let bound = HirLocalId(1);
         let guard = E::Binary {
-            left: Box::new(E::Identifier("captured".into())),
+            left: Box::new(E::Identifier { name: "captured".into(), span: None }),
             operator: crate::hir::HirOperator::Greater,
             right: Box::new(E::Number(0)),
         };
@@ -5659,7 +5659,7 @@ mod hir_layout_tests {
                     id: 0,
                     operations: vec![],
                     terminator: T::Match {
-                        value: E::Identifier("input".into()),
+                        value: E::Identifier { name: "input".into(), span: None },
                         arms: vec![HirMatchTarget {
                             pattern: P::Identifier("captured".into()),
                             bindings: vec![HirPatternBinding {
@@ -5688,7 +5688,7 @@ mod hir_layout_tests {
                 HirBasicBlock {
                     id: 1,
                     operations: vec![],
-                    terminator: T::Return(Some(E::Identifier("captured".into()))),
+                    terminator: T::Return(Some(E::Identifier { name: "captured".into(), span: None })),
                     terminator_expression_types: vec![],
                     terminator_local_references: vec![HirLocalReference {
                         path: vec![0],
@@ -5758,7 +5758,7 @@ mod hir_layout_tests {
                     id: 1,
                     operations: vec![],
                     terminator: HirTerminator::Return(Some(HirExpression::Binary {
-                        left: Box::new(HirExpression::Identifier("value".into())),
+                        left: Box::new(HirExpression::Identifier { name: "value".into(), span: None }),
                         operator: crate::hir::HirOperator::Plus,
                         right: Box::new(HirExpression::Number(1)),
                     })),
@@ -5824,7 +5824,7 @@ mod hir_layout_tests {
         };
         let expression = E::Call {
             name: "possibly_ambiguous_double".into(),
-            arguments: vec![E::Identifier("value".into())],
+            arguments: vec![E::Identifier { name: "value".into(), span: None }],
             generic_arguments: vec![],
             span: call.span,
         };
@@ -5905,7 +5905,7 @@ mod hir_layout_tests {
             return_hir_type: HirType::Num,
         };
         let expression = E::MethodCall {
-            object: Box::new(E::Identifier("point".into())),
+            object: Box::new(E::Identifier { name: "point".into(), span: None }),
             method: "shift".into(),
             arguments: vec![E::Number(2)],
             generic_arguments: vec![],
