@@ -11,6 +11,10 @@ pub struct HirLowerer {
     scopes: Vec<HashSet<String>>,
     module: Option<String>,
     impl_scopes: HashMap<(String, Option<String>), Vec<String>>,
+    /// Maps compatibility-AST function symbols back to their original source names.
+    /// The module loader mangles declaration names before HIR lowering, but HIR
+    /// declaration identities must remain source-level identities.
+    function_source_names: HashMap<String, String>,
 }
 
 impl HirLowerer {
@@ -19,17 +23,20 @@ impl HirLowerer {
             scopes: vec![HashSet::new()],
             module: None,
             impl_scopes: HashMap::new(),
+            function_source_names: HashMap::new(),
         }
     }
 
     fn for_module(
         module: impl Into<String>,
         impl_scopes: HashMap<(String, Option<String>), Vec<String>>,
+        function_source_names: HashMap<String, String>,
     ) -> Self {
         Self {
             scopes: vec![HashSet::new()],
             module: Some(module.into()),
             impl_scopes,
+            function_source_names,
         }
     }
 
@@ -47,6 +54,20 @@ impl HirLowerer {
         self.module
             .as_ref()
             .map(|module| HirDefinitionId::new(module.clone(), name, kind))
+    }
+
+    fn function_identity(&self, compatibility_name: &str) -> Option<HirDefinitionId> {
+        let module = self.module.as_ref()?;
+        let source_name = self
+            .function_source_names
+            .get(compatibility_name)
+            .map(String::as_str)
+            .unwrap_or(compatibility_name);
+        Some(HirDefinitionId::new(
+            module.clone(),
+            source_name,
+            HirDefinitionKind::Function,
+        ))
     }
 
     pub fn lower_project(project: &crate::module_system::Project) -> Result<HirProject, String> {
@@ -104,7 +125,21 @@ impl HirLowerer {
                     );
                 }
             }
-            let mut lowerer = Self::for_module(module.name.clone(), impl_scopes);
+            let function_source_names = module
+                .function_symbols
+                .iter()
+                .map(|source_name| {
+                    (
+                        crate::module_system::mangle_function(&module.name, source_name),
+                        source_name.clone(),
+                    )
+                })
+                .collect();
+            let mut lowerer = Self::for_module(
+                module.name.clone(),
+                impl_scopes,
+                function_source_names,
+            );
             let mut statements = Vec::with_capacity(module.statements.len());
             for statement in &module.statements {
                 statements.push(lowerer.lower_statement(statement)?);
@@ -333,7 +368,7 @@ impl HirLowerer {
                         span: *span,
                     });
                 }
-                let identity = self.identity(name, HirDefinitionKind::Function);
+                let identity = self.function_identity(name);
                 let function = self.lower_function(
                     name,
                     generic_parameters,
@@ -860,7 +895,9 @@ mod tests {
     fn project_lowering_assigns_module_qualified_function_and_method_ids() {
         let span = Span::new(0, 0);
         let function = Statement::Function {
-            name: "value".into(),
+            // Simulate the module loader's compatibility-AST rewrite. HIR
+            // must recover the original source name from ModuleUnit metadata.
+            name: crate::module_system::mangle_function("crate", "value"),
             generic_parameters: vec![],
             parameters: vec![Parameter {
                 name: "x".into(),
@@ -965,6 +1002,11 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         assert_eq!(function.identity.as_ref().unwrap().module, "crate");
+        assert_eq!(function.identity.as_ref().unwrap().name, "value");
+        assert_eq!(
+            function.name,
+            crate::module_system::mangle_function("crate", "value")
+        );
         assert_eq!(
             function.identity.as_ref().unwrap().kind,
             HirDefinitionKind::Function

@@ -243,6 +243,17 @@ Before expanding Phase 4.5.2 too far, we should establish:
 4. A clear distinction between implemented, partially implemented and planned features.
 5. A native cleanup strategy that supports defer and foreign-resource destructors.
 
+A feature isn't complete just because the parser and interpreter support it.
+
+For each feature, we should track four separate implementation levels:
+Level   Requirement
+Syntax  Parser and AST support
+Semantics   Type checking and validation
+Runtime Interpreter behavior
+Native  LLVM lowering and execution
+
+For example, references currently have syntax, but not borrowing semantics. Function closures have interpreter behavior, but not native support. Numeric types have checker support, but their LLVM representation needs correction.
+
 Crowdfunding (Indiegogo / Kickstarter): Use this to raise early non-dilutive capital ($50K–$150K) from early adopters. Angels & High-Net-Worth Individuals (HNWIs), Revenue-Based Financing (RBF): Once Evergreen Technologies reaches commercial Monthly Recurring Revenue (MRR). Partnering with Tech Giants (Microsoft, Google, Apple, Oracle). Using AI models (like Gemini and ChatGPT) as hyper-specialized technical assistants drastically accelerates development.
 Github Sponsors and Github bounties for ergonomic plugins.
 

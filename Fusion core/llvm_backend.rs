@@ -12,6 +12,7 @@ enum LlType {
     I1,
     F64,
     Ptr,
+    Callable,
     Void,
 }
 
@@ -22,6 +23,7 @@ impl LlType {
             LlType::I1 => "i1",
             LlType::F64 => "double",
             LlType::Ptr => "ptr",
+            LlType::Callable => "%FusionCallable",
             LlType::Void => "void",
         }
     }
@@ -58,6 +60,9 @@ pub struct LLVMBackend {
     function_definition_ids: HashMap<String, crate::hir::HirDefinitionId>,
     /// HIR declaration to the backend symbol assigned during lowering.
     function_symbols_by_id: HashMap<crate::hir::HirDefinitionId, String>,
+    /// Top-level function declarations keyed by their defining module and source name.
+    function_identities_by_module_name:
+        HashMap<(String, String), crate::hir::HirDefinitionId>,
     /// Resolved function-call source spans mapped to identity-selected LLVM symbols.
     function_call_targets: HashMap<(String, usize, usize), String>,
     /// Resolved method-call source spans mapped to identity-selected LLVM symbols.
@@ -118,6 +123,7 @@ impl LLVMBackend {
             foreign_functions: HashMap::new(),
             function_definition_ids: HashMap::new(),
             function_symbols_by_id: HashMap::new(),
+            function_identities_by_module_name: HashMap::new(),
             function_call_targets: HashMap::new(),
             method_call_targets: HashMap::new(),
             method_call_return_types: HashMap::new(),
@@ -173,8 +179,14 @@ impl LLVMBackend {
                 match statement {
                     crate::hir::HirStatement::Function(function) => {
                         if let Some(identity) = &function.identity {
-                            let symbol =
-                                crate::module_system::mangle_function(&module.name, &function.name);
+                            // HIR's compatibility name may already be module-mangled.
+                            // Always derive the canonical backend symbol from the original
+                            // declaration identity to avoid mangling that encoded name twice.
+                            let symbol = hir_function_backend_symbol(identity);
+                            self.function_identities_by_module_name.insert(
+                                (module.name.clone(), function.name.clone()),
+                                identity.clone(),
+                            );
                             self.register_hir_function_symbol(identity.clone(), symbol);
                         }
                     }
@@ -523,7 +535,22 @@ impl LLVMBackend {
             } = stmt
             {
                 if foreign_abi.is_none() {
-                    self.emit_function(stmt, name, None)?;
+                    let identity = self.current_module.as_ref().and_then(|module| {
+                        self.function_identities_by_module_name
+                            .get(&(module.clone(), name.clone()))
+                            .cloned()
+                    });
+                    let emitted_symbol = identity
+                        .as_ref()
+                        .and_then(|identity| self.function_symbol_for_id(identity))
+                        .unwrap_or(name)
+                        .to_string();
+                    self.emit_function(
+                        stmt,
+                        name,
+                        &emitted_symbol,
+                        identity.as_ref(),
+                    )?;
                 }
             } else if let Statement::Impl {
                 type_name, methods, ..
@@ -540,7 +567,7 @@ impl LLVMBackend {
                                 .function_symbol_for_id(&identity)
                                 .map(str::to_string)
                                 .unwrap_or_else(|| hir_method_backend_symbol(&identity));
-                            self.emit_function(method, &symbol, Some(&identity))?;
+                            self.emit_function(method, &symbol, &symbol, Some(&identity))?;
                         }
                     }
                 }
@@ -734,7 +761,7 @@ entry:
         let (field_ids, variant_ids) = crate::module_system::backend_member_definition_ids(program);
         self.struct_field_definition_ids = field_ids;
         self.enum_variant_definition_ids = variant_ids;
-        for s in &program.statements {
+        for (statement_index, s) in program.statements.iter().enumerate() {
             match s {
                 Statement::Function {
                     name,
@@ -773,9 +800,6 @@ entry:
                         self.foreign_functions.insert(name.clone(), signature);
                         continue;
                     }
-                    if self.functions.contains_key(name) {
-                        continue;
-                    }
                     let params = parameters
                         .iter()
                         .map(|p| {
@@ -790,8 +814,28 @@ entry:
                         Some(t) => self.llvm_type_name(t),
                         None => self.infer_return_type(body),
                     };
-                    self.functions
-                        .insert(name.clone(), FunctionSig { params, ret });
+                    let signature = FunctionSig { params, ret };
+                    // Project functions are keyed by declaration identity as well as
+                    // by their legacy source spelling. This lets same-named functions
+                    // in different modules retain distinct signatures and definitions.
+                    let module_name = program
+                        .modules
+                        .iter()
+                        .find(|module| {
+                            statement_index >= module.statement_start
+                                && statement_index < module.statement_end
+                        })
+                        .map(|module| module.name.clone());
+                    let identity = module_name.as_ref().and_then(|module| {
+                        self.function_identities_by_module_name
+                            .get(&(module.clone(), name.clone()))
+                    });
+                    if let Some(identity) = identity {
+                        if let Some(symbol) = self.function_symbol_for_id(identity).map(str::to_string) {
+                            self.functions.insert(symbol, signature.clone());
+                        }
+                    }
+                    self.functions.entry(name.clone()).or_insert(signature);
                 }
                 Statement::Impl {
                     type_name, methods, ..
@@ -1123,8 +1167,8 @@ entry:
             | Type::Applied(_, _)
             | Type::File
             | Type::TcpStream
-            | Type::Task(_)
-            | Type::Function(_, _) => "ptr".into(),
+            | Type::Task(_) => "ptr".into(),
+            Type::Function(_, _) => "%FusionCallable".into(),
             Type::Generic(name) if matches!(name.as_str(), "f32" | "f64") => "double".into(),
             Type::Generic(name) if name == "*opaque" => "ptr".into(),
             Type::Generic(_) | Type::Unknown => "i64".into(),
@@ -1492,6 +1536,7 @@ entry:
                         writeln!(out, "  {} = inttoptr i64 {} to ptr", value, encoded).unwrap();
                         value
                     }
+                    LlType::Callable => return Err(self.unsupported("callable values cannot yet be stored in packed foreach collections")),
                     LlType::Void => {
                         return Err(self.unsupported("cannot bind a void foreach element"))
                     }
@@ -1607,6 +1652,7 @@ entry:
                     LlType::I1 => out.push_str("  ret i1 false\n"),
                     LlType::F64 => out.push_str("  ret double 0.0\n"),
                     LlType::Ptr => out.push_str("  ret ptr null\n"),
+                    LlType::Callable => out.push_str("  ret %FusionCallable zeroinitializer\n"),
                 },
                 T::For {
                     local,
@@ -1958,6 +2004,7 @@ entry:
                             writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, value).unwrap();
                             bits
                         }
+                        LlType::Callable => return Err(self.unsupported("callable values cannot yet be stored in packed HIR arrays")),
                         LlType::Void => {
                             return Err(
                                 self.unsupported("void values cannot be stored in HIR arrays")
@@ -2168,6 +2215,7 @@ entry:
         &mut self,
         stmt: &Statement,
         name: &str,
+        emitted_symbol: &str,
         owner_identity: Option<&crate::hir::HirDefinitionId>,
     ) -> Result<(), FusionError> {
         let Statement::Function {
@@ -2176,7 +2224,15 @@ entry:
         else {
             return Ok(());
         };
-        let sig = self.functions.get(name).cloned().unwrap();
+        let sig = self
+            .functions
+            .get(emitted_symbol)
+            .or_else(|| self.functions.get(name))
+            .cloned()
+            .ok_or_else(|| self.unsupported(format!(
+                "missing LLVM signature for function '{}' (symbol '{}')",
+                name, emitted_symbol
+            )))?;
         if let Some(body) = self
             .hir_bodies
             .iter()
@@ -2210,6 +2266,7 @@ entry:
                 LlType::I1 => crate::hir::HirType::Bool,
                 LlType::F64 => crate::hir::HirType::Float,
                 LlType::Ptr => crate::hir::HirType::String,
+                LlType::Callable => crate::hir::HirType::Unknown,
                 LlType::Void => crate::hir::HirType::Void,
             };
             let signature_matches = parameter_types.len() == sig.params.len()
@@ -2219,7 +2276,7 @@ entry:
                     .all(|(hir, llvm)| hir_scalar_llvm_type(hir) == Some(*llvm));
             if signature_matches {
                 if let Ok(llvm_body) =
-                    self.emit_hir_body(&body, name, &parameter_types, &return_type)
+                    self.emit_hir_body(&body, emitted_symbol, &parameter_types, &return_type)
                 {
                     self.module.push_str(&llvm_body);
                     return Ok(());
@@ -2228,7 +2285,13 @@ entry:
         }
         self.reset_function_state(sig.ret);
         let mut b = String::new();
-        write!(b, "define {} @{}(", sig.ret.text(), sanitize_symbol(name)).unwrap();
+        write!(
+            b,
+            "define {} @{}(",
+            sig.ret.text(),
+            sanitize_symbol(emitted_symbol)
+        )
+        .unwrap();
         for (i, p) in sig.params.iter().enumerate() {
             if i > 0 {
                 b.push_str(", ");
@@ -2267,6 +2330,7 @@ entry:
                 LlType::I1 => writeln!(b, "  ret i1 false").unwrap(),
                 LlType::F64 => writeln!(b, "  ret double 0.0").unwrap(),
                 LlType::Ptr => writeln!(b, "  ret ptr null").unwrap(),
+                LlType::Callable => writeln!(b, "  ret %FusionCallable zeroinitializer").unwrap(),
             }
         }
         writeln!(b, "}}").unwrap();
@@ -3046,6 +3110,7 @@ entry:
                             writeln!(out, "  {} = inttoptr i64 {} to ptr", v, encoded).unwrap();
                             v
                         }
+                        LlType::Callable => return Err(self.unsupported("callable tuple elements are not yet supported by tuple pattern lowering")),
                         LlType::Void => {
                             return Err(
                                 self.unsupported("void tuple elements cannot be pattern matched")
@@ -3487,6 +3552,7 @@ entry:
                 writeln!(out, "  {} = inttoptr i64 {} to ptr", v, encoded).unwrap();
                 v
             }
+            LlType::Callable => return Err(self.unsupported("callable values cannot yet be iterated from packed collections")),
             LlType::Void => return Err(self.unsupported("cannot iterate over void values")),
         };
         writeln!(
@@ -3585,6 +3651,7 @@ entry:
                             writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, value).unwrap();
                             bits
                         }
+                        LlType::Callable => return Err(self.unsupported("callable tuple elements are not yet supported by tuple storage")),
                         LlType::Void => return Err(self.unsupported("void value cannot be stored in a tuple")),
                     };
                     let slot_ptr = self.temp();
@@ -3703,6 +3770,7 @@ entry:
                     LlType::I1 => { let value = self.temp(); writeln!(out, "  {} = trunc i64 {} to i1", value, encoded).unwrap(); Ok(value) }
                     LlType::F64 => { let value = self.temp(); writeln!(out, "  {} = bitcast i64 {} to double", value, encoded).unwrap(); Ok(value) }
                     LlType::Ptr => { let value = self.temp(); writeln!(out, "  {} = inttoptr i64 {} to ptr", value, encoded).unwrap(); Ok(value) }
+                    LlType::Callable => Err(self.unsupported("callable values cannot yet be loaded from packed collections")),
                     LlType::Void => Err(self.unsupported("cannot index a collection element of type void")),
                 }
             }
@@ -3910,6 +3978,7 @@ entry:
                             let f = self.temp();
                             writeln!(out, "  {} = call i32 @puts(ptr {})", f, v.unwrap()).unwrap();
                         }
+                        LlType::Callable => return Err(self.unsupported("printing callable values is not supported")),
                         LlType::Void => return Err(self.unsupported("cannot print void")),
                     }
                     Ok("0".into())
@@ -4056,6 +4125,7 @@ entry:
             Type::String | Type::Tuple(_) | Type::Array(_) | Type::Struct(_) | Type::Enum(_) => {
                 LlType::Ptr
             }
+            Type::Function(_, _) => LlType::Callable,
             Type::Void => LlType::Void,
             _ => LlType::I64,
         }
@@ -4143,6 +4213,7 @@ entry:
             LlType::I1 => "false".into(),
             LlType::F64 => "0.0".into(),
             LlType::Ptr => "null".into(),
+            LlType::Callable => "zeroinitializer".into(),
             LlType::Void => "0".into(),
         }
     }
@@ -4173,6 +4244,16 @@ fn hir_method_backend_symbol(identity: &crate::hir::HirDefinitionId) -> String {
     )
 }
 
+/// Canonical logical backend symbol for a top-level Fusion function.
+/// Keep this unprefixed: `sanitize_symbol` adds the single `_F` prefix when
+/// emitting the symbol into LLVM IR, matching package extraction conventions.
+fn hir_function_backend_symbol(identity: &crate::hir::HirDefinitionId) -> String {
+    // HIR's `name` field can be a compatibility/mangled spelling. The
+    // declaration identity retains the original source module and function name.
+    // Keep the result unprefixed: `sanitize_symbol` adds the single `_F` prefix.
+    crate::module_system::mangle_function(&identity.module, &identity.name)
+}
+
 fn hir_scalar_llvm_type(ty: &crate::hir::HirType) -> Option<LlType> {
     match ty {
         crate::hir::HirType::Num => Some(LlType::I64),
@@ -4182,6 +4263,7 @@ fn hir_scalar_llvm_type(ty: &crate::hir::HirType) -> Option<LlType> {
         | crate::hir::HirType::Nominal(_)
         | crate::hir::HirType::Array(_)
         | crate::hir::HirType::Tuple(_) => Some(LlType::Ptr),
+        crate::hir::HirType::Function { .. } => Some(LlType::Callable),
         crate::hir::HirType::Void => Some(LlType::Void),
         _ => None,
     }
@@ -4257,6 +4339,31 @@ mod hir_layout_tests {
         let program = parser.parse().expect("source should parse");
         let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
         assert!(ir.contains("%FusionCallable = type { ptr, ptr }"));
+    }
+
+    #[test]
+    fn function_types_use_the_native_callable_aggregate() {
+        let backend = LLVMBackend::new();
+        let function_type = Type::Function(vec![Type::Num], Box::new(Type::Num));
+
+        assert_eq!(backend.llvm_storage_type(&function_type), "%FusionCallable");
+        assert_eq!(
+            backend.native_type_for_fusion_type(&function_type).text(),
+            "%FusionCallable"
+        );
+        assert_eq!(
+            backend.zero_for(LlType::Callable),
+            "zeroinitializer"
+        );
+    }
+
+    #[test]
+    fn hir_function_types_use_the_native_callable_aggregate() {
+        let function_type = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(crate::hir::HirType::Num),
+        };
+        assert_eq!(hir_scalar_llvm_type(&function_type), Some(LlType::Callable));
     }
 
     #[test]
@@ -5960,4 +6067,230 @@ mod hir_layout_tests {
         assert!(ir.contains(&format!("call i64 @{}(ptr", sanitize_symbol(&symbol))));
         assert!(ir.contains(", i64 2)"));
     }
+
+    #[test]
+    fn project_function_registration_tracks_module_scoped_declaration_identity() {
+        use crate::hir::{
+            HirDefinitionId, HirDefinitionKind, HirFunction, HirModule, HirProject, HirStatement,
+        };
+
+        let span = crate::span::Span::new(0, 0);
+        let first_id =
+            HirDefinitionId::new("geometry", "area", HirDefinitionKind::Function);
+        let second_id =
+            HirDefinitionId::new("physics", "area", HirDefinitionKind::Function);
+        let make_module = |name: &str, identity: crate::hir::HirDefinitionId| {
+            let compatibility_name =
+                crate::module_system::mangle_function(&identity.module, &identity.name);
+            HirModule {
+            name: name.into(),
+            path: format!("{name}.fusion"),
+            imports: vec![],
+            public_symbols: vec![],
+            local_public_symbols: vec![],
+            private_symbols: vec![],
+            statements: vec![HirStatement::Function(HirFunction {
+                identity: Some(identity),
+                name: compatibility_name,
+                generic_parameters: vec![],
+                parameters: vec![],
+                return_type: None,
+                is_async: false,
+                body: vec![],
+                span,
+            })],
+            }
+        };
+        let project = HirProject {
+            entry_module: "geometry".into(),
+            modules: vec![
+                make_module("geometry", first_id.clone()),
+                make_module("physics", second_id.clone()),
+            ],
+            resolved_calls: vec![],
+            resolved_function_references: vec![],
+            resolved_local_types: vec![],
+            bodies: vec![],
+        };
+
+        let mut backend = LLVMBackend::new();
+        backend.register_hir_project_functions(&project);
+
+        let first_symbol = backend.function_symbol_for_id(&first_id).unwrap();
+        let second_symbol = backend.function_symbol_for_id(&second_id).unwrap();
+        assert_ne!(first_symbol, second_symbol);
+        assert_eq!(
+            backend
+                .function_identities_by_module_name
+                .get(&(
+                    "geometry".into(),
+                    crate::module_system::mangle_function("geometry", "area"),
+                )),
+            Some(&first_id)
+        );
+        assert_eq!(
+            backend
+                .function_identities_by_module_name
+                .get(&(
+                    "physics".into(),
+                    crate::module_system::mangle_function("physics", "area"),
+                )),
+            Some(&second_id)
+        );
+    }
+
+    #[test]
+    fn llvm_function_definition_uses_identity_selected_backend_symbol() {
+        let span = crate::span::Span::new(0, 0);
+        let identity = crate::hir::HirDefinitionId::new(
+            "geometry",
+            "area",
+            crate::hir::HirDefinitionKind::Function,
+        );
+        let symbol = hir_function_backend_symbol(&identity);
+        let statement = Statement::Function {
+            name: "area".into(),
+            generic_parameters: vec![],
+            parameters: vec![],
+            return_type: None,
+            body: vec![],
+            is_async: false,
+            foreign_abi: None,
+            link_name: None,
+            span,
+        };
+        let mut backend = LLVMBackend::new();
+        backend.functions.insert(
+            symbol.clone(),
+            FunctionSig {
+                params: vec![],
+                ret: LlType::I64,
+            },
+        );
+
+        backend
+            .emit_function(&statement, "area", &symbol, Some(&identity))
+            .unwrap();
+
+        assert!(backend.module.contains(&format!(
+            "define i64 @{}(",
+            sanitize_symbol(&symbol)
+        )));
+        assert!(!backend.module.contains("define i64 @_Farea("));
+    }
+
+
+    #[test]
+    fn project_function_signatures_are_registered_per_module_identity() {
+        let span = crate::span::Span::new(0, 0);
+        let geometry_id = crate::hir::HirDefinitionId::new(
+            "geometry",
+            "measure",
+            crate::hir::HirDefinitionKind::Function,
+        );
+        let physics_id = crate::hir::HirDefinitionId::new(
+            "physics",
+            "measure",
+            crate::hir::HirDefinitionKind::Function,
+        );
+        let function = |return_type: &str| Statement::Function {
+            name: "measure".into(),
+            generic_parameters: vec![],
+            parameters: vec![],
+            return_type: Some(crate::ast::TypeAnnotation::parse(return_type).unwrap()),
+            body: vec![],
+            is_async: false,
+            foreign_abi: None,
+            link_name: None,
+            span,
+        };
+        let program = Program {
+            statements: vec![function("num"), function("bool")],
+            span,
+            modules: vec![
+                crate::ast::ModuleInfo {
+                    name: "geometry".into(),
+                    path: "geometry.fusion".into(),
+                    statement_start: 0,
+                    statement_end: 1,
+                    imports: vec![],
+                    public_symbols: vec![],
+                    private_symbols: vec![],
+                },
+                crate::ast::ModuleInfo {
+                    name: "physics".into(),
+                    path: "physics.fusion".into(),
+                    statement_start: 1,
+                    statement_end: 2,
+                    imports: vec![],
+                    public_symbols: vec![],
+                    private_symbols: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let hir_project = crate::hir::HirProject {
+            entry_module: "geometry".into(),
+            modules: vec![
+                crate::hir::HirModule {
+                    name: "geometry".into(),
+                    path: "geometry.fusion".into(),
+                    imports: vec![],
+                    public_symbols: vec![],
+                    local_public_symbols: vec![],
+                    private_symbols: vec![],
+                    statements: vec![crate::hir::HirStatement::Function(
+                        crate::hir::HirFunction {
+                            identity: Some(geometry_id.clone()),
+                            name: "measure".into(),
+                            generic_parameters: vec![],
+                            parameters: vec![],
+                            return_type: None,
+                            is_async: false,
+                            body: vec![],
+                            span,
+                        },
+                    )],
+                },
+                crate::hir::HirModule {
+                    name: "physics".into(),
+                    path: "physics.fusion".into(),
+                    imports: vec![],
+                    public_symbols: vec![],
+                    local_public_symbols: vec![],
+                    private_symbols: vec![],
+                    statements: vec![crate::hir::HirStatement::Function(
+                        crate::hir::HirFunction {
+                            identity: Some(physics_id.clone()),
+                            name: "measure".into(),
+                            generic_parameters: vec![],
+                            parameters: vec![],
+                            return_type: None,
+                            is_async: false,
+                            body: vec![],
+                            span,
+                        },
+                    )],
+                },
+            ],
+            resolved_calls: vec![],
+            resolved_function_references: vec![],
+            resolved_local_types: vec![],
+            bodies: vec![],
+        };
+        backend.register_hir_project_functions(&hir_project);
+        backend.collect_declarations(&program).unwrap();
+
+        let geometry_symbol = backend.function_symbol_for_id(&geometry_id).unwrap();
+        let physics_symbol = backend.function_symbol_for_id(&physics_id).unwrap();
+        assert_eq!(
+            backend.functions.get(geometry_symbol).unwrap().ret,
+            LlType::I64
+        );
+        assert_eq!(
+            backend.functions.get(physics_symbol).unwrap().ret,
+            LlType::I1
+        );
+    }
+
 }

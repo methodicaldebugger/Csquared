@@ -5512,6 +5512,21 @@ pub fn make_failure(message: string) -> model.Outcome:
         let add = format!("_F{}", module_system::mangle_function("math", "add"));
         let twice = format!("_F{}", module_system::mangle_function("math", "twice"));
         let unrelated = format!("_F{}", module_system::mangle_function("other", "unrelated"));
+        eprintln!("\n=== EXPECTED ADD SYMBOL ===\n{add}");
+
+eprintln!("\n=== ACTUAL LLVM DEFINITIONS ===");
+for line in package_ir.lines().filter(|line| {
+    line.trim_start().starts_with("define ")
+}) {
+    eprintln!("{line}");
+}
+
+eprintln!("\n=== ACTUAL LLVM DECLARATIONS ===");
+for line in package_ir.lines().filter(|line| {
+    line.trim_start().starts_with("declare ")
+}) {
+    eprintln!("{line}");
+}
         assert!(package_ir.contains(&format!("define i64 @{}(", add)));
         assert!(package_ir.contains(&format!("define i64 @{}(", twice)));
         assert!(!package_ir.contains(&format!("define i64 @{}(", unrelated)));
