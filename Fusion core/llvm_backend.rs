@@ -65,6 +65,20 @@ pub struct LLVMBackend {
         HashMap<(String, String), crate::hir::HirDefinitionId>,
     /// Resolved function-call source spans mapped to identity-selected LLVM symbols.
     function_call_targets: HashMap<(String, usize, usize), String>,
+    /// Function-valued identifier/property occurrences mapped to authoritative declarations.
+    function_value_references:
+        HashMap<(String, usize, usize), crate::hir::HirResolvedFunctionReference>,
+    /// Native adapter definitions already emitted for first-class function values.
+    emitted_callable_adapters: HashSet<String>,
+    /// Structural signatures retained for local variables initialized from
+    /// resolved native function values or functions returning callable values.
+    callable_signatures_by_local: HashMap<String, crate::hir::HirType>,
+    /// Callable signatures returned by resolved direct calls, keyed by source occurrence.
+    callable_return_signatures_by_callsite:
+        HashMap<(String, usize, usize), crate::hir::HirType>,
+    /// Declared callable return signatures for top-level Fusion functions.
+    callable_return_signatures_by_function:
+        HashMap<crate::hir::HirDefinitionId, crate::hir::HirType>,
     /// Resolved method-call source spans mapped to identity-selected LLVM symbols.
     method_call_targets: HashMap<(String, usize, usize), String>,
     method_call_return_types: HashMap<(String, usize, usize), crate::hir::HirDefinitionId>,
@@ -125,6 +139,11 @@ impl LLVMBackend {
             function_symbols_by_id: HashMap::new(),
             function_identities_by_module_name: HashMap::new(),
             function_call_targets: HashMap::new(),
+            function_value_references: HashMap::new(),
+            emitted_callable_adapters: HashSet::new(),
+            callable_signatures_by_local: HashMap::new(),
+            callable_return_signatures_by_callsite: HashMap::new(),
+            callable_return_signatures_by_function: HashMap::new(),
             method_call_targets: HashMap::new(),
             method_call_return_types: HashMap::new(),
             function_call_return_types: HashMap::new(),
@@ -461,6 +480,28 @@ impl LLVMBackend {
         let hir = crate::hir_lower::HirLowerer::lower_project(project)
             .map_err(|error| format!("HIR call resolution: {}", error))?;
         self.register_hir_project_functions(&hir);
+        for module in &hir.modules {
+            for statement in &module.statements {
+                if let crate::hir::HirStatement::Function(function) = statement {
+                    if let (Some(identity), Some(annotation)) =
+                        (function.identity.as_ref(), function.return_type.as_ref())
+                    {
+                        if let Some(signature) = hir_callable_type_from_type_expr(&annotation.expression) {
+                            self.callable_return_signatures_by_function
+                                .insert(identity.clone(), signature);
+                        }
+                    }
+                }
+            }
+        }
+        self.function_value_references = hir
+            .resolved_function_references
+            .iter()
+            .cloned()
+            .map(|reference| {
+                ((reference.module.clone(), reference.span.start, reference.span.end), reference)
+            })
+            .collect();
         self.hir_bodies = hir.bodies.clone();
         for call in &hir.resolved_calls {
             let key = (call.module.clone(), call.span.start, call.span.end);
@@ -478,6 +519,10 @@ impl LLVMBackend {
                     _ => None,
                 }
             });
+            if matches!(&call.return_hir_type, crate::hir::HirType::Function { .. }) {
+                self.callable_return_signatures_by_callsite
+                    .insert(key.clone(), call.return_hir_type.clone());
+            }
             match call.kind {
                 crate::hir::HirCallKind::Function => {
                     if let Some(symbol) = symbol {
@@ -1365,6 +1410,7 @@ entry:
         self.next_temp = 0;
         self.next_block = 0;
         self.locals.clear();
+        self.callable_signatures_by_local.clear();
         self.nominal_types_by_local.clear();
         self.tuple_types.clear();
         self.array_types.clear();
@@ -2233,7 +2279,7 @@ entry:
                 "missing LLVM signature for function '{}' (symbol '{}')",
                 name, emitted_symbol
             )))?;
-        if let Some(body) = self
+        let hir_body = self
             .hir_bodies
             .iter()
             .find(|body| {
@@ -2253,8 +2299,8 @@ entry:
                             .unwrap_or(false)
                 }
             })
-            .cloned()
-        {
+            .cloned();
+        if let Some(body) = hir_body.as_ref() {
             let parameter_types: Vec<_> = body
                 .locals
                 .iter()
@@ -2266,7 +2312,10 @@ entry:
                 LlType::I1 => crate::hir::HirType::Bool,
                 LlType::F64 => crate::hir::HirType::Float,
                 LlType::Ptr => crate::hir::HirType::String,
-                LlType::Callable => crate::hir::HirType::Unknown,
+                LlType::Callable => owner_identity
+                    .and_then(|identity| self.callable_return_signatures_by_function.get(identity))
+                    .cloned()
+                    .unwrap_or(crate::hir::HirType::Unknown),
                 LlType::Void => crate::hir::HirType::Void,
             };
             let signature_matches = parameter_types.len() == sig.params.len()
@@ -2284,6 +2333,12 @@ entry:
             }
         }
         self.reset_function_state(sig.ret);
+        if let Some(body) = hir_body.as_ref() {
+            // Source-preserving AST emission is still used for indirect calls.
+            // Carry the authoritative structural signatures of callable
+            // parameters into that compatibility path.
+            self.remember_callable_parameter_signatures(body);
+        }
         let mut b = String::new();
         write!(
             b,
@@ -2348,6 +2403,116 @@ entry:
         Ok(())
     }
 
+    fn remember_callable_parameter_signatures(&mut self, body: &crate::hir::HirBody) {
+        for local in body.locals.iter().filter(|local| local.parameter) {
+            if matches!(&local.ty, crate::hir::HirType::Function { .. }) {
+                self.callable_signatures_by_local
+                    .insert(local.name.clone(), local.ty.clone());
+            }
+        }
+    }
+
+    fn remember_callable_signature_for_local(&mut self, local: &str, value: &Expression) {
+        let signature = match value {
+            Expression::Identifier { name, span } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                self.function_value_references
+                    .get(&key)
+                    .map(|reference| reference.signature.clone())
+                    .or_else(|| self.callable_signatures_by_local.get(name).cloned())
+            }
+            Expression::Property { span, .. } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                self.function_value_references
+                    .get(&key)
+                    .map(|reference| reference.signature.clone())
+            }
+            Expression::Call { name, span, .. } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                self.callable_return_signatures_by_callsite
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| {
+                        self.callable_signatures_by_local.get(name).and_then(|signature| {
+                            match signature {
+                                crate::hir::HirType::Function { return_type, .. }
+                                    if matches!(return_type.as_ref(), crate::hir::HirType::Function { .. }) =>
+                                {
+                                    Some((**return_type).clone())
+                                }
+                                _ => None,
+                            }
+                        })
+                    })
+            }
+            _ => None,
+        };
+        if let Some(signature) = signature {
+            self.callable_signatures_by_local.insert(local.to_string(), signature);
+        } else {
+            self.callable_signatures_by_local.remove(local);
+        }
+    }
+
+    fn emit_indirect_callable_call(
+        &mut self,
+        name: &str,
+        arguments: &[Expression],
+        out: &mut String,
+    ) -> Result<String, FusionError> {
+        let (_, slot) = self.locals.get(name).cloned().ok_or_else(|| {
+            self.unsupported(format!("indirect callable '{}' has no local storage", name))
+        })?;
+        let signature = self.callable_signatures_by_local.get(name).cloned().ok_or_else(|| {
+            self.unsupported(format!(
+                "indirect call through '{}' has no resolved callable signature; only locals initialized from resolved Fusion function values are supported in this stage",
+                name
+            ))
+        })?;
+        let crate::hir::HirType::Function { parameters, return_type } = signature else {
+            return Err(self.unsupported("local callable metadata is not a function signature"));
+        };
+        if arguments.len() != parameters.len() {
+            return Err(self.unsupported(format!(
+                "indirect call '{}' expects {} arguments, got {}",
+                name, parameters.len(), arguments.len()
+            )));
+        }
+        let return_ty = hir_scalar_llvm_type(&return_type)
+            .ok_or_else(|| self.unsupported("indirect-call return type is not supported by the scalar LLVM ABI"))?;
+        let callable = self.temp();
+        writeln!(out, "  {} = load %FusionCallable, ptr {}", callable, slot).unwrap();
+        let entry = self.temp();
+        writeln!(out, "  {} = extractvalue %FusionCallable {}, 0", entry, callable).unwrap();
+        let environment = self.temp();
+        writeln!(out, "  {} = extractvalue %FusionCallable {}, 1", environment, callable).unwrap();
+
+        let mut call_arguments = vec![format!("ptr {}", environment)];
+        for (index, (argument, parameter_type)) in arguments.iter().zip(parameters.iter()).enumerate() {
+            let expected = hir_scalar_llvm_type(parameter_type)
+                .filter(|ty| *ty != LlType::Void)
+                .ok_or_else(|| self.unsupported(format!("indirect-call parameter {} has an unsupported type", index + 1)))?;
+            let actual = self.expr_type(argument);
+            if actual != expected {
+                return Err(self.unsupported(format!(
+                    "indirect-call argument {} has LLVM type {}, expected {}",
+                    index + 1, actual.text(), expected.text()
+                )));
+            }
+            let value = self.emit_expr(argument, out)?;
+            call_arguments.push(format!("{} {}", expected.text(), value));
+        }
+
+        if return_ty == LlType::Void {
+            writeln!(out, "  call void {}({})", entry, call_arguments.join(", ")).unwrap();
+            Ok("0".into())
+        } else {
+            let result = self.temp();
+            writeln!(out, "  {} = call {} {}({})", result, return_ty.text(), entry, call_arguments.join(", ")).unwrap();
+            Ok(result)
+        }
+    }
+
     fn emit_statement(&mut self, s: &Statement, out: &mut String) -> Result<(), FusionError> {
         match s {
             Statement::VariableDeclarations { declarations, .. } => {
@@ -2372,6 +2537,13 @@ entry:
                     writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), value, slot).unwrap();
                     self.locals.insert(d.name.clone(), (ty, slot));
+                    if let Some(value) = d.value.as_ref() {
+                        if ty == LlType::Callable {
+                            self.remember_callable_signature_for_local(&d.name, value);
+                        } else {
+                            self.callable_signatures_by_local.remove(&d.name);
+                        }
+                    }
                     if let Some(identity) = d
                         .declared_type
                         .as_deref()
@@ -2425,6 +2597,11 @@ entry:
                 writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
                 writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted_value, slot).unwrap();
                 self.locals.insert(name.clone(), (ty, slot));
+                if ty == LlType::Callable {
+                    self.remember_callable_signature_for_local(name, value);
+                } else {
+                    self.callable_signatures_by_local.remove(name);
+                }
                 if let Some(identity) = declared_type
                     .as_deref()
                     .and_then(|name| self.nominal_identity_for_type_name(name))
@@ -2473,6 +2650,11 @@ entry:
                     // Existing variable: evaluate the new value and store it.
                     let v = self.emit_expr(value, out)?;
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), v, slot).unwrap();
+                    if ty == LlType::Callable {
+                        self.remember_callable_signature_for_local(name, value);
+                    } else {
+                        self.callable_signatures_by_local.remove(name);
+                    }
                     if let Some(identity) = self.nominal_identity_for_expression(value) {
                         self.nominal_types_by_local.insert(name.clone(), identity);
                     }
@@ -2500,6 +2682,11 @@ entry:
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), v, slot).unwrap();
 
                     self.locals.insert(name.clone(), (ty, slot));
+                    if ty == LlType::Callable {
+                        self.remember_callable_signature_for_local(name, value);
+                    } else {
+                        self.callable_signatures_by_local.remove(name);
+                    }
                     if let Some(identity) = self.nominal_identity_for_expression(value) {
                         self.nominal_types_by_local.insert(name.clone(), identity);
                     }
@@ -3614,6 +3801,93 @@ entry:
         Ok(())
     }
 
+    /// Construct a native callable pair for a resolved ordinary Fusion function.
+    /// The generated adapter implements the canonical hidden-environment ABI and
+    /// forwards to the declaration's existing direct-call ABI.
+    fn emit_native_callable_value(
+        &mut self,
+        reference: &crate::hir::HirResolvedFunctionReference,
+        out: &mut String,
+    ) -> Result<String, FusionError> {
+        if reference.declaration.kind != crate::hir::HirDefinitionKind::Function
+            || !reference.declaration.scope.is_empty()
+        {
+            return Err(self.unsupported(
+                "native function values currently require a top-level Fusion function",
+            ));
+        }
+        if !reference.generic_parameters.is_empty() || reference.is_async {
+            return Err(self.unsupported(
+                "generic and async native function values are not yet supported by callable adapters",
+            ));
+        }
+        let target_symbol = self
+            .function_symbol_for_id(&reference.declaration)
+            .map(str::to_string)
+            .ok_or_else(|| self.unsupported("resolved function value has no registered native symbol"))?;
+        let signature = self
+            .functions
+            .get(&target_symbol)
+            .cloned()
+            .ok_or_else(|| self.unsupported(format!(
+                "resolved function value '{}' has no collected LLVM signature",
+                reference.declaration.name
+            )))?;
+        let crate::hir::HirType::Function { parameters, return_type } = &reference.signature else {
+            return Err(self.unsupported("resolved function reference has no function signature"));
+        };
+        let signature_matches = parameters.len() == signature.params.len()
+            && parameters.iter().zip(&signature.params).all(|(hir, llvm)| {
+                hir_scalar_llvm_type(hir)
+                    .map(|expected| expected == *llvm)
+                    .unwrap_or(matches!(hir, crate::hir::HirType::Unknown))
+            })
+            && match return_type.as_ref() {
+                crate::hir::HirType::Unknown | crate::hir::HirType::Void => true,
+                known => hir_scalar_llvm_type(known) == Some(signature.ret),
+            };
+        if !signature_matches {
+            return Err(self.unsupported(
+                "resolved function-value signature does not match the collected native ABI",
+            ));
+        }
+
+        // The adapter belongs to the module containing the function-value
+        // occurrence, not necessarily the module defining the target. This
+        // keeps package extraction from dropping a cross-module adapter.
+        let adapter_symbol = crate::module_system::mangle_function(
+            &reference.module,
+            &format!(
+                "__callable_adapter_{}_{}",
+                reference.declaration.module, reference.declaration.name
+            ),
+        );
+        if self.emitted_callable_adapters.insert(adapter_symbol.clone()) {
+            let mut definition = String::new();
+            write!(definition, "define {} @{}(ptr %env", signature.ret.text(), sanitize_symbol(&adapter_symbol)).unwrap();
+            for (index, parameter_type) in signature.params.iter().enumerate() {
+                write!(definition, ", {} %arg{}", parameter_type.text(), index).unwrap();
+            }
+            definition.push_str(") {\nentry:\n");
+            let arguments = signature.params.iter().enumerate()
+                .map(|(index, ty)| format!("{} %arg{}", ty.text(), index))
+                .collect::<Vec<_>>().join(", ");
+            if signature.ret == LlType::Void {
+                writeln!(definition, "  call void @{}({})\n  ret void\n}}", sanitize_symbol(&target_symbol), arguments).unwrap();
+            } else {
+                writeln!(definition, "  %result = call {} @{}({})\n  ret {} %result\n}}", signature.ret.text(), sanitize_symbol(&target_symbol), arguments, signature.ret.text()).unwrap();
+            }
+            self.module.push_str(&definition);
+            self.module.push('\n');
+        }
+
+        let entry = self.temp();
+        writeln!(out, "  {} = insertvalue %FusionCallable zeroinitializer, ptr @{}, 0", entry, sanitize_symbol(&adapter_symbol)).unwrap();
+        let callable = self.temp();
+        writeln!(out, "  {} = insertvalue %FusionCallable {}, ptr null, 1", callable, entry).unwrap();
+        Ok(callable)
+    }
+
     fn emit_expr(&mut self, e: &Expression, out: &mut String) -> Result<String, FusionError> {
         match e {
             Expression::Number { value, .. } => Ok(value.to_string()),
@@ -3727,7 +4001,11 @@ entry:
                 writeln!(out, "  store ptr {}, ptr {}", payload_ptr, data_ptr).unwrap();
                 Ok(enum_ptr)
             }
-            Expression::Property { object, name, .. } => {
+            Expression::Property { object, name, span } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                if let Some(reference) = self.function_value_references.get(&key).cloned() {
+                    return self.emit_native_callable_value(&reference, out);
+                }
                 let (address, native_type, _) = self.emit_struct_field_address(object, name, out)?;
                 let value = self.temp();
                 writeln!(out, "  {} = load {}, ptr {}", value, native_type.text(), address).unwrap();
@@ -3777,7 +4055,11 @@ entry:
             Expression::Closure { .. } => Err(self.unsupported(
                 "anonymous closure values require the native closure environment and indirect-call ABI, which are not implemented yet",
             )),
-            Expression::Identifier { name, .. } => {
+            Expression::Identifier { name, span } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                if let Some(reference) = self.function_value_references.get(&key).cloned() {
+                    return self.emit_native_callable_value(&reference, out);
+                }
                 if let Some((ty, symbol)) = self.global_constants.get(name).cloned() {
                     let value = self.temp();
                     writeln!(out, "  {} = load {}, ptr @{}", value, ty.text(), symbol).unwrap();
@@ -3924,7 +4206,9 @@ entry:
             Expression::Call {
                 name, arguments, span, ..
             } => {
-                if self.foreign_functions.contains_key(name) {
+                if self.locals.get(name).map(|(ty, _)| *ty) == Some(LlType::Callable) {
+                    self.emit_indirect_callable_call(name, arguments, out)
+                } else if self.foreign_functions.contains_key(name) {
                     self.emit_foreign_call(name, arguments, out)
                 } else if name == "print" {
                     if arguments.len() != 1 {
@@ -4158,12 +4442,17 @@ entry:
                 _ => self.expr_type(expression),
             },
             Expression::Closure { .. } => LlType::Ptr,
-            Expression::Identifier { name, .. } => self
-                .locals
+            Expression::Identifier { name, span } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                if self.function_value_references.contains_key(&key) {
+                    return LlType::Callable;
+                }
+                self.locals
                 .get(name)
                 .map(|x| x.0)
                 .or_else(|| self.global_constants.get(name).map(|entry| entry.0))
-                .unwrap_or(LlType::I64),
+                .unwrap_or(LlType::I64)
+            },
             Expression::Index { array, index, .. } => {
                 if let Expression::Number { value, .. } = index.as_ref() {
                     if *value >= 0 {
@@ -4183,16 +4472,38 @@ entry:
             | Expression::Array { .. }
             | Expression::StructConstructor { .. }
             | Expression::EnumConstructor { .. } => LlType::Ptr,
-            Expression::Property { object, name, .. } => self
-                .nominal_identity_for_expression(object)
-                .and_then(|owner| self.struct_field_by_owner_and_name(&owner, name))
-                .map(|(_, field_type)| self.native_type_for_fusion_type(&field_type))
-                .unwrap_or(LlType::I64),
-            Expression::Call { name, .. } => self
-                .functions
-                .get(name)
-                .map(|s| s.ret)
-                .unwrap_or(LlType::I64),
+            Expression::Property { object, name, span } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                if self.function_value_references.contains_key(&key) {
+                    LlType::Callable
+                } else {
+                    self.nominal_identity_for_expression(object)
+                        .and_then(|owner| self.struct_field_by_owner_and_name(&owner, name))
+                        .map(|(_, field_type)| self.native_type_for_fusion_type(&field_type))
+                        .unwrap_or(LlType::I64)
+                }
+            },
+            Expression::Call { name, span, .. } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                self.callable_return_signatures_by_callsite
+                    .get(&key)
+                    .and_then(hir_scalar_llvm_type)
+                    .or_else(|| {
+                        self.callable_signatures_by_local
+                            .get(name)
+                            .and_then(|signature| match signature {
+                                crate::hir::HirType::Function { return_type, .. } => {
+                                    hir_scalar_llvm_type(return_type)
+                                }
+                                _ => None,
+                            })
+                    })
+                    .or_else(|| self.function_call_targets.get(&key)
+                        .and_then(|symbol| self.functions.get(symbol))
+                        .map(|signature| signature.ret))
+                    .or_else(|| self.functions.get(name).map(|signature| signature.ret))
+                    .unwrap_or(LlType::I64)
+            },
             Expression::MethodCall { span, .. } => self
                 .method_call_targets
                 .get(&(
@@ -4252,6 +4563,44 @@ fn hir_function_backend_symbol(identity: &crate::hir::HirDefinitionId) -> String
     // declaration identity retains the original source module and function name.
     // Keep the result unprefixed: `sanitize_symbol` adds the single `_F` prefix.
     crate::module_system::mangle_function(&identity.module, &identity.name)
+}
+
+fn hir_callable_type_from_type_expr(
+    expression: &crate::type_expr::TypeExpr,
+) -> Option<crate::hir::HirType> {
+    use crate::hir::HirType;
+    use crate::type_expr::TypeExpr;
+
+    fn convert(expression: &TypeExpr) -> Option<HirType> {
+        match expression {
+            TypeExpr::Function { params, ret } => Some(HirType::Function {
+                parameters: params.iter().map(convert).collect::<Option<Vec<_>>>()?,
+                return_type: Box::new(convert(ret)?),
+            }),
+            TypeExpr::Named { name, args } if args.is_empty() => match name.as_str() {
+                "num" | "int" | "i64" => Some(HirType::Num),
+                "bool" => Some(HirType::Bool),
+                "float" | "f64" | "f32" => Some(HirType::Float),
+                "string" | "str" => Some(HirType::String),
+                "void" => Some(HirType::Void),
+                _ => None,
+            },
+            TypeExpr::Array(inner) => Some(HirType::Array(Box::new(convert(inner)?))),
+            TypeExpr::Tuple(items) => Some(HirType::Tuple(
+                items.iter().map(convert).collect::<Option<Vec<_>>>()?,
+            )),
+            TypeExpr::Reference { mutable, inner } => Some(HirType::Reference {
+                mutable: *mutable,
+                inner: Box::new(convert(inner)?),
+            }),
+            _ => None,
+        }
+    }
+
+    match expression {
+        TypeExpr::Function { .. } => convert(expression),
+        _ => None,
+    }
 }
 
 fn hir_scalar_llvm_type(ty: &crate::hir::HirType) -> Option<LlType> {
@@ -4339,6 +4688,365 @@ mod hir_layout_tests {
         let program = parser.parse().expect("source should parse");
         let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
         assert!(ir.contains("%FusionCallable = type { ptr, ptr }"));
+    }
+
+    #[test]
+    fn resolved_function_value_builds_hidden_environment_adapter_and_null_pair() {
+        let identity = HirDefinitionId::new("math", "add", HirDefinitionKind::Function);
+        let reference = crate::hir::HirResolvedFunctionReference {
+            module: "app".into(),
+            span: crate::span::Span::new(12, 15),
+            declaration: identity.clone(),
+            generic_parameters: vec![],
+            signature: crate::hir::HirType::Function {
+                parameters: vec![crate::hir::HirType::Num, crate::hir::HirType::Num],
+                return_type: Box::new(crate::hir::HirType::Num),
+            },
+            is_async: false,
+        };
+        let target = hir_function_backend_symbol(&identity);
+        let adapter = crate::module_system::mangle_function(
+            "app",
+            "__callable_adapter_math_add",
+        );
+        let mut backend = LLVMBackend::new();
+        backend.register_hir_function_symbol(identity, target.clone());
+        backend.functions.insert(
+            target.clone(),
+            FunctionSig { params: vec![LlType::I64, LlType::I64], ret: LlType::I64 },
+        );
+        let mut body = String::new();
+        let value = backend.emit_native_callable_value(&reference, &mut body).unwrap();
+
+        assert!(backend.module.contains(&format!(
+            "define i64 @{}(ptr %env, i64 %arg0, i64 %arg1)",
+            sanitize_symbol(&adapter)
+        )));
+        assert!(backend.module.contains(&format!(
+            "call i64 @{}(i64 %arg0, i64 %arg1)",
+            sanitize_symbol(&target)
+        )));
+        assert!(body.contains(&format!(
+            "insertvalue %FusionCallable zeroinitializer, ptr @{}, 0",
+            sanitize_symbol(&adapter)
+        )));
+        assert!(body.contains("insertvalue %FusionCallable %t0, ptr null, 1"));
+        assert!(body.contains(&format!("{} = insertvalue %FusionCallable", value)));
+    }
+
+    #[test]
+    fn indirect_call_loads_callable_pair_and_passes_hidden_environment() {
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert("callback".into(), (LlType::Callable, "%callback.slot".into()));
+        backend.callable_signatures_by_local.insert(
+            "callback".into(),
+            crate::hir::HirType::Function {
+                parameters: vec![crate::hir::HirType::Num],
+                return_type: Box::new(crate::hir::HirType::Num),
+            },
+        );
+        let expression = Expression::Call {
+            name: "callback".into(),
+            arguments: vec![Expression::Number {
+                value: 7,
+                span: crate::span::Span::new(20, 21),
+            }],
+            generic_arguments: vec![],
+            span: crate::span::Span::new(11, 23),
+        };
+        let mut body = String::new();
+        let result = backend.emit_expr(&expression, &mut body).expect("indirect call should lower");
+
+        assert!(body.contains("load %FusionCallable, ptr %callback.slot"));
+        assert!(body.contains("extractvalue %FusionCallable"));
+        assert!(body.contains("call i64 %t"));
+        assert!(body.contains("ptr %t"));
+        assert!(body.contains("i64 7"));
+        assert!(body.contains(&format!("{} = call i64", result)));
+    }
+
+    #[test]
+    fn callable_parameter_signature_enables_indirect_invocation() {
+        use crate::hir::{HirBody, HirBodyLocal, HirLocalId, HirType};
+
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let body = HirBody {
+            module: "app".into(),
+            name: "apply".into(),
+            owner: None,
+            entry: 0,
+            exit: 1,
+            locals: vec![HirBodyLocal {
+                id: HirLocalId(0),
+                name: "callback".into(),
+                ty: signature.clone(),
+                declaration_span: crate::span::Span::new(8, 16),
+                parameter: true,
+            }],
+            blocks: vec![],
+        };
+
+        let mut backend = LLVMBackend::new();
+        backend.remember_callable_parameter_signatures(&body);
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        let expression = Expression::Call {
+            name: "callback".into(),
+            arguments: vec![Expression::Number {
+                value: 9,
+                span: crate::span::Span::new(20, 21),
+            }],
+            generic_arguments: vec![],
+            span: crate::span::Span::new(11, 23),
+        };
+        let mut output = String::new();
+        backend
+            .emit_expr(&expression, &mut output)
+            .expect("callable parameter should lower as an indirect call");
+
+        assert_eq!(backend.callable_signatures_by_local.get("callback"), Some(&signature));
+        assert!(output.contains("load %FusionCallable, ptr %callback.slot"));
+        assert!(output.contains("call i64 %t"));
+        assert!(output.contains("ptr %t"));
+        assert!(output.contains("i64 9"));
+    }
+
+    #[test]
+    fn indirect_call_can_return_callable_and_preserve_its_signature() {
+        let inner_signature = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(crate::hir::HirType::Num),
+        };
+        let outer_signature = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(inner_signature.clone()),
+        };
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert(
+            "factory".into(),
+            (LlType::Callable, "%factory.slot".into()),
+        );
+        backend.callable_signatures_by_local
+            .insert("factory".into(), outer_signature);
+
+        let call = Expression::Call {
+            name: "factory".into(),
+            arguments: vec![Expression::Number {
+                value: 5,
+                span: crate::span::Span::new(20, 21),
+            }],
+            generic_arguments: vec![],
+            span: crate::span::Span::new(10, 22),
+        };
+        let mut output = String::new();
+        let returned = backend
+            .emit_expr(&call, &mut output)
+            .expect("callable-returning indirect call should lower");
+
+        assert!(output.contains("load %FusionCallable, ptr %factory.slot"));
+        assert!(output.contains("call %FusionCallable %t"));
+        assert!(output.contains("ptr %t"));
+        assert!(output.contains(&format!("{} = call %FusionCallable", returned)));
+
+        backend.remember_callable_signature_for_local("next", &call);
+        assert_eq!(
+            backend.callable_signatures_by_local.get("next"),
+            Some(&inner_signature),
+            "the returned callable must retain its nested signature",
+        );
+    }
+
+    #[test]
+    fn direct_callsite_metadata_preserves_callable_return_signature() {
+        let signature = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::String],
+            return_type: Box::new(crate::hir::HirType::Bool),
+        };
+        let span = crate::span::Span::new(30, 42);
+        let mut backend = LLVMBackend::new();
+        backend.current_module = Some("app".into());
+        backend.callable_return_signatures_by_callsite.insert(
+            ("app".into(), span.start, span.end),
+            signature.clone(),
+        );
+        let call = Expression::Call {
+            name: "make_predicate".into(),
+            arguments: vec![],
+            generic_arguments: vec![],
+            span,
+        };
+        backend.remember_callable_signature_for_local("predicate", &call);
+        assert_eq!(
+            backend.callable_signatures_by_local.get("predicate"),
+            Some(&signature),
+        );
+        assert_eq!(backend.expr_type(&call), LlType::Callable);
+    }
+
+    #[test]
+    fn callable_assignment_refreshes_signature_from_resolved_function_reference() {
+        use crate::hir::{HirDefinitionId, HirDefinitionKind, HirType};
+
+        let identity = HirDefinitionId::new("math", "scale", HirDefinitionKind::Function);
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num, HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let reference_span = crate::span::Span::new(30, 35);
+        let reference = crate::hir::HirResolvedFunctionReference {
+            module: "app".into(),
+            span: reference_span,
+            declaration: identity.clone(),
+            generic_parameters: vec![],
+            signature: signature.clone(),
+            is_async: false,
+        };
+        let target = hir_function_backend_symbol(&identity);
+        let mut backend = LLVMBackend::new();
+        backend.current_module = Some("app".into());
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        backend.register_hir_function_symbol(identity, target.clone());
+        backend.functions.insert(
+            target,
+            FunctionSig { params: vec![LlType::I64, LlType::I64], ret: LlType::I64 },
+        );
+        backend.function_value_references.insert(
+            ("app".into(), reference_span.start, reference_span.end),
+            reference,
+        );
+        backend.callable_signatures_by_local.insert(
+            "callback".into(),
+            HirType::Function {
+                parameters: vec![HirType::String],
+                return_type: Box::new(HirType::Bool),
+            },
+        );
+
+        let statement = Statement::Assignment {
+            target: Expression::Identifier {
+                name: "callback".into(),
+                span: crate::span::Span::new(10, 18),
+            },
+            value: Expression::Identifier {
+                name: "scale".into(),
+                span: reference_span,
+            },
+            span: crate::span::Span::new(10, 35),
+        };
+        let mut output = String::new();
+        backend.emit_statement(&statement, &mut output).unwrap();
+
+        assert_eq!(backend.callable_signatures_by_local.get("callback"), Some(&signature));
+        assert!(output.contains("store %FusionCallable"));
+    }
+
+    #[test]
+    fn inferred_callable_assignment_records_signature_for_indirect_call() {
+        use crate::hir::{HirDefinitionId, HirDefinitionKind, HirType};
+
+        let identity = HirDefinitionId::new("math", "negate", HirDefinitionKind::Function);
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let reference_span = crate::span::Span::new(20, 26);
+        let reference = crate::hir::HirResolvedFunctionReference {
+            module: "app".into(),
+            span: reference_span,
+            declaration: identity.clone(),
+            generic_parameters: vec![],
+            signature: signature.clone(),
+            is_async: false,
+        };
+        let target = hir_function_backend_symbol(&identity);
+        let mut backend = LLVMBackend::new();
+        backend.current_module = Some("app".into());
+        backend.register_hir_function_symbol(identity, target.clone());
+        backend.functions.insert(
+            target,
+            FunctionSig { params: vec![LlType::I64], ret: LlType::I64 },
+        );
+        backend.function_value_references.insert(
+            ("app".into(), reference_span.start, reference_span.end),
+            reference,
+        );
+
+        let statement = Statement::Assignment {
+            target: Expression::Identifier {
+                name: "callback".into(),
+                span: crate::span::Span::new(1, 9),
+            },
+            value: Expression::Identifier {
+                name: "negate".into(),
+                span: reference_span,
+            },
+            span: crate::span::Span::new(1, 26),
+        };
+        let mut output = String::new();
+        backend.emit_statement(&statement, &mut output).unwrap();
+
+        assert_eq!(backend.locals.get("callback").map(|entry| entry.0), Some(LlType::Callable));
+        assert_eq!(backend.callable_signatures_by_local.get("callback"), Some(&signature));
+
+        let call = Expression::Call {
+            name: "callback".into(),
+            arguments: vec![Expression::Number {
+                value: 4,
+                span: crate::span::Span::new(40, 41),
+            }],
+            generic_arguments: vec![],
+            span: crate::span::Span::new(30, 42),
+        };
+        let mut call_output = String::new();
+        backend.emit_expr(&call, &mut call_output).unwrap();
+        assert!(call_output.contains("call i64 %t"));
+    }
+
+    #[test]
+    fn indirect_call_rejects_argument_count_mismatch() {
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert("callback".into(), (LlType::Callable, "%callback.slot".into()));
+        backend.callable_signatures_by_local.insert(
+            "callback".into(),
+            crate::hir::HirType::Function {
+                parameters: vec![crate::hir::HirType::Num],
+                return_type: Box::new(crate::hir::HirType::Num),
+            },
+        );
+        let expression = Expression::Call {
+            name: "callback".into(),
+            arguments: vec![],
+            generic_arguments: vec![],
+            span: crate::span::Span::new(11, 20),
+        };
+        let mut body = String::new();
+        let error = backend.emit_expr(&expression, &mut body).expect_err("wrong arity should fail");
+        assert!(error.to_string().contains("expects 1 arguments"));
+    }
+
+    #[test]
+    fn callable_return_type_annotations_preserve_nested_function_signatures() {
+        let annotation = crate::type_expr::TypeExpr::parse("fn(string) -> fn(num) -> bool")
+            .expect("function type annotation should parse");
+        let actual = hir_callable_type_from_type_expr(&annotation);
+        assert_eq!(
+            actual,
+            Some(crate::hir::HirType::Function {
+                parameters: vec![crate::hir::HirType::String],
+                return_type: Box::new(crate::hir::HirType::Function {
+                    parameters: vec![crate::hir::HirType::Num],
+                    return_type: Box::new(crate::hir::HirType::Bool),
+                }),
+            }),
+        );
     }
 
     #[test]
