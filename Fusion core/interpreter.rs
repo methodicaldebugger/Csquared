@@ -2275,7 +2275,7 @@ impl Interpreter {
                     Value::Array(values) | Value::Iterator(values) => values,
                     Value::HashMap(entries) => entries
                         .into_iter()
-                        .map(|(k, v)| Value::Array(vec![k, v]))
+                        .map(|(k, v)| Value::Tuple(vec![k, v]))
                         .collect(),
                     _ => {
                         panic!("ForEach iterable must be an array, iterator, or hash map");
@@ -4025,7 +4025,7 @@ impl Interpreter {
             "iterate" => Value::Iterator(
                 entries
                     .into_iter()
-                    .map(|(k, v)| Value::Array(vec![k, v]))
+                    .map(|(k, v)| Value::Tuple(vec![k, v]))
                     .collect(),
             ),
             _ => panic!("Unknown hash map method '{}'", method),

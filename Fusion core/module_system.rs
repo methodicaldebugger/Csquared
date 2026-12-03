@@ -6892,6 +6892,43 @@ fn collect_hir_structural_locals(
                     }
                 }
             }
+            S::Call { expression, .. }
+            | S::Expression { expression, .. }
+            | S::Defer { expression, .. } => {
+                if let E::MethodCall {
+                    object,
+                    method,
+                    arguments,
+                    ..
+                } = expression
+                {
+                    if method == "insert" && arguments.len() == 2 {
+                        if let E::Identifier { name, .. } = object.as_ref() {
+                            if let Some(T::HashMap(key, value)) = environment.get(name).cloned() {
+                                let actual_key = infer_hir_structural_type_with_locals(project, module, &arguments[0], environment)?;
+                                let actual_value = infer_hir_structural_type_with_locals(project, module, &arguments[1], environment)?;
+                                let mut merged_key = *key;
+                                let mut merged_value = *value;
+                                if merged_key == T::Unknown {
+                                    merged_key = actual_key;
+                                } else if actual_key != T::Unknown
+                                    && !unify_hir_call_type(&merged_key, &actual_key, &mut HashMap::new())
+                                {
+                                    return Err(format!("in module '{}': HashMap '{}' key insertion has incompatible type {:?}", module, name, actual_key));
+                                }
+                                if merged_value == T::Unknown {
+                                    merged_value = actual_value;
+                                } else if actual_value != T::Unknown
+                                    && !unify_hir_call_type(&merged_value, &actual_value, &mut HashMap::new())
+                                {
+                                    return Err(format!("in module '{}': HashMap '{}' value insertion has incompatible type {:?}", module, name, actual_value));
+                                }
+                                environment.insert(name.clone(), T::HashMap(Box::new(merged_key), Box::new(merged_value)));
+                            }
+                        }
+                    }
+                }
+            }
             S::Return {
                 value: Some(value), ..
             } => {
@@ -7004,6 +7041,7 @@ fn collect_hir_structural_locals(
                     infer_hir_structural_type_with_locals(project, module, iterable, environment)?;
                 let element_type = match iterable_type {
                     T::Array(inner) | T::Iterator(inner) => *inner,
+                    T::HashMap(key, value) => T::Tuple(vec![*key, *value]),
                     T::String => T::String,
                     _ => T::Unknown,
                 };
@@ -7068,8 +7106,41 @@ fn infer_hir_structural_type_with_locals(
     use crate::ast::Expression as E;
     use crate::hir::HirType as T;
     match expression {
-        E::Identifier { name, .. } => Ok(environment.get(name).cloned().unwrap_or(T::Unknown)),
-        E::Closure { .. } => Ok(T::Unknown),
+        E::Identifier { name, .. } => {
+            if let Some(local_type) = environment.get(name) {
+                return Ok(local_type.clone());
+            }
+            if let Some(identity) = resolve_function_identity(project, module, name)? {
+                let (_, signature, _) = resolved_function_value_signature(project, &identity)?;
+                return Ok(signature);
+            }
+            Ok(T::Unknown)
+        }
+        E::Closure { name, captures, .. } => {
+            if let Some(identity) = resolve_function_identity(project, module, name)? {
+                let (_, signature, _) = resolved_function_value_signature(project, &identity)?;
+                // The parser lifts a closure into a hoisted function and appends one
+                // hidden parameter per captured variable. Those are environment
+                // plumbing, not source-level arguments, so they must not appear in
+                // the closure's callable type.
+                match signature {
+                    T::Function {
+                        mut parameters,
+                        return_type,
+                    } => {
+                        let source_arity = parameters.len().saturating_sub(captures.len());
+                        parameters.truncate(source_arity);
+                        Ok(T::Function {
+                            parameters,
+                            return_type,
+                        })
+                    }
+                    other => Ok(other),
+                }
+            } else {
+                Ok(T::Unknown)
+            }
+        }
         E::StructConstructor { name, fields, .. } => {
             let Some(id) = resolve_hir_type_name(project, module, name)? else { return Ok(T::Unknown); };
             if id.kind != crate::hir::HirDefinitionKind::Struct { return Ok(T::Unknown); }
@@ -7223,6 +7294,35 @@ fn infer_hir_structural_type_with_locals(
             generic_arguments,
             ..
         } => {
+            if name == "hashmap" {
+                if !generic_arguments.is_empty() || arguments.len() % 2 != 0 {
+                    return Err(format!(
+                        "hashmap expects an even number of key/value arguments; found {}",
+                        arguments.len()
+                    ));
+                }
+                let mut key_type = T::Unknown;
+                let mut value_type = T::Unknown;
+                for pair in arguments.chunks_exact(2) {
+                    let found_key = infer_hir_structural_type_with_locals(project, module, &pair[0], environment)?;
+                    let found_value = infer_hir_structural_type_with_locals(project, module, &pair[1], environment)?;
+                    if key_type == T::Unknown {
+                        key_type = found_key;
+                    } else if found_key != T::Unknown
+                        && !unify_hir_call_type(&key_type, &found_key, &mut HashMap::new())
+                    {
+                        return Err(format!("hashmap key has structural type {:?}, conflicting with {:?}", found_key, key_type));
+                    }
+                    if value_type == T::Unknown {
+                        value_type = found_value;
+                    } else if found_value != T::Unknown
+                        && !unify_hir_call_type(&value_type, &found_value, &mut HashMap::new())
+                    {
+                        return Err(format!("hashmap value has structural type {:?}, conflicting with {:?}", found_value, value_type));
+                    }
+                }
+                return Ok(T::HashMap(Box::new(key_type), Box::new(value_type)));
+            }
             let Some(identity) = resolve_function_identity(project, module, name)? else {
                 return Ok(T::Unknown);
             };
@@ -7313,6 +7413,54 @@ fn infer_hir_structural_type_with_locals(
             let receiver_type = infer_hir_structural_type_with_locals(
                 project, module, object, environment,
             )?;
+            if let T::HashMap(key, value) = receiver_type.clone() {
+                if !generic_arguments.is_empty() {
+                    return Err(format!("HashMap method '{}' does not accept generic arguments", method));
+                }
+                return match method.as_str() {
+                    "insert" => {
+                        if arguments.len() != 2 {
+                            return Err("HashMap.insert expects key and value".into());
+                        }
+                        let actual_key = infer_hir_structural_type_with_locals(project, module, &arguments[0], environment)?;
+                        let actual_value = infer_hir_structural_type_with_locals(project, module, &arguments[1], environment)?;
+                        if !unify_hir_call_type(&key, &actual_key, &mut HashMap::new()) {
+                            return Err(format!("HashMap key has type {:?}, expected {:?}", actual_key, key));
+                        }
+                        if !unify_hir_call_type(&value, &actual_value, &mut HashMap::new()) {
+                            return Err(format!("HashMap value has type {:?}, expected {:?}", actual_value, value));
+                        }
+                        Ok(T::Void)
+                    }
+                    "get" | "remove" => {
+                        if arguments.len() != 1 {
+                            return Err(format!("HashMap.{} expects one key", method));
+                        }
+                        let actual_key = infer_hir_structural_type_with_locals(project, module, &arguments[0], environment)?;
+                        if !unify_hir_call_type(&key, &actual_key, &mut HashMap::new()) {
+                            return Err(format!("HashMap key has type {:?}, expected {:?}", actual_key, key));
+                        }
+                        Ok(T::Option(value))
+                    }
+                    "contains_key" => {
+                        if arguments.len() != 1 {
+                            return Err("HashMap.contains_key expects one key".into());
+                        }
+                        let actual_key = infer_hir_structural_type_with_locals(project, module, &arguments[0], environment)?;
+                        if !unify_hir_call_type(&key, &actual_key, &mut HashMap::new()) {
+                            return Err(format!("HashMap key has type {:?}, expected {:?}", actual_key, key));
+                        }
+                        Ok(T::Bool)
+                    }
+                    "keys" => Ok(T::Array(key)),
+                    "values" => Ok(T::Array(value)),
+                    "iterate" => Ok(T::Iterator(Box::new(T::Tuple(vec![*key, *value])))),
+                    "get_length" | "length" | "count" => Ok(T::Num),
+                    "is_empty" => Ok(T::Bool),
+                    "clear" => Ok(T::Void),
+                    _ => Err(format!("unknown HashMap method '{}'", method)),
+                };
+            }
             let (receiver, receiver_arguments) = match receiver_type {
                 T::Nominal(id) => (id, Vec::new()),
                 T::Applied { constructor, arguments } => match *constructor {

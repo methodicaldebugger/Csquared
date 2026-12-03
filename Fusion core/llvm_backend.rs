@@ -101,6 +101,11 @@ pub struct LLVMBackend {
     enum_variant_layout_names_by_id: HashMap<crate::hir::HirDefinitionId, String>,
     /// Source field declaration identity to zero-based LLVM struct field index.
     struct_field_indices_by_id: HashMap<crate::hir::HirDefinitionId, usize>,
+    /// Structural callable signatures declared by nominal struct fields.
+    callable_signatures_by_field: HashMap<crate::hir::HirDefinitionId, crate::hir::HirType>,
+    /// Structural callable signatures declared by enum variant payload positions.
+    callable_signatures_by_variant_payload:
+        HashMap<(crate::hir::HirDefinitionId, usize), crate::hir::HirType>,
     /// Source enum-variant identity to its stable declaration-order discriminant.
     enum_variant_discriminants_by_id: HashMap<crate::hir::HirDefinitionId, u32>,
     /// Stable source declaration identities retained beside lowered LLVM symbols.
@@ -155,6 +160,8 @@ impl LLVMBackend {
             llvm_type_names_by_id: HashMap::new(),
             enum_variant_layout_names_by_id: HashMap::new(),
             struct_field_indices_by_id: HashMap::new(),
+            callable_signatures_by_field: HashMap::new(),
+            callable_signatures_by_variant_payload: HashMap::new(),
             enum_variant_discriminants_by_id: HashMap::new(),
             type_definition_ids: HashMap::new(),
             method_definition_ids: HashMap::new(),
@@ -193,6 +200,8 @@ impl LLVMBackend {
     /// Register top-level functions from a lowered project. Impl-method symbols
     /// are registered separately once their backend ABI names are assigned.
     pub fn register_hir_project_functions(&mut self, project: &crate::hir::HirProject) {
+        self.callable_signatures_by_field.clear();
+        self.callable_signatures_by_variant_payload.clear();
         for module in &project.modules {
             for statement in &module.statements {
                 match statement {
@@ -214,6 +223,34 @@ impl LLVMBackend {
                             if let Some(identity) = &method.identity {
                                 let symbol = hir_method_backend_symbol(identity);
                                 self.register_hir_function_symbol(identity.clone(), symbol);
+                            }
+                        }
+                    }
+                    crate::hir::HirStatement::Struct { fields, .. } => {
+                        for field in fields {
+                            let Some(identity) = field.identity.as_ref() else {
+                                continue;
+                            };
+                            if let Some(signature) = hir_callable_type_from_type_expr(
+                                &field.type_name.expression,
+                            ) {
+                                self.callable_signatures_by_field
+                                    .insert(identity.clone(), signature);
+                            }
+                        }
+                    }
+                    crate::hir::HirStatement::Enum { variants, .. } => {
+                        for variant in variants {
+                            let Some(identity) = variant.identity.as_ref() else {
+                                continue;
+                            };
+                            for (index, field) in variant.fields.iter().enumerate() {
+                                if let Some(signature) = hir_callable_type_from_type_expr(
+                                    &field.expression,
+                                ) {
+                                    self.callable_signatures_by_variant_payload
+                                        .insert((identity.clone(), index), signature);
+                                }
                             }
                         }
                     }
@@ -379,6 +416,22 @@ impl LLVMBackend {
             return Some((field_id.clone(), field_type));
         }
         None
+    }
+
+    fn callable_signature_for_struct_field(
+        &self,
+        object: &Expression,
+        field_name: &str,
+    ) -> Option<crate::hir::HirType> {
+        let owner = self.nominal_identity_for_expression(object)?;
+        let (field_id, field_type) = self.struct_field_by_owner_and_name(&owner, field_name)?;
+        if !matches!(&field_type, Type::Function(_, _)) {
+            return None;
+        }
+        self.callable_signatures_by_field.get(&field_id).cloned().or_else(|| {
+            self.hir_type_from_fusion_type(&field_type)
+                .filter(|ty| matches!(ty, crate::hir::HirType::Function { .. }))
+        })
     }
 
     fn emit_struct_field_address(
@@ -940,7 +993,7 @@ entry:
                         generic_parameters: Vec::new(),
                         fields: fields
                             .iter()
-                            .map(|f| (f.name.clone(), self.type_from_name(&f.type_name)))
+                            .map(|f| (f.name.clone(), self.type_from_annotation(&f.type_name)))
                             .collect(),
                     };
                     if let Some(identity) = self.type_definition_ids.get(name).cloned() {
@@ -959,7 +1012,7 @@ entry:
                             let payload = variant
                                 .fields
                                 .iter()
-                                .map(|field| self.type_from_name(field))
+                                .map(|field| self.type_from_annotation(field))
                                 .collect();
                             self.enum_payloads_by_id.insert(identity, payload);
                         }
@@ -1182,6 +1235,30 @@ entry:
                 Ok(widened)
             }
         }
+    }
+
+    fn type_from_annotation(&self, annotation: &crate::ast::TypeAnnotation) -> Type {
+        use crate::type_expr::TypeExpr;
+
+        fn convert(backend: &LLVMBackend, expression: &TypeExpr) -> Type {
+            match expression {
+                TypeExpr::Function { params, ret } => Type::Function(
+                    params.iter().map(|parameter| convert(backend, parameter)).collect(),
+                    Box::new(convert(backend, ret)),
+                ),
+                TypeExpr::Array(element) => Type::Array(Box::new(convert(backend, element))),
+                TypeExpr::Tuple(elements) => Type::Tuple(
+                    elements.iter().map(|element| convert(backend, element)).collect(),
+                ),
+                TypeExpr::Reference { .. } | TypeExpr::OpaquePointer => {
+                    Type::Generic("*opaque".into())
+                }
+                TypeExpr::Named { name, args } if args.is_empty() => backend.type_from_name(name),
+                TypeExpr::Named { .. } => backend.type_from_name(&expression.to_string()),
+            }
+        }
+
+        convert(self, annotation.expression())
     }
 
     fn type_from_name(&self, n: &str) -> Type {
@@ -1582,7 +1659,13 @@ entry:
                         writeln!(out, "  {} = inttoptr i64 {} to ptr", value, encoded).unwrap();
                         value
                     }
-                    LlType::Callable => return Err(self.unsupported("callable values cannot yet be stored in packed foreach collections")),
+                    LlType::Callable => {
+                        let pair_storage = self.temp();
+                        writeln!(out, "  {} = inttoptr i64 {} to ptr", pair_storage, encoded).unwrap();
+                        let callable = self.temp();
+                        writeln!(out, "  {} = load %FusionCallable, ptr {}, align 8", callable, pair_storage).unwrap();
+                        callable
+                    }
                     LlType::Void => {
                         return Err(self.unsupported("cannot bind a void foreach element"))
                     }
@@ -2050,7 +2133,14 @@ entry:
                             writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, value).unwrap();
                             bits
                         }
-                        LlType::Callable => return Err(self.unsupported("callable values cannot yet be stored in packed HIR arrays")),
+                        LlType::Callable => {
+                            let pair_storage = self.temp();
+                            writeln!(out, "  {} = call ptr @fusion_heap_alloc(i64 16)", pair_storage).unwrap();
+                            writeln!(out, "  store %FusionCallable {}, ptr {}, align 8", value, pair_storage).unwrap();
+                            let bits = self.temp();
+                            writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, pair_storage).unwrap();
+                            bits
+                        }
                         LlType::Void => {
                             return Err(
                                 self.unsupported("void values cannot be stored in HIR arrays")
@@ -2412,6 +2502,43 @@ entry:
         }
     }
 
+    fn hir_type_from_fusion_type(&self, ty: &Type) -> Option<crate::hir::HirType> {
+        use crate::hir::HirType;
+
+        Some(match ty {
+            Type::Num => HirType::Num,
+            Type::Float => HirType::Float,
+            Type::Bool => HirType::Bool,
+            Type::String => HirType::String,
+            Type::Void => HirType::Void,
+            Type::Array(element) => {
+                HirType::Array(Box::new(self.hir_type_from_fusion_type(element)?))
+            }
+            Type::Tuple(elements) => HirType::Tuple(
+                elements
+                    .iter()
+                    .map(|element| self.hir_type_from_fusion_type(element))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            Type::Function(parameters, return_type) => HirType::Function {
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| self.hir_type_from_fusion_type(parameter))
+                    .collect::<Option<Vec<_>>>()?,
+                return_type: Box::new(self.hir_type_from_fusion_type(return_type)?),
+            },
+            Type::Struct(name) | Type::Enum(name) => {
+                HirType::Nominal(self.nominal_identity_for_type_name(name)?)
+            }
+            Type::Generic(name) if name == "*opaque" => HirType::Reference {
+                mutable: false,
+                inner: Box::new(HirType::Unknown),
+            },
+            Type::Generic(name) => HirType::Generic(name.clone()),
+            _ => return None,
+        })
+    }
+
     fn remember_callable_signature_for_local(&mut self, local: &str, value: &Expression) {
         let signature = match value {
             Expression::Identifier { name, span } => {
@@ -2421,11 +2548,12 @@ entry:
                     .map(|reference| reference.signature.clone())
                     .or_else(|| self.callable_signatures_by_local.get(name).cloned())
             }
-            Expression::Property { span, .. } => {
+            Expression::Property { object, name, span } => {
                 let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
                 self.function_value_references
                     .get(&key)
                     .map(|reference| reference.signature.clone())
+                    .or_else(|| self.callable_signature_for_struct_field(object, name))
             }
             Expression::Call { name, span, .. } => {
                 let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
@@ -2444,6 +2572,20 @@ entry:
                             }
                         })
                     })
+            }
+            Expression::Index { array, index, .. } => {
+                let element = match index.as_ref() {
+                    Expression::Number { value, .. } if *value >= 0 => {
+                        self.tuple_element_type(array, *value as usize)
+                    }
+                    _ => match self.fusion_type_of_expr(array) {
+                        Type::Array(element) => Some(*element),
+                        _ => None,
+                    },
+                };
+                element
+                    .and_then(|ty| self.hir_type_from_fusion_type(&ty))
+                    .filter(|ty| matches!(ty, crate::hir::HirType::Function { .. }))
             }
             _ => None,
         };
@@ -2839,6 +2981,7 @@ entry:
         let saved_nominal = self.nominal_types_by_local.clone();
         let saved_tuples = self.tuple_types.clone();
         let saved_arrays = self.array_types.clone();
+        let saved_callable_signatures = self.callable_signatures_by_local.clone();
         let mut every_arm_terminates = !arms.is_empty();
 
         for (arm_index, arm) in arms.iter().enumerate() {
@@ -2877,6 +3020,7 @@ entry:
             self.nominal_types_by_local = saved_nominal.clone();
             self.tuple_types = saved_tuples.clone();
             self.array_types = saved_arrays.clone();
+            self.callable_signatures_by_local = saved_callable_signatures.clone();
             writeln!(out, "{}:", next_block).unwrap();
         }
         let exhaustive = self.match_is_exhaustive(&scrutinee_type, arms);
@@ -2893,6 +3037,7 @@ entry:
         self.nominal_types_by_local = saved_nominal;
         self.tuple_types = saved_tuples;
         self.array_types = saved_arrays;
+        self.callable_signatures_by_local = saved_callable_signatures;
         Ok(())
     }
 
@@ -3074,6 +3219,18 @@ entry:
                         failure,
                         out,
                     )?;
+                    if matches!(child_type, Type::Function(_, _)) {
+                        if let Some(signature) = self
+                            .callable_signatures_by_variant_payload
+                            .get(&(variant_id.clone(), index))
+                            .cloned()
+                        {
+                            self.remember_callable_signature_for_pattern(
+                                child_pattern,
+                                &signature,
+                            );
+                        }
+                    }
                     writeln!(out, "{}:", child_success).unwrap();
                 }
                 writeln!(out, "  br label %{}", success).unwrap();
@@ -3297,7 +3454,20 @@ entry:
                             writeln!(out, "  {} = inttoptr i64 {} to ptr", v, encoded).unwrap();
                             v
                         }
-                        LlType::Callable => return Err(self.unsupported("callable tuple elements are not yet supported by tuple pattern lowering")),
+                        LlType::Callable => {
+                            // Tuple slots keep their established i64 representation.
+                            // Callable slots contain a pointer to a heap-tracked
+                            // %FusionCallable pair, so restore the aggregate before
+                            // recursively binding or testing the child pattern.
+                            let pair_storage = self.temp();
+                            writeln!(out, "  {} = inttoptr i64 {} to ptr", pair_storage, encoded).unwrap();
+                            let callable = self.temp();
+                            writeln!(out, "  {} = load %FusionCallable, ptr {}, align 8", callable, pair_storage).unwrap();
+                            let callable_slot = self.temp();
+                            writeln!(out, "  {} = alloca %FusionCallable, align 8", callable_slot).unwrap();
+                            writeln!(out, "  store %FusionCallable {}, ptr {}, align 8", callable, callable_slot).unwrap();
+                            callable_slot
+                        }
                         LlType::Void => {
                             return Err(
                                 self.unsupported("void tuple elements cannot be pattern matched")
@@ -3343,12 +3513,14 @@ entry:
                 let base_nominal = self.nominal_types_by_local.clone();
                 let base_tuples = self.tuple_types.clone();
                 let base_arrays = self.array_types.clone();
+                let base_callable_signatures = self.callable_signatures_by_local.clone();
                 let mut first_bindings = None;
                 for (index, alternative) in alternatives.iter().enumerate() {
                     self.locals = base_locals.clone();
                     self.nominal_types_by_local = base_nominal.clone();
                     self.tuple_types = base_tuples.clone();
                     self.array_types = base_arrays.clone();
+                    self.callable_signatures_by_local = base_callable_signatures.clone();
                     let alternative_success = self.block("pattern.or.success");
                     let alternative_failure = if index + 1 == alternatives.len() {
                         failure.to_string()
@@ -3371,6 +3543,7 @@ entry:
                             self.nominal_types_by_local.clone(),
                             self.tuple_types.clone(),
                             self.array_types.clone(),
+                            self.callable_signatures_by_local.clone(),
                         ));
                     }
                     writeln!(out, "  br label %{}", success).unwrap();
@@ -3378,11 +3551,12 @@ entry:
                         writeln!(out, "{}:", alternative_failure).unwrap();
                     }
                 }
-                if let Some((locals, nominal, tuples, arrays)) = first_bindings {
+                if let Some((locals, nominal, tuples, arrays, callable_signatures)) = first_bindings {
                     self.locals = locals;
                     self.nominal_types_by_local = nominal;
                     self.tuple_types = tuples;
                     self.array_types = arrays;
+                    self.callable_signatures_by_local = callable_signatures;
                 }
             }
         }
@@ -3482,6 +3656,32 @@ entry:
         }
     }
 
+    fn remember_callable_signature_for_pattern(
+        &mut self,
+        pattern: &Pattern,
+        signature: &crate::hir::HirType,
+    ) {
+        use crate::ast::PatternKind;
+
+        match &pattern.kind {
+            PatternKind::Identifier(name) => {
+                self.callable_signatures_by_local
+                    .insert(name.clone(), signature.clone());
+            }
+            PatternKind::At { name, pattern } => {
+                self.callable_signatures_by_local
+                    .insert(name.clone(), signature.clone());
+                self.remember_callable_signature_for_pattern(pattern, signature);
+            }
+            PatternKind::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.remember_callable_signature_for_pattern(alternative, signature);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn emit_pattern_binding(
         &mut self,
         name: &str,
@@ -3526,6 +3726,16 @@ entry:
         if let Type::Array(element) = value_type {
             self.array_types
                 .insert(name.to_string(), (**element).clone());
+        }
+        if matches!(value_type, Type::Function(_, _)) {
+            if let Some(signature) = self.hir_type_from_fusion_type(value_type) {
+                self.callable_signatures_by_local
+                    .insert(name.to_string(), signature);
+            } else {
+                self.callable_signatures_by_local.remove(name);
+            }
+        } else {
+            self.callable_signatures_by_local.remove(name);
         }
         Ok(())
     }
@@ -3739,7 +3949,13 @@ entry:
                 writeln!(out, "  {} = inttoptr i64 {} to ptr", v, encoded).unwrap();
                 v
             }
-            LlType::Callable => return Err(self.unsupported("callable values cannot yet be iterated from packed collections")),
+            LlType::Callable => {
+                let pair_storage = self.temp();
+                writeln!(out, "  {} = inttoptr i64 {} to ptr", pair_storage, encoded).unwrap();
+                let callable = self.temp();
+                writeln!(out, "  {} = load %FusionCallable, ptr {}, align 8", callable, pair_storage).unwrap();
+                callable
+            }
             LlType::Void => return Err(self.unsupported("cannot iterate over void values")),
         };
         writeln!(
@@ -3756,6 +3972,14 @@ entry:
         let previous_nominal = self.nominal_types_by_local.remove(variable);
         let previous_tuple = self.tuple_types.remove(variable);
         let previous_array = self.array_types.remove(variable);
+        let previous_callable = self.callable_signatures_by_local.remove(variable);
+        if native_element_type == LlType::Callable {
+            if let Some(signature) = self.hir_type_from_fusion_type(&element_type) {
+                if matches!(signature, crate::hir::HirType::Function { .. }) {
+                    self.callable_signatures_by_local.insert(variable.to_string(), signature);
+                }
+            }
+        }
         match &element_type {
             Type::Tuple(items) => {
                 self.tuple_types.insert(variable.to_string(), items.clone());
@@ -3797,6 +4021,9 @@ entry:
         }
         if let Some(previous) = previous_array {
             self.array_types.insert(variable.to_string(), previous);
+        }
+        if let Some(previous) = previous_callable {
+            self.callable_signatures_by_local.insert(variable.to_string(), previous);
         }
         Ok(())
     }
@@ -3902,13 +4129,27 @@ entry:
             }),
             Expression::String { value, .. } => Ok(self.string_ptr(value)),
             Expression::Tuple { elements, .. } | Expression::Array { elements, .. } => {
-                // Tuples and arrays share tracked heap storage; their static types determine
-                // whether indexing is positional or dynamic.
+                // Tuples and arrays retain their established packed i64 slot layout.
+                // Callable values are boxed as complete %FusionCallable pairs in tracked
+                // heap storage; the collection slot stores only the box pointer. Arrays
+                // remain homogeneous, so every element must have the same native type.
+                let is_array = matches!(e, Expression::Array { .. });
                 let tuple_ptr = self.temp();
                 writeln!(out, "  {} = call ptr @fusion_tuple_new(i64 {})", tuple_ptr, elements.len()).unwrap();
+                let mut array_element_type: Option<LlType> = None;
                 for (index, element) in elements.iter().enumerate() {
                     let value = self.emit_expr(element, out)?;
-                    let encoded = match self.expr_type(element) {
+                    let element_type = self.expr_type(element);
+                    if is_array {
+                        if let Some(previous) = array_element_type {
+                            if previous != element_type {
+                                return Err(self.unsupported("heterogeneous native arrays are unsupported"));
+                            }
+                        } else {
+                            array_element_type = Some(element_type);
+                        }
+                    }
+                    let encoded = match element_type {
                         LlType::I64 => value,
                         LlType::I1 => {
                             let widened = self.temp();
@@ -3925,8 +4166,15 @@ entry:
                             writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, value).unwrap();
                             bits
                         }
-                        LlType::Callable => return Err(self.unsupported("callable tuple elements are not yet supported by tuple storage")),
-                        LlType::Void => return Err(self.unsupported("void value cannot be stored in a tuple")),
+                        LlType::Callable => {
+                            let pair_storage = self.temp();
+                            writeln!(out, "  {} = call ptr @fusion_heap_alloc(i64 16)", pair_storage).unwrap();
+                            writeln!(out, "  store %FusionCallable {}, ptr {}, align 8", value, pair_storage).unwrap();
+                            let bits = self.temp();
+                            writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, pair_storage).unwrap();
+                            bits
+                        }
+                        LlType::Void => return Err(self.unsupported("void value cannot be stored in a tuple or array")),
                     };
                     let slot_ptr = self.temp();
                     writeln!(out, "  {} = getelementptr inbounds i64, ptr {}, i64 {}", slot_ptr, tuple_ptr, index).unwrap();
@@ -4048,7 +4296,13 @@ entry:
                     LlType::I1 => { let value = self.temp(); writeln!(out, "  {} = trunc i64 {} to i1", value, encoded).unwrap(); Ok(value) }
                     LlType::F64 => { let value = self.temp(); writeln!(out, "  {} = bitcast i64 {} to double", value, encoded).unwrap(); Ok(value) }
                     LlType::Ptr => { let value = self.temp(); writeln!(out, "  {} = inttoptr i64 {} to ptr", value, encoded).unwrap(); Ok(value) }
-                    LlType::Callable => Err(self.unsupported("callable values cannot yet be loaded from packed collections")),
+                    LlType::Callable => {
+                        let pair_storage = self.temp();
+                        writeln!(out, "  {} = inttoptr i64 {} to ptr", pair_storage, encoded).unwrap();
+                        let callable = self.temp();
+                        writeln!(out, "  {} = load %FusionCallable, ptr {}, align 8", callable, pair_storage).unwrap();
+                        Ok(callable)
+                    }
                     LlType::Void => Err(self.unsupported("cannot index a collection element of type void")),
                 }
             }
@@ -4369,7 +4623,11 @@ entry:
             Expression::Boolean { .. } => Type::Bool,
             Expression::String { .. } => Type::String,
             Expression::Closure { .. } => Type::Unknown,
-            Expression::Identifier { name, .. } => {
+            Expression::Identifier { name, span } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                if let Some(reference) = self.function_value_references.get(&key) {
+                    return fusion_type_from_hir_type(&reference.signature);
+                }
                 if let Some(items) = self.tuple_types.get(name) {
                     return Type::Tuple(items.clone());
                 }
@@ -4381,8 +4639,43 @@ entry:
                     Some(LlType::I1) => Type::Bool,
                     Some(LlType::F64) => Type::Float,
                     Some(LlType::Ptr) => Type::String,
+                    Some(LlType::Callable) => self
+                        .callable_signatures_by_local
+                        .get(name)
+                        .map(fusion_type_from_hir_type)
+                        .unwrap_or(Type::Unknown),
                     _ => Type::Unknown,
                 }
+            }
+            Expression::Property { object, name, span } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                self.function_value_references
+                    .get(&key)
+                    .map(|reference| fusion_type_from_hir_type(&reference.signature))
+                    .or_else(|| {
+                        self.callable_signature_for_struct_field(object, name)
+                            .map(|signature| fusion_type_from_hir_type(&signature))
+                    })
+                    .unwrap_or(Type::Unknown)
+            }
+            Expression::Call { name, span, .. } => {
+                let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
+                self.callable_return_signatures_by_callsite
+                    .get(&key)
+                    .map(fusion_type_from_hir_type)
+                    .or_else(|| {
+                        self.callable_signatures_by_local.get(name).and_then(|signature| {
+                            match signature {
+                                crate::hir::HirType::Function { return_type, .. }
+                                    if matches!(return_type.as_ref(), crate::hir::HirType::Function { .. }) =>
+                                {
+                                    Some(fusion_type_from_hir_type(return_type))
+                                }
+                                _ => None,
+                            }
+                        })
+                    })
+                    .unwrap_or(Type::Unknown)
             }
             Expression::Index { array, index, .. } => {
                 if let Expression::Number { value, .. } = index.as_ref() {
@@ -4391,6 +4684,9 @@ entry:
                             return ty;
                         }
                     }
+                }
+                if let Type::Array(element) = self.fusion_type_of_expr(array) {
+                    return *element;
                 }
                 Type::Unknown
             }
@@ -4474,7 +4770,9 @@ entry:
             | Expression::EnumConstructor { .. } => LlType::Ptr,
             Expression::Property { object, name, span } => {
                 let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
-                if self.function_value_references.contains_key(&key) {
+                if self.function_value_references.contains_key(&key)
+                    || self.callable_signature_for_struct_field(object, name).is_some()
+                {
                     LlType::Callable
                 } else {
                     self.nominal_identity_for_expression(object)
@@ -4600,6 +4898,32 @@ fn hir_callable_type_from_type_expr(
     match expression {
         TypeExpr::Function { .. } => convert(expression),
         _ => None,
+    }
+}
+
+fn fusion_type_from_hir_type(ty: &crate::hir::HirType) -> Type {
+    use crate::hir::HirType;
+
+    match ty {
+        HirType::Num => Type::Num,
+        HirType::Float => Type::Float,
+        HirType::Bool => Type::Bool,
+        HirType::String => Type::String,
+        HirType::Void => Type::Void,
+        HirType::Array(element) => Type::Array(Box::new(fusion_type_from_hir_type(element))),
+        HirType::Tuple(elements) => Type::Tuple(
+            elements.iter().map(fusion_type_from_hir_type).collect(),
+        ),
+        HirType::Function { parameters, return_type } => Type::Function(
+            parameters.iter().map(fusion_type_from_hir_type).collect(),
+            Box::new(fusion_type_from_hir_type(return_type)),
+        ),
+        HirType::Reference { .. } | HirType::File | HirType::TcpStream => {
+            Type::Generic("*opaque".into())
+        }
+        HirType::Nominal(identity) => Type::Struct(identity.name.clone()),
+        HirType::Generic(name) => Type::Generic(name.clone()),
+        _ => Type::Unknown,
     }
 }
 
@@ -5008,6 +5332,131 @@ mod hir_layout_tests {
         let mut call_output = String::new();
         backend.emit_expr(&call, &mut call_output).unwrap();
         assert!(call_output.contains("call i64 %t"));
+    }
+
+    #[test]
+    fn tuple_storage_boxes_callable_pairs_and_indexing_restores_them() {
+        use crate::hir::HirType;
+
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        backend
+            .callable_signatures_by_local
+            .insert("callback".into(), signature.clone());
+
+        let tuple = Expression::Tuple {
+            elements: vec![
+                Expression::Identifier {
+                    name: "callback".into(),
+                    span: crate::span::Span::new(1, 9),
+                },
+                Expression::Number {
+                    value: 42,
+                    span: crate::span::Span::new(11, 13),
+                },
+            ],
+            span: crate::span::Span::new(0, 14),
+        };
+        let bind_tuple = Statement::Assignment {
+            target: Expression::Identifier {
+                name: "pair".into(),
+                span: crate::span::Span::new(20, 24),
+            },
+            value: tuple,
+            span: crate::span::Span::new(20, 38),
+        };
+        let mut output = String::new();
+        backend
+            .emit_statement(&bind_tuple, &mut output)
+            .expect("tuple containing a callable should lower");
+
+        assert!(output.contains("call ptr @fusion_heap_alloc(i64 16)"));
+        assert!(output.contains("store %FusionCallable"));
+        assert!(output.contains("ptrtoint ptr"));
+        assert_eq!(
+            backend.tuple_types.get("pair").and_then(|items| items.first()),
+            Some(&Type::Function(vec![Type::Num], Box::new(Type::Num)))
+        );
+
+        let selected = Statement::Assignment {
+            target: Expression::Identifier {
+                name: "selected".into(),
+                span: crate::span::Span::new(40, 48),
+            },
+            value: Expression::Index {
+                array: Box::new(Expression::Identifier {
+                    name: "pair".into(),
+                    span: crate::span::Span::new(51, 55),
+                }),
+                index: Box::new(Expression::Number {
+                    value: 0,
+                    span: crate::span::Span::new(56, 57),
+                }),
+                span: crate::span::Span::new(51, 58),
+            },
+            span: crate::span::Span::new(40, 58),
+        };
+        backend
+            .emit_statement(&selected, &mut output)
+            .expect("callable tuple element should be retrievable");
+        assert!(output.contains("inttoptr i64"));
+        assert!(output.contains("load %FusionCallable"));
+        assert_eq!(backend.locals.get("selected").map(|entry| entry.0), Some(LlType::Callable));
+        assert_eq!(backend.callable_signatures_by_local.get("selected"), Some(&signature));
+
+        let call = Expression::Call {
+            name: "selected".into(),
+            arguments: vec![Expression::Number {
+                value: 7,
+                span: crate::span::Span::new(60, 61),
+            }],
+            generic_arguments: vec![],
+            span: crate::span::Span::new(59, 62),
+        };
+        backend
+            .emit_expr(&call, &mut output)
+            .expect("retrieved tuple callable should support indirect invocation");
+        assert!(output.contains("call i64 %t"));
+    }
+
+    #[test]
+    fn tuple_type_inference_retains_callable_local_signature() {
+        use crate::hir::HirType;
+
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        backend.callable_signatures_by_local.insert(
+            "callback".into(),
+            HirType::Function {
+                parameters: vec![HirType::String],
+                return_type: Box::new(HirType::Bool),
+            },
+        );
+        let tuple = Expression::Tuple {
+            elements: vec![Expression::Identifier {
+                name: "callback".into(),
+                span: crate::span::Span::new(1, 9),
+            }],
+            span: crate::span::Span::new(0, 10),
+        };
+
+        assert_eq!(
+            backend.fusion_type_of_expr(&tuple),
+            Type::Tuple(vec![Type::Function(
+                vec![Type::String],
+                Box::new(Type::Bool),
+            )])
+        );
     }
 
     #[test]
@@ -5893,6 +6342,240 @@ mod hir_layout_tests {
         assert!(ir.contains("trunc i64"));
         assert!(ir.contains("icmp eq i64"));
         assert!(ir.contains("icmp eq i1"));
+    }
+
+    #[test]
+    fn callable_tuple_pattern_binding_preserves_signature_for_indirect_call() {
+        use crate::ast::{MatchArm, Pattern, PatternKind};
+        use crate::hir::HirType;
+        use crate::span::Span;
+
+        let mut backend = LLVMBackend::new();
+        let span = Span::new(0, 0);
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        backend
+            .callable_signatures_by_local
+            .insert("callback".into(), signature.clone());
+
+        let statement = Statement::Match {
+            expression: Expression::Tuple {
+                elements: vec![
+                    Expression::Identifier {
+                        name: "callback".into(),
+                        span,
+                    },
+                    Expression::Number { value: 9, span },
+                ],
+                span,
+            },
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern {
+                        kind: PatternKind::Tuple(vec![
+                            Pattern {
+                                kind: PatternKind::Identifier("picked".into()),
+                                span,
+                            },
+                            Pattern {
+                                kind: PatternKind::Wildcard,
+                                span,
+                            },
+                        ]),
+                        span,
+                    },
+                    guard: None,
+                    body: vec![Statement::Expression {
+                        expression: Expression::Call {
+                            name: "picked".into(),
+                            arguments: vec![Expression::Number { value: 5, span }],
+                            generic_arguments: vec![],
+                            span,
+                        },
+                        span,
+                    }],
+                    span,
+                },
+            ],
+            span,
+        };
+
+        let mut ir = String::new();
+        backend
+            .emit_statement(&statement, &mut ir)
+            .expect("callable tuple destructuring should lower and invoke the binding");
+
+        assert!(ir.contains("inttoptr i64"));
+        assert!(ir.contains("load %FusionCallable"));
+        assert!(ir.contains("store %FusionCallable"));
+        assert!(ir.contains("call i64 %t"));
+        assert_eq!(
+            backend.callable_signatures_by_local.get("picked"),
+            None,
+            "match-arm callable metadata must not escape its lexical arm"
+        );
+    }
+
+    #[test]
+    fn struct_function_field_layout_uses_fusion_callable_aggregate() {
+        let backend = LLVMBackend::new();
+        let annotation = crate::ast::TypeAnnotation::parse("fn(num) -> num").unwrap();
+        let field_type = backend.type_from_annotation(&annotation);
+
+        assert!(matches!(field_type, Type::Function(_, _)));
+        assert_eq!(backend.native_type_for_fusion_type(&field_type), LlType::Callable);
+        assert_eq!(backend.llvm_storage_type(&field_type), "%FusionCallable");
+    }
+
+    #[test]
+    fn struct_callable_field_signature_is_retained_for_property_indirect_call() {
+        use crate::hir::{HirDefinitionId, HirDefinitionKind, HirType};
+        use crate::span::Span;
+
+        let mut backend = LLVMBackend::new();
+        let span = Span::new(0, 0);
+        let owner = HirDefinitionId::new("app", "Callbacks", HirDefinitionKind::Struct);
+        let field = HirDefinitionId::new("app", "callback", HirDefinitionKind::Field);
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        backend.type_definition_ids.insert("Callbacks".into(), owner.clone());
+        backend.struct_field_definition_ids.insert(
+            ("Callbacks".into(), "callback".into()),
+            field.clone(),
+        );
+        backend.struct_field_indices_by_id.insert(field.clone(), 0);
+        backend.llvm_type_names_by_id.insert(owner.clone(), "%Callbacks".into());
+        backend.struct_layouts_by_id.insert(
+            owner.clone(),
+            StructDefinition {
+                generic_parameters: vec![],
+                fields: vec![(
+                    "callback".into(),
+                    Type::Function(vec![Type::Num], Box::new(Type::Num)),
+                )],
+            },
+        );
+        backend.callable_signatures_by_field.insert(field, signature.clone());
+        backend.nominal_types_by_local.insert("holder".into(), owner);
+        backend.locals.insert("holder".into(), (LlType::Ptr, "%holder.slot".into()));
+        backend.locals.insert("cb".into(), (LlType::Callable, "%cb.slot".into()));
+        backend.locals.insert("source_cb".into(), (LlType::Callable, "%source_cb.slot".into()));
+        backend
+            .callable_signatures_by_local
+            .insert("source_cb".into(), signature.clone());
+
+        let constructor = Expression::StructConstructor {
+            name: "Callbacks".into(),
+            fields: vec![(
+                "callback".into(),
+                Expression::Identifier {
+                    name: "source_cb".into(),
+                    span,
+                },
+            )],
+            span,
+        };
+        let mut constructor_ir = String::new();
+        backend.emit_expr(&constructor, &mut constructor_ir).unwrap();
+        assert!(constructor_ir.contains("store %FusionCallable"));
+
+        let property = Expression::Property {
+            object: Box::new(Expression::Identifier {
+                name: "holder".into(),
+                span,
+            }),
+            name: "callback".into(),
+            span,
+        };
+        backend.remember_callable_signature_for_local("cb", &property);
+        assert_eq!(backend.callable_signatures_by_local.get("cb"), Some(&signature));
+
+        let mut ir = String::new();
+        let loaded = backend.emit_expr(&property, &mut ir).unwrap();
+        writeln!(ir, "  store %FusionCallable {}, ptr %cb.slot", loaded).unwrap();
+        let result = backend
+            .emit_indirect_callable_call(
+                "cb",
+                &[Expression::Number { value: 17, span }],
+                &mut ir,
+            )
+            .unwrap();
+
+        assert!(ir.contains("getelementptr inbounds %Callbacks"));
+        assert!(ir.contains("load %FusionCallable"));
+        assert!(ir.contains("call i64 %t"));
+        assert!(!result.is_empty());
+
+        let assignment = Statement::Assignment {
+            target: property.clone(),
+            value: Expression::Identifier {
+                name: "source_cb".into(),
+                span,
+            },
+            span,
+        };
+        let mut assignment_ir = String::new();
+        backend.emit_statement(&assignment, &mut assignment_ir).unwrap();
+        assert!(assignment_ir.contains("store %FusionCallable"));
+    }
+
+    #[test]
+    fn hir_project_registration_records_callable_struct_field_signatures() {
+        use crate::hir::{
+            HirDefinitionId, HirDefinitionKind, HirModule, HirProject, HirStatement,
+            HirStructField, HirType,
+        };
+        use crate::span::Span;
+
+        let span = Span::new(0, 0);
+        let owner = HirDefinitionId::new("app", "Callbacks", HirDefinitionKind::Struct);
+        let field = HirDefinitionId::new("app", "callback", HirDefinitionKind::Field);
+        let project = HirProject {
+            entry_module: "app".into(),
+            modules: vec![HirModule {
+                name: "app".into(),
+                path: "app.fus".into(),
+                imports: vec![],
+                public_symbols: vec![],
+                local_public_symbols: vec![],
+                private_symbols: vec![],
+                statements: vec![HirStatement::Struct {
+                    identity: Some(owner),
+                    name: "Callbacks".into(),
+                    generic_parameters: vec![],
+                    fields: vec![HirStructField {
+                        identity: Some(field.clone()),
+                        name: "callback".into(),
+                        type_name: crate::hir::HirTypeAnnotation::parse("fn(num) -> num"),
+                        span,
+                    }],
+                    derives: vec![],
+                    span,
+                }],
+            }],
+            resolved_calls: vec![],
+            resolved_function_references: vec![],
+            resolved_local_types: vec![],
+            bodies: vec![],
+        };
+
+        let mut backend = LLVMBackend::new();
+        backend.register_hir_project_functions(&project);
+        assert_eq!(
+            backend.callable_signatures_by_field.get(&field),
+            Some(&HirType::Function {
+                parameters: vec![HirType::Num],
+                return_type: Box::new(HirType::Num),
+            })
+        );
     }
 
     #[test]
@@ -6999,6 +7682,346 @@ mod hir_layout_tests {
             backend.functions.get(physics_symbol).unwrap().ret,
             LlType::I1
         );
+    }
+
+
+    #[test]
+    fn enum_callable_payload_constructor_stores_complete_callable_pair() {
+        use crate::hir::{HirDefinitionId, HirDefinitionKind, HirType};
+        use crate::span::Span;
+
+        let mut backend = LLVMBackend::new();
+        let enum_id = HirDefinitionId::new("callbacks", "Handler", HirDefinitionKind::Enum);
+        let variant_id = HirDefinitionId::scoped(
+            "callbacks",
+            ["Handler".into()],
+            "Apply",
+            HirDefinitionKind::Variant,
+        );
+        backend
+            .type_definition_ids
+            .insert("callbacks_Handler".into(), enum_id.clone());
+        backend
+            .llvm_type_names_by_id
+            .insert(enum_id, "%fusion.enum.handler".into());
+        backend
+            .enum_variant_definition_ids
+            .insert(("callbacks_Handler".into(), "Apply".into()), variant_id.clone());
+        backend
+            .enum_variant_layout_names_by_id
+            .insert(variant_id.clone(), "%fusion.variant.handler.apply".into());
+        backend
+            .enum_variant_discriminants_by_id
+            .insert(variant_id.clone(), 0);
+        backend.enum_payloads_by_id.insert(
+            variant_id.clone(),
+            vec![Type::Function(vec![Type::Num], Box::new(Type::Num))],
+        );
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        backend
+            .callable_signatures_by_variant_payload
+            .insert((variant_id, 0), signature.clone());
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        backend
+            .callable_signatures_by_local
+            .insert("callback".into(), signature);
+        backend.emit_preamble();
+        assert!(backend
+            .module
+            .contains("%fusion.variant.handler.apply = type { %FusionCallable }"));
+
+        let expression = Expression::EnumConstructor {
+            enum_name: "callbacks_Handler".into(),
+            variant: "Apply".into(),
+            arguments: vec![Expression::Identifier {
+                name: "callback".into(),
+                span: Span::new(0, 8),
+            }],
+            span: Span::new(0, 18),
+        };
+        let mut ir = String::new();
+        backend.emit_expr(&expression, &mut ir).unwrap();
+        assert!(ir.contains("store %FusionCallable"));
+        assert!(ir.contains("store i32 0"));
+        assert!(ir.contains("store ptr"));
+    }
+
+    #[test]
+    fn enum_callable_payload_pattern_binding_restores_signature_for_indirect_call() {
+        use crate::ast::{Pattern, PatternKind};
+        use crate::hir::{HirDefinitionId, HirDefinitionKind, HirType};
+        use crate::span::Span;
+
+        let mut backend = LLVMBackend::new();
+        let enum_id = HirDefinitionId::new("callbacks", "Handler", HirDefinitionKind::Enum);
+        let variant_id = HirDefinitionId::scoped(
+            "callbacks",
+            ["Handler".into()],
+            "Apply",
+            HirDefinitionKind::Variant,
+        );
+        backend
+            .type_definition_ids
+            .insert("callbacks_Handler".into(), enum_id);
+        backend
+            .llvm_type_names_by_id
+            .insert(
+                HirDefinitionId::new("callbacks", "Handler", HirDefinitionKind::Enum),
+                "%fusion.enum.handler".into(),
+            );
+        backend
+            .enum_variant_definition_ids
+            .insert(("callbacks_Handler".into(), "Apply".into()), variant_id.clone());
+        backend
+            .enum_variant_layout_names_by_id
+            .insert(variant_id.clone(), "%fusion.variant.handler.apply".into());
+        backend
+            .enum_variant_discriminants_by_id
+            .insert(variant_id.clone(), 0);
+        backend.enum_payloads_by_id.insert(
+            variant_id.clone(),
+            vec![Type::Function(vec![Type::Num], Box::new(Type::Num))],
+        );
+        let signature = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        backend
+            .callable_signatures_by_variant_payload
+            .insert((variant_id, 0), signature.clone());
+
+        let pattern = Pattern {
+            kind: PatternKind::Variant {
+                name: "callbacks_Handler::Apply".into(),
+                bindings: vec![Pattern {
+                    kind: PatternKind::Identifier("callback".into()),
+                    span: Span::new(10, 18),
+                }],
+            },
+            span: Span::new(0, 19),
+        };
+        let mut ir = String::new();
+        backend
+            .emit_hir_pattern_test(
+                &pattern,
+                &Type::Enum("callbacks_Handler".into()),
+                "%handler.value",
+                true,
+                "pattern.ok",
+                "pattern.fail",
+                &mut ir,
+            )
+            .unwrap();
+
+        assert!(ir.contains("load %FusionCallable"));
+        assert_eq!(
+            backend.callable_signatures_by_local.get("callback"),
+            Some(&signature)
+        );
+        assert_eq!(backend.locals.get("callback").map(|entry| entry.0), Some(LlType::Callable));
+        backend
+            .emit_indirect_callable_call(
+                "callback",
+                &[Expression::Number {
+                    value: 9,
+                    span: Span::new(20, 21),
+                }],
+                &mut ir,
+            )
+            .unwrap();
+        assert!(ir.contains("call i64"));
+    }
+
+    #[test]
+    fn hir_project_registration_records_enum_callable_payload_signatures() {
+        use crate::hir::{
+            HirDefinitionId, HirDefinitionKind, HirEnumVariant, HirModule, HirProject,
+            HirStatement, HirType, HirTypeAnnotation,
+        };
+        use crate::span::Span;
+
+        let variant_id = HirDefinitionId::scoped(
+            "callbacks",
+            ["Handler".into()],
+            "Apply",
+            HirDefinitionKind::Variant,
+        );
+        let span = Span::new(0, 10);
+        let project = HirProject {
+            entry_module: "callbacks".into(),
+            modules: vec![HirModule {
+                name: "callbacks".into(),
+                path: "callbacks.fusion".into(),
+                imports: vec![],
+                public_symbols: vec![],
+                local_public_symbols: vec![],
+                private_symbols: vec![],
+                statements: vec![HirStatement::Enum {
+                    identity: Some(HirDefinitionId::new(
+                        "callbacks",
+                        "Handler",
+                        HirDefinitionKind::Enum,
+                    )),
+                    name: "Handler".into(),
+                    generic_parameters: vec![],
+                    variants: vec![HirEnumVariant {
+                        identity: Some(variant_id.clone()),
+                        name: "Apply".into(),
+                        fields: vec![HirTypeAnnotation::parse("fn(num) -> num")],
+                        span,
+                    }],
+                    span,
+                }],
+            }],
+            resolved_calls: vec![],
+            resolved_function_references: vec![],
+            resolved_local_types: vec![],
+            bodies: vec![],
+        };
+
+        let mut backend = LLVMBackend::new();
+        backend.register_hir_project_functions(&project);
+        assert_eq!(
+            backend
+                .callable_signatures_by_variant_payload
+                .get(&(variant_id, 0)),
+            Some(&HirType::Function {
+                parameters: vec![HirType::Num],
+                return_type: Box::new(HirType::Num),
+            })
+        );
+    }
+
+
+    #[test]
+    fn callable_array_storage_and_indexing_preserve_both_callable_pointers() {
+        let signature = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(crate::hir::HirType::Num),
+        };
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert("first".into(), (LlType::Callable, "%first.slot".into()));
+        backend.locals.insert("second".into(), (LlType::Callable, "%second.slot".into()));
+        backend.callable_signatures_by_local.insert("first".into(), signature.clone());
+        backend.callable_signatures_by_local.insert("second".into(), signature.clone());
+
+        let array_literal = Expression::Array {
+            elements: vec![
+                Expression::Identifier { name: "first".into(), span: crate::span::Span::new(1, 6) },
+                Expression::Identifier { name: "second".into(), span: crate::span::Span::new(8, 14) },
+            ],
+            span: crate::span::Span::new(0, 15),
+        };
+        let mut construction = String::new();
+        let _array_value = backend.emit_expr(&array_literal, &mut construction)
+            .expect("homogeneous callable array should lower");
+        assert_eq!(construction.matches("call ptr @fusion_heap_alloc(i64 16)").count(), 2);
+        assert!(construction.contains("store %FusionCallable"));
+        assert!(construction.contains("ptrtoint ptr"));
+
+        backend.locals.insert("callbacks".into(), (LlType::Ptr, "%callbacks.slot".into()));
+        backend.locals.insert("index".into(), (LlType::I64, "%index.slot".into()));
+        backend.array_types.insert(
+            "callbacks".into(),
+            Type::Function(vec![Type::Num], Box::new(Type::Num)),
+        );
+        let index_expression = Expression::Index {
+            array: Box::new(Expression::Identifier {
+                name: "callbacks".into(),
+                span: crate::span::Span::new(20, 29),
+            }),
+            index: Box::new(Expression::Identifier {
+                name: "index".into(),
+                span: crate::span::Span::new(30, 35),
+            }),
+            span: crate::span::Span::new(20, 32),
+        };
+        let mut indexing = String::new();
+        let indexed = backend.emit_expr(&index_expression, &mut indexing)
+            .expect("callable array indexing should restore the pair");
+        assert!(indexing.contains("inttoptr i64"));
+        assert!(indexing.contains("load %FusionCallable"));
+        assert_eq!(backend.expr_type(&index_expression), LlType::Callable);
+        backend.remember_callable_signature_for_local("selected", &index_expression);
+        assert_eq!(backend.callable_signatures_by_local.get("selected"), Some(&signature));
+        assert!(indexed.starts_with("%t"));
+
+        backend.locals.insert("selected".into(), (LlType::Callable, "%selected.slot".into()));
+        let mut invocation = String::new();
+        backend.emit_indirect_callable_call(
+            "selected",
+            &[Expression::Number { value: 42, span: crate::span::Span::new(40, 42) }],
+            &mut invocation,
+        ).expect("indexed callable should remain indirectly callable");
+        assert!(invocation.contains("load %FusionCallable, ptr %selected.slot"));
+        assert!(invocation.contains("ptr %t"));
+        assert!(invocation.contains("i64 42"));
+    }
+
+    #[test]
+    fn callable_array_foreach_binding_preserves_signature_inside_loop_scope() {
+        let mut backend = LLVMBackend::new();
+        let outer_signature = crate::hir::HirType::Function {
+            parameters: vec![],
+            return_type: Box::new(crate::hir::HirType::Num),
+        };
+        backend.locals.insert("callback".into(), (LlType::Callable, "%outer.callback.slot".into()));
+        backend.callable_signatures_by_local.insert("callback".into(), outer_signature.clone());
+        backend.locals.insert("callbacks".into(), (LlType::Ptr, "%callbacks.slot".into()));
+        backend.array_types.insert(
+            "callbacks".into(),
+            Type::Function(vec![Type::Num], Box::new(Type::Num)),
+        );
+        let iterable = Expression::Identifier {
+            name: "callbacks".into(),
+            span: crate::span::Span::new(0, 9),
+        };
+        let call = Expression::Call {
+            name: "callback".into(),
+            arguments: vec![Expression::Number { value: 7, span: crate::span::Span::new(20, 21) }],
+            generic_arguments: vec![],
+            span: crate::span::Span::new(10, 22),
+        };
+        let body = vec![Statement::Call { expression: call, span: crate::span::Span::new(10, 22) }];
+        let mut output = String::new();
+        backend.emit_for_each("callback", &iterable, &body, &mut output)
+            .expect("foreach should bind and invoke callable elements");
+        assert!(output.contains("load %FusionCallable"));
+        assert!(output.contains("call i64 %t"));
+        assert!(output.contains("ptr %t"));
+        assert_eq!(backend.callable_signatures_by_local.get("callback"), Some(&outer_signature));
+        assert_eq!(backend.locals.get("callback").map(|entry| entry.1.as_str()), Some("%outer.callback.slot"));
+    }
+
+
+    #[test]
+    fn hir_callable_arrays_box_complete_callable_pairs() {
+        use crate::hir::{HirExpression, HirLocalId, HirLocalReference};
+        let expression = HirExpression::Array(vec![
+            HirExpression::Identifier { name: "first".into(), span: None },
+            HirExpression::Identifier { name: "second".into(), span: None },
+        ]);
+        let refs = vec![
+            HirLocalReference { path: vec![0], local: HirLocalId(1) },
+            HirLocalReference { path: vec![1], local: HirLocalId(2) },
+        ];
+        let slots = HashMap::from([
+            (HirLocalId(1), (LlType::Callable, "%first.slot".into())),
+            (HirLocalId(2), (LlType::Callable, "%second.slot".into())),
+        ]);
+        let mut backend = LLVMBackend::new();
+        let mut output = String::new();
+        backend.emit_hir_scalar_expr(&expression, &[], &refs, &[], &slots, &mut output)
+            .expect("HIR arrays should box callable pairs");
+        assert_eq!(output.matches("call ptr @fusion_heap_alloc(i64 16)").count(), 2);
+        assert_eq!(output.matches("store %FusionCallable").count(), 2);
+        assert_eq!(output.matches("ptrtoint ptr").count(), 2);
     }
 
 }

@@ -288,3 +288,116 @@ fn generic_function_values_reject_inconsistent_type_arguments() {
     let error = fusion::compile_source(source).expect_err("T must have one consistent inferred type");
     assert!(error.contains("Type mismatch") || error.contains("expects"), "{error}");
 }
+
+
+#[test]
+fn hashmap_constructor_infers_and_preserves_callable_value_signatures() {
+    let source = r#"fn double(value: num) -> num:
+    return value * 2
+
+fn triple(value: num) -> num:
+    return value * 3
+
+main:
+    callbacks = hashmap("double", double, "triple", triple)
+    match callbacks.get("double"):
+        Some(callback):
+            print(callback(21))
+        None:
+            print(0)
+"#;
+    assert_eq!(run_single_file(source), vec!["42"]);
+}
+
+#[test]
+fn empty_hashmap_infers_callable_value_signature_from_first_insert() {
+    let source = r#"fn double(value: num) -> num:
+    return value * 2
+
+main:
+    callbacks = hashmap()
+    callbacks.insert("double", double)
+    match callbacks.get("double"):
+        Some(callback):
+            print(callback(12))
+        None:
+            print(0)
+"#;
+    assert_eq!(run_single_file(source), vec!["24"]);
+}
+
+#[test]
+fn hashmap_values_iteration_preserves_callable_value_signatures() {
+    let source = r#"fn double(value: num) -> num:
+    return value * 2
+
+fn triple(value: num) -> num:
+    return value * 3
+
+main:
+    callbacks = hashmap("double", double, "triple", triple)
+    for callback in callbacks.values():
+        print(callback(3))
+"#;
+    assert_eq!(run_single_file(source), vec!["6", "9"]);
+}
+
+#[test]
+fn hashmap_pair_iteration_preserves_callable_value_signature() {
+    let source = r#"fn double(value: num) -> num:
+    return value * 2
+
+main:
+    callbacks = hashmap("double", double)
+    for entry in callbacks:
+        callback = entry[1]
+        print(callback(9))
+    for entry in callbacks.iterate():
+        callback = entry[1]
+        print(callback(10))
+"#;
+    assert_eq!(run_single_file(source), vec!["18", "20"]);
+}
+
+#[test]
+fn hashmap_callable_values_survive_the_project_hir_pipeline() {
+    let source = r#"fn double(value: num) -> num:
+    return value * 2
+
+main:
+    callbacks = hashmap()
+    callbacks.insert("double", double)
+    for callback in callbacks.values():
+        print(callback(11))
+"#;
+    assert_eq!(run_project(&[("main.fusion", source)]), vec!["22"]);
+}
+
+#[test]
+fn explicitly_typed_hashmap_accepts_callable_values() {
+    let source = r#"fn double(value: num) -> num:
+    return value * 2
+
+main:
+    callbacks: HashMap<string, fn(num) -> num> = hashmap()
+    callbacks.insert("double", double)
+    for callback in callbacks.values():
+        print(callback(6))
+"#;
+    assert_eq!(run_single_file(source), vec!["12"]);
+}
+
+#[test]
+fn hashmap_rejects_callable_values_with_incompatible_signatures() {
+    let source = r#"fn double(value: num) -> num:
+    return value * 2
+
+fn stringify(value: string) -> string:
+    return value
+
+main:
+    callbacks = hashmap("double", double, "stringify", stringify)
+    print(callbacks.get_length())
+"#;
+    assert!(fusion::compile_source(source).is_err());
+}

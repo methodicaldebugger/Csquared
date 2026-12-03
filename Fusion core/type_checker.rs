@@ -315,6 +315,35 @@ impl TypeChecker {
         None
     }
 
+    /// Refine an inferred HashMap local after its first concrete insertion.
+    /// Empty `hashmap()` values begin as `HashMap<Unknown, Unknown>`; the
+    /// first insertion supplies the structural key/value types, including
+    /// nested function signatures.
+    fn refine_hashmap_local_type(
+        &mut self,
+        object: &Expression,
+        key_type: &Type,
+        value_type: &Type,
+    ) {
+        let Expression::Identifier { name, .. } = object else {
+            return;
+        };
+
+        for scope in self.environment.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(name) {
+                if let Type::HashMap(key, value) = &mut info.ty {
+                    if **key == Type::Unknown && *key_type != Type::Unknown {
+                        **key = key_type.clone();
+                    }
+                    if **value == Type::Unknown && *value_type != Type::Unknown {
+                        **value = value_type.clone();
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Error helpers
     // ---------------------------------------------------------------------
@@ -2296,6 +2325,48 @@ impl TypeChecker {
             });
         }
 
+        // Unlike the empty constructor, a populated hashmap constructor can
+        // infer both generic arguments immediately. This is important when a
+        // value is a first-class function: its complete signature must survive
+        // into `get`, `values`, and iteration.
+        if name == "hashmap" {
+            if !generic_arguments.is_empty() {
+                return Err(FusionError::Syntax {
+                    message: "Function 'hashmap' does not accept explicit generic arguments".into(),
+                    span,
+                });
+            }
+            let mut key_type = Type::Unknown;
+            let mut value_type = Type::Unknown;
+            for pair in arguments.chunks_exact(2) {
+                let found_key = self.infer_expression(&pair[0])?;
+                let found_value = self.infer_expression(&pair[1])?;
+                if key_type == Type::Unknown {
+                    key_type = found_key;
+                } else if found_key != Type::Unknown
+                    && !self.types_compatible(&key_type, &found_key)
+                {
+                    return Err(self.type_mismatch(
+                        key_type.name(),
+                        found_key.name(),
+                        pair[0].span(),
+                    ));
+                }
+                if value_type == Type::Unknown {
+                    value_type = found_value;
+                } else if found_value != Type::Unknown
+                    && !self.types_compatible(&value_type, &found_value)
+                {
+                    return Err(self.type_mismatch(
+                        value_type.name(),
+                        found_value.name(),
+                        pair[1].span(),
+                    ));
+                }
+            }
+            return Ok(Type::HashMap(Box::new(key_type), Box::new(value_type)));
+        }
+
         if generic_arguments.len() != function.generic_parameters.len() {
             if !function.generic_parameters.is_empty() {
                 return Err(FusionError::Syntax {
@@ -2867,6 +2938,7 @@ impl TypeChecker {
                             arguments[1].span(),
                         ));
                     };
+                    self.refine_hashmap_local_type(object, &k, &v);
                     Ok(Type::Void)
                 }
                 "get" | "remove" => {
@@ -2882,13 +2954,27 @@ impl TypeChecker {
                     };
                     Ok(Type::Option(value))
                 }
-                "contains_key" => Ok(Type::Bool),
+                "contains_key" => {
+                    if arguments.len() != 1 {
+                        return Err(FusionError::Syntax {
+                            message: "contains_key expects one key".into(),
+                            span,
+                        });
+                    }
+                    let found_key = self.infer_expression(&arguments[0])?;
+                    if !self.types_compatible(&key, &found_key) {
+                        return Err(self.type_mismatch(
+                            key.name(),
+                            found_key.name(),
+                            arguments[0].span(),
+                        ));
+                    }
+                    Ok(Type::Bool)
+                }
                 "clear" => Ok(Type::Void),
                 "keys" => Ok(Type::Array(key)),
                 "values" => Ok(Type::Array(value)),
-                "iterate" => Ok(Type::Iterator(Box::new(Type::Array(Box::new(
-                    Type::Unknown,
-                ))))),
+                "iterate" => Ok(Type::Iterator(Box::new(Type::Tuple(vec![*key, *value])))),
                 "get_length" | "length" => Ok(Type::Num),
                 "count" => Ok(Type::Num),
                 "is_empty" => Ok(Type::Bool),
@@ -3558,7 +3644,7 @@ impl TypeChecker {
                     Type::Array(inner) => *inner,
 
                     Type::Iterator(inner) => *inner,
-                    Type::HashMap(_, _) => Type::Array(Box::new(Type::Unknown)),
+                    Type::HashMap(key, value) => Type::Tuple(vec![*key, *value]),
 
                     Type::Unknown => Type::Unknown,
 

@@ -1405,26 +1405,40 @@ impl Parser {
             return self.error("Expected 'in' in for loop");
         }
 
-        let start_expression = self.parse_expression()?;
+        let iterable_or_start = self.parse_expression()?;
 
-        if !self.consume(&Token::DotDot) {
-            return self.error("Expected '..' in for loop");
+        // A `for` loop supports both numeric ranges (`start..end`) and
+        // collection iteration (`for item in collection`). The AST and the
+        // interpreter/type-checker already have a dedicated ForEach form;
+        // select it whenever the expression is not followed by `..`.
+        if self.consume(&Token::DotDot) {
+            let end_expression = self.parse_expression()?;
+
+            self.loop_depth += 1;
+            let body_result = self.parse_style_block();
+            self.loop_depth -= 1;
+            let body = body_result?;
+
+            Ok(Statement::For {
+                variable,
+                start: iterable_or_start,
+                end: end_expression,
+                body,
+                span: self.span_from(start),
+            })
+        } else {
+            self.loop_depth += 1;
+            let body_result = self.parse_style_block();
+            self.loop_depth -= 1;
+            let body = body_result?;
+
+            Ok(Statement::ForEach {
+                variable,
+                iterable: iterable_or_start,
+                body,
+                span: self.span_from(start),
+            })
         }
-
-        let end_expression = self.parse_expression()?;
-
-        self.loop_depth += 1;
-        let body_result = self.parse_style_block();
-        self.loop_depth -= 1;
-        let body = body_result?;
-
-        Ok(Statement::For {
-            variable,
-            start: start_expression,
-            end: end_expression,
-            body,
-            span: self.span_from(start),
-        })
     }
 
     // ------------------------------------------------------------
