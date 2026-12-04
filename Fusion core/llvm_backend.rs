@@ -710,6 +710,58 @@ entry:
   ret ptr %data
 }
 
+; Closure environments carry an atomic reference count in the 8 bytes
+; immediately preceding the environment payload. The heap arena remains the
+; physical owner for this stage, so a zero count is recorded but storage is
+; reclaimed by fusion_heap_cleanup at program exit.
+define ptr @fusion_closure_env_alloc(i64 %bytes) {
+entry:
+  %allocation_bytes = add i64 %bytes, 8
+  %allocation = call ptr @fusion_heap_alloc(i64 %allocation_bytes)
+  store atomic i64 1, ptr %allocation release, align 8
+  %environment = getelementptr inbounds i8, ptr %allocation, i64 8
+  ret ptr %environment
+}
+
+define void @fusion_closure_env_retain(ptr %environment) {
+entry:
+  %is_null = icmp eq ptr %environment, null
+  br i1 %is_null, label %exit, label %retain
+retain:
+  %header = getelementptr inbounds i8, ptr %environment, i64 -8
+  %previous = atomicrmw add ptr %header, i64 1 acq_rel
+  br label %exit
+exit:
+  ret void
+}
+
+define void @fusion_closure_env_release(ptr %environment) {
+entry:
+  %is_null = icmp eq ptr %environment, null
+  br i1 %is_null, label %exit, label %release
+release:
+  %header = getelementptr inbounds i8, ptr %environment, i64 -8
+  %previous = atomicrmw sub ptr %header, i64 1 acq_rel
+  ; Physical reclamation is deferred to the program heap arena in Stage 3.5b.
+  br label %exit
+exit:
+  ret void
+}
+
+define void @fusion_callable_retain(%FusionCallable %callable) {
+entry:
+  %environment = extractvalue %FusionCallable %callable, 1
+  call void @fusion_closure_env_retain(ptr %environment)
+  ret void
+}
+
+define void @fusion_callable_release(%FusionCallable %callable) {
+entry:
+  %environment = extractvalue %FusionCallable %callable, 1
+  call void @fusion_closure_env_release(ptr %environment)
+  ret void
+}
+
 define void @fusion_heap_cleanup() {
 entry:
   br label %loop
@@ -4115,6 +4167,202 @@ entry:
         Ok(callable)
     }
 
+    /// Emit a native closure as the canonical `{ entry, environment }` pair.
+    ///
+    /// The parser lifts each closure into a private function whose trailing
+    /// parameters are the by-value captures. The adapter restores those values
+    /// from a heap-lived environment and forwards them to that lifted function.
+    /// This slice supports scalar captures, callable pairs, and aggregate
+    /// handles represented by the native backend as pointers. Pointer-backed
+    /// aggregates are captured as handles; this does not deep-clone their
+    /// referenced storage.
+    fn emit_native_closure_value(
+        &mut self,
+        closure_name: &str,
+        captures: &[String],
+        span: crate::span::Span,
+        out: &mut String,
+    ) -> Result<String, FusionError> {
+        let module_name = self.current_module.clone().unwrap_or_else(|| "crate".into());
+        let mangled_target = crate::module_system::mangle_function(&module_name, closure_name);
+        let target_symbol = if self.functions.contains_key(&mangled_target) {
+            mangled_target
+        } else if self.functions.contains_key(closure_name) {
+            closure_name.to_string()
+        } else {
+            return Err(self.unsupported(format!(
+                "lifted closure function '{}' has no collected native signature",
+                closure_name
+            )));
+        };
+        let mut target_signature = self.functions.get(&target_symbol).cloned().unwrap();
+        if captures.len() > target_signature.params.len() {
+            return Err(self.unsupported(format!(
+                "closure '{}' has more captures than lifted-function parameters",
+                closure_name
+            )));
+        }
+        let source_arity = target_signature.params.len() - captures.len();
+
+        // The parser currently marks synthetic capture parameters as `unknown`.
+        // Their real native types are available at the closure creation site,
+        // where the captured locals are still in scope. Specialize the lifted
+        // function's trailing ABI parameters before its later hoisted emission.
+        let mut captured_slots = Vec::with_capacity(captures.len());
+        let mut capture_layout = Vec::with_capacity(captures.len());
+        let mut environment_size = 0usize;
+        for (index, capture) in captures.iter().enumerate() {
+            let (capture_type, slot) = self.locals.get(capture).cloned().ok_or_else(|| {
+                self.unsupported(format!(
+                    "closure '{}' captures '{}' which has no native local slot",
+                    closure_name, capture
+                ))
+            })?;
+            let (size, alignment) = match capture_type {
+                LlType::I1 => (1usize, 1usize),
+                LlType::I64 | LlType::F64 | LlType::Ptr => (8usize, 8usize),
+                // %FusionCallable is { ptr, ptr }: two pointer-sized fields
+                // with pointer alignment under the native target ABI.
+                LlType::Callable => (16usize, 8usize),
+                LlType::Void => {
+                    return Err(self.unsupported(format!(
+                        "native closure capture '{}' has void type",
+                        capture
+                    )))
+                }
+            };
+            environment_size = (environment_size + alignment - 1) & !(alignment - 1);
+            let offset = environment_size;
+            environment_size += size;
+            target_signature.params[source_arity + index] = capture_type;
+            captured_slots.push((capture_type, slot));
+            capture_layout.push((capture_type, offset));
+        }
+        self.functions.insert(target_symbol.clone(), target_signature.clone());
+
+        let adapter_symbol = crate::module_system::mangle_function(
+            &module_name,
+            &format!("__closure_adapter_{}_{}_{}", closure_name, span.start, span.end),
+        );
+        if self.emitted_callable_adapters.insert(adapter_symbol.clone()) {
+            let mut definition = String::new();
+            write!(
+                definition,
+                "define {} @{}(ptr %env",
+                target_signature.ret.text(),
+                sanitize_symbol(&adapter_symbol)
+            )
+            .unwrap();
+            for (index, parameter_type) in target_signature.params[..source_arity].iter().enumerate() {
+                write!(definition, ", {} %arg{}", parameter_type.text(), index).unwrap();
+            }
+            definition.push_str(") {\nentry:\n");
+            let mut arguments = target_signature.params[..source_arity]
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| format!("{} %arg{}", ty.text(), index))
+                .collect::<Vec<_>>();
+            for (index, (capture_type, offset)) in capture_layout.iter().enumerate() {
+                writeln!(
+                    definition,
+                    "  %capture_slot{} = getelementptr inbounds i8, ptr %env, i64 {}",
+                    index, offset
+                )
+                .unwrap();
+                writeln!(
+                    definition,
+                    "  %capture{} = load {}, ptr %capture_slot{}, align {}",
+                    index,
+                    capture_type.text(),
+                    index,
+                    match capture_type { LlType::I1 => 1, _ => 8 }
+                )
+                .unwrap();
+                arguments.push(format!("{} %capture{}", capture_type.text(), index));
+            }
+            let arguments = arguments.join(", ");
+            if target_signature.ret == LlType::Void {
+                writeln!(
+                    definition,
+                    "  call void @{}({})\n  ret void\n}}",
+                    sanitize_symbol(&target_symbol),
+                    arguments
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    definition,
+                    "  %result = call {} @{}({})\n  ret {} %result\n}}",
+                    target_signature.ret.text(),
+                    sanitize_symbol(&target_symbol),
+                    arguments,
+                    target_signature.ret.text()
+                )
+                .unwrap();
+            }
+            self.module.push_str(&definition);
+            self.module.push('\n');
+        }
+
+        let environment = if captures.is_empty() {
+            "null".to_string()
+        } else {
+            let environment = self.temp();
+            writeln!(
+                out,
+                "  {} = call ptr @fusion_closure_env_alloc(i64 {})",
+                environment, environment_size
+            )
+            .unwrap();
+            for ((capture_type, slot), (_, offset)) in
+                captured_slots.iter().zip(capture_layout.iter())
+            {
+                let value = self.temp();
+                writeln!(
+                    out,
+                    "  {} = load {}, ptr {}",
+                    value,
+                    capture_type.text(),
+                    slot
+                )
+                .unwrap();
+                let destination = self.temp();
+                writeln!(
+                    out,
+                    "  {} = getelementptr inbounds i8, ptr {}, i64 {}",
+                    destination, environment, offset
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "  store {} {}, ptr {}, align {}",
+                    capture_type.text(),
+                    value,
+                    destination,
+                    match capture_type { LlType::I1 => 1, _ => 8 }
+                )
+                .unwrap();
+            }
+            environment
+        };
+        let entry = self.temp();
+        writeln!(
+            out,
+            "  {} = insertvalue %FusionCallable zeroinitializer, ptr @{}, 0",
+            entry,
+            sanitize_symbol(&adapter_symbol)
+        )
+        .unwrap();
+        let callable = self.temp();
+        writeln!(
+            out,
+            "  {} = insertvalue %FusionCallable {}, ptr {}, 1",
+            callable, entry, environment
+        )
+        .unwrap();
+        Ok(callable)
+    }
+
     fn emit_expr(&mut self, e: &Expression, out: &mut String) -> Result<String, FusionError> {
         match e {
             Expression::Number { value, .. } => Ok(value.to_string()),
@@ -4306,9 +4554,9 @@ entry:
                     LlType::Void => Err(self.unsupported("cannot index a collection element of type void")),
                 }
             }
-            Expression::Closure { .. } => Err(self.unsupported(
-                "anonymous closure values require the native closure environment and indirect-call ABI, which are not implemented yet",
-            )),
+            Expression::Closure { name, captures, span } => {
+                self.emit_native_closure_value(name, captures, *span, out)
+            },
             Expression::Identifier { name, span } => {
                 let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
                 if let Some(reference) = self.function_value_references.get(&key).cloned() {
@@ -5012,6 +5260,144 @@ mod hir_layout_tests {
         let program = parser.parse().expect("source should parse");
         let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
         assert!(ir.contains("%FusionCallable = type { ptr, ptr }"));
+    }
+
+    #[test]
+    fn closure_environments_use_program_arena_and_are_reclaimed_at_exit() {
+        let source = "main:\n    print(42)\n";
+        let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let mut parser = crate::parser::Parser::new(tokens);
+        let program = parser.parse().expect("source should parse");
+        let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
+
+        assert!(ir.contains("define ptr @fusion_closure_env_alloc(i64 %bytes)"));
+        assert!(ir.contains("store atomic i64 1, ptr %allocation release, align 8"));
+        assert!(ir.contains("define void @fusion_closure_env_retain(ptr %environment)"));
+        assert!(ir.contains("atomicrmw add ptr %header, i64 1 acq_rel"));
+        assert!(ir.contains("define void @fusion_closure_env_release(ptr %environment)"));
+        assert!(ir.contains("atomicrmw sub ptr %header, i64 1 acq_rel"));
+        assert!(ir.contains("define void @fusion_callable_retain(%FusionCallable %callable)"));
+        assert!(ir.contains("define void @fusion_callable_release(%FusionCallable %callable)"));
+        assert!(ir.contains("call void @fusion_heap_cleanup()"));
+        assert!(ir.contains("zero count is recorded but storage is"));
+    }
+
+    #[test]
+    fn native_closure_value_builds_heap_environment_and_capture_adapter() {
+        let mut backend = LLVMBackend::new();
+        backend.current_module = Some("app".into());
+        let lifted = crate::module_system::mangle_function("app", "__lambda_0");
+        backend.functions.insert(
+            lifted.clone(),
+            FunctionSig {
+                params: vec![LlType::I64, LlType::I64],
+                ret: LlType::I64,
+            },
+        );
+        backend
+            .locals
+            .insert("factor".into(), (LlType::I64, "%factor.slot".into()));
+        let expression = Expression::Closure {
+            name: "__lambda_0".into(),
+            captures: vec!["factor".into()],
+            span: crate::span::Span::new(10, 50),
+        };
+        let mut body = String::new();
+        let value = backend
+            .emit_expr(&expression, &mut body)
+            .expect("native closure should lower");
+
+        assert!(body.contains("call ptr @fusion_closure_env_alloc(i64 8)"));
+        assert!(body.contains("load i64, ptr %factor.slot"));
+        assert!(body.contains("store i64"));
+        assert!(body.contains("insertvalue %FusionCallable"));
+        assert!(body.contains("ptr %t"));
+        assert!(backend.module.contains("define i64 @"));
+        assert!(backend.module.contains("(ptr %env, i64 %arg0)"));
+        assert!(backend.module.contains("load i64, ptr %capture_slot0"));
+        assert!(backend.module.contains(&format!("@{}(", sanitize_symbol(&lifted))));
+        assert!(value.starts_with("%t"));
+    }
+
+    #[test]
+    fn native_closure_supports_bool_float_and_pointer_captures_with_aligned_environment() {
+        let mut backend = LLVMBackend::new();
+        backend.current_module = Some("app".into());
+        let lifted = crate::module_system::mangle_function("app", "__lambda_typed");
+        backend.functions.insert(
+            lifted.clone(),
+            FunctionSig {
+                params: vec![LlType::I64, LlType::I64, LlType::I64, LlType::I64],
+                ret: LlType::I64,
+            },
+        );
+        backend.locals.insert("flag".into(), (LlType::I1, "%flag.slot".into()));
+        backend.locals.insert("ratio".into(), (LlType::F64, "%ratio.slot".into()));
+        backend.locals.insert("label".into(), (LlType::Ptr, "%label.slot".into()));
+        let expression = Expression::Closure {
+            name: "__lambda_typed".into(),
+            captures: vec!["flag".into(), "ratio".into(), "label".into()],
+            span: crate::span::Span::new(100, 160),
+        };
+        let mut body = String::new();
+        backend.emit_expr(&expression, &mut body).expect("typed captures should lower");
+
+        assert!(body.contains("call ptr @fusion_closure_env_alloc(i64 24)"));
+        assert!(body.contains("load i1, ptr %flag.slot"));
+        assert!(body.contains("load double, ptr %ratio.slot"));
+        assert!(body.contains("load ptr, ptr %label.slot"));
+        assert!(body.contains("getelementptr inbounds i8"));
+        assert!(body.contains("store i1"));
+        assert!(body.contains("store double"));
+        assert!(body.contains("store ptr"));
+        let specialized = backend.functions.get(&lifted).unwrap();
+        assert_eq!(specialized.params, vec![LlType::I64, LlType::I1, LlType::F64, LlType::Ptr]);
+        assert!(backend.module.contains("load i1, ptr %capture_slot0, align 1"));
+        assert!(backend.module.contains("load double, ptr %capture_slot1, align 8"));
+        assert!(backend.module.contains("load ptr, ptr %capture_slot2, align 8"));
+    }
+
+    #[test]
+    fn native_closure_supports_callable_pairs_and_pointer_backed_aggregate_captures() {
+        let mut backend = LLVMBackend::new();
+        backend.current_module = Some("app".into());
+        let lifted = crate::module_system::mangle_function("app", "__lambda_pair_and_tuple");
+        backend.functions.insert(
+            lifted.clone(),
+            FunctionSig {
+                params: vec![LlType::I64, LlType::I64, LlType::I64, LlType::I64],
+                ret: LlType::I64,
+            },
+        );
+        backend.locals.insert("flag".into(), (LlType::I1, "%flag.slot".into()));
+        backend.locals.insert("callback".into(), (LlType::Callable, "%callback.slot".into()));
+        // Tuples, arrays, structs, and enums currently use pointer-backed
+        // native storage, so their captured value is an opaque pointer handle.
+        backend.locals.insert("tuple_value".into(), (LlType::Ptr, "%tuple.slot".into()));
+        let expression = Expression::Closure {
+            name: "__lambda_pair_and_tuple".into(),
+            captures: vec!["flag".into(), "callback".into(), "tuple_value".into()],
+            span: crate::span::Span::new(170, 230),
+        };
+        let mut body = String::new();
+        backend.emit_expr(&expression, &mut body)
+            .expect("callable and pointer-backed aggregate captures should lower");
+
+        // Layout: bool at 0, callable pair at 8..24, aggregate handle at 24.
+        assert!(body.contains("call ptr @fusion_closure_env_alloc(i64 32)"));
+        assert!(body.contains("load i1, ptr %flag.slot"));
+        assert!(body.contains("load %FusionCallable, ptr %callback.slot"));
+        assert!(body.contains("load ptr, ptr %tuple.slot"));
+        assert!(body.contains("store %FusionCallable"));
+        assert!(body.contains("store ptr"));
+        assert!(backend.module.contains("getelementptr inbounds i8, ptr %env, i64 8"));
+        assert!(backend.module.contains("load %FusionCallable, ptr %capture_slot1, align 8"));
+        assert!(backend.module.contains("load ptr, ptr %capture_slot2, align 8"));
+        assert_eq!(
+            backend.functions.get(&lifted).unwrap().params,
+            vec![LlType::I64, LlType::I1, LlType::Callable, LlType::Ptr]
+        );
     }
 
     #[test]

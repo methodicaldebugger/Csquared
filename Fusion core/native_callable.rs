@@ -22,6 +22,36 @@ pub enum NativeCallableKind {
     SpecializedGenericFunction,
 }
 
+/// Lifetime policy for native closure environments in the current backend.
+///
+/// The backend's heap is a program-lifetime arena: environments remain valid
+/// after the creating function returns and are reclaimed by the single heap
+/// cleanup pass at application exit. This is intentionally conservative until
+/// callable retain/release and lexical destruction are implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeEnvironmentOwnership {
+    /// Reference counts are maintained, while physical reclamation remains
+    /// deferred to the program arena until lexical drop insertion is complete.
+    ReferenceCountedProgramHeapArena,
+}
+
+impl NativeEnvironmentOwnership {
+    pub const fn survives_scope_exit(self) -> bool {
+        matches!(self, Self::ReferenceCountedProgramHeapArena)
+    }
+
+    pub const fn reclaimed_at_program_exit(self) -> bool {
+        matches!(self, Self::ReferenceCountedProgramHeapArena)
+    }
+
+    pub const fn tracks_references(self) -> bool {
+        matches!(self, Self::ReferenceCountedProgramHeapArena)
+    }
+}
+
+pub const NATIVE_CLOSURE_ENVIRONMENT_OWNERSHIP: NativeEnvironmentOwnership =
+    NativeEnvironmentOwnership::ReferenceCountedProgramHeapArena;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvironmentRequirement {
     /// Entry must receive a null environment pointer.
@@ -98,6 +128,13 @@ mod tests {
         ] {
             assert_eq!(kind.environment_requirement(), EnvironmentRequirement::Null);
         }
+    }
+
+    #[test]
+    fn closure_environment_ownership_outlives_scopes_and_ends_at_program_exit() {
+        assert!(NATIVE_CLOSURE_ENVIRONMENT_OWNERSHIP.survives_scope_exit());
+        assert!(NATIVE_CLOSURE_ENVIRONMENT_OWNERSHIP.reclaimed_at_program_exit());
+        assert!(NATIVE_CLOSURE_ENVIRONMENT_OWNERSHIP.tracks_references());
     }
 
     #[test]
