@@ -123,6 +123,7 @@ pub struct LLVMBackend {
     array_types: HashMap<String, Type>,
     next_temp: u32,
     next_block: u32,
+    next_tuple_drop: u64,
     locals: HashMap<String, (LlType, String)>,
     /// Nominal HIR identities carried by local pointer values.
     nominal_types_by_local: HashMap<String, crate::hir::HirDefinitionId>,
@@ -175,6 +176,7 @@ impl LLVMBackend {
             array_types: HashMap::new(),
             next_temp: 0,
             next_block: 0,
+            next_tuple_drop: 0,
             locals: HashMap::new(),
             nominal_types_by_local: HashMap::new(),
             loop_targets: Vec::new(),
@@ -710,16 +712,19 @@ entry:
   ret ptr %data
 }
 
-; Closure environments carry an atomic reference count in the 8 bytes
-; immediately preceding the environment payload. The heap arena remains the
-; physical owner for this stage, so a zero count is recorded but storage is
-; reclaimed by fusion_heap_cleanup at program exit.
+; Closure environment header (immediately before the payload):
+;   [i64 atomic reference count][ptr destructor][capture payload]
+; The arena remains the physical owner until program exit. When the logical
+; count reaches zero, the destructor releases callable values retained by the
+; environment; storage itself is reclaimed by fusion_heap_cleanup.
 define ptr @fusion_closure_env_alloc(i64 %bytes) {
 entry:
-  %allocation_bytes = add i64 %bytes, 8
+  %allocation_bytes = add i64 %bytes, 16
   %allocation = call ptr @fusion_heap_alloc(i64 %allocation_bytes)
   store atomic i64 1, ptr %allocation release, align 8
-  %environment = getelementptr inbounds i8, ptr %allocation, i64 8
+  %destructor_slot = getelementptr inbounds i8, ptr %allocation, i64 8
+  store ptr null, ptr %destructor_slot, align 8
+  %environment = getelementptr inbounds i8, ptr %allocation, i64 16
   ret ptr %environment
 }
 
@@ -728,7 +733,7 @@ entry:
   %is_null = icmp eq ptr %environment, null
   br i1 %is_null, label %exit, label %retain
 retain:
-  %header = getelementptr inbounds i8, ptr %environment, i64 -8
+  %header = getelementptr inbounds i8, ptr %environment, i64 -16
   %previous = atomicrmw add ptr %header, i64 1 acq_rel
   br label %exit
 exit:
@@ -740,9 +745,17 @@ entry:
   %is_null = icmp eq ptr %environment, null
   br i1 %is_null, label %exit, label %release
 release:
-  %header = getelementptr inbounds i8, ptr %environment, i64 -8
+  %header = getelementptr inbounds i8, ptr %environment, i64 -16
   %previous = atomicrmw sub ptr %header, i64 1 acq_rel
-  ; Physical reclamation is deferred to the program heap arena in Stage 3.5b.
+  %last_reference = icmp eq i64 %previous, 1
+  br i1 %last_reference, label %destroy, label %exit
+destroy:
+  %destructor_slot = getelementptr inbounds i8, ptr %environment, i64 -8
+  %destructor = load ptr, ptr %destructor_slot, align 8
+  %has_destructor = icmp ne ptr %destructor, null
+  br i1 %has_destructor, label %run_destructor, label %exit
+run_destructor:
+  call void %destructor(ptr %environment)
   br label %exit
 exit:
   ret void
@@ -782,7 +795,7 @@ exit:
 
 define ptr @fusion_tuple_new(i64 %count) {
 entry:
-  %slots = add i64 %count, 2
+  %slots = add i64 %count, 3
   %bytes = mul i64 %slots, 8
   %raw = call ptr @malloc(i64 %bytes)
   %next_slot = getelementptr inbounds i64, ptr %raw, i64 1
@@ -792,7 +805,9 @@ entry:
   store ptr %raw, ptr @fusion_tuple_head
   %count_slot = getelementptr inbounds i64, ptr %raw, i64 0
   store i64 %count, ptr %count_slot, align 8
-  %data = getelementptr inbounds i64, ptr %raw, i64 2
+  %destructor_slot = getelementptr inbounds i64, ptr %raw, i64 2
+  store ptr null, ptr %destructor_slot, align 8
+  %data = getelementptr inbounds i64, ptr %raw, i64 3
   ret ptr %data
 }
 
@@ -808,6 +823,15 @@ body:
   %next_int = load i64, ptr %next_slot, align 8
   %next = inttoptr i64 %next_int to ptr
   store ptr %next, ptr @fusion_tuple_head
+  %destructor_slot = getelementptr inbounds i64, ptr %raw, i64 2
+  %destructor = load ptr, ptr %destructor_slot, align 8
+  %has_destructor = icmp ne ptr %destructor, null
+  br i1 %has_destructor, label %destroy, label %free_allocation
+destroy:
+  %data = getelementptr inbounds i64, ptr %raw, i64 3
+  call void %destructor(ptr %data)
+  br label %free_allocation
+free_allocation:
   call void @free(ptr %raw)
   br label %loop
 exit:
@@ -816,7 +840,7 @@ exit:
 
 define i64 @fusion_tuple_len(ptr %data) {
 entry:
-  %header = getelementptr inbounds i64, ptr %data, i64 -2
+  %header = getelementptr inbounds i64, ptr %data, i64 -3
   %length = load i64, ptr %header, align 8
   ret i64 %length
 }
@@ -1624,6 +1648,10 @@ entry:
             .collect::<Result<_, _>>()?;
         self.reset_function_state(return_type);
         let mut slots = HashMap::new();
+        // Callable locals have a separate ownership bit. Parameters begin as
+        // borrowed values; declarations/copies become owned after their retain
+        // (or fresh-value transfer) is stored.
+        let mut callable_ownership: HashMap<crate::hir::HirLocalId, String> = HashMap::new();
         let mut loop_steps: HashMap<u32, String> = HashMap::new();
         // The HIR CFG represents foreach binding as a local plus an explicit
         // loop terminator. Materialize the current element on entry to its body.
@@ -1650,8 +1678,28 @@ entry:
             })?;
             let slot = format!("%hir_local_{}", local.id.0);
             writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
+            if ty == LlType::Callable {
+                let ownership_slot = format!("%hir_callable_owned_{}", local.id.0);
+                writeln!(out, "  {} = alloca i1, align 1", ownership_slot).unwrap();
+                writeln!(out, "  store i1 false, ptr {}", ownership_slot).unwrap();
+                callable_ownership.insert(local.id, ownership_slot);
+            }
             slots.insert(local.id, (ty, slot));
         }
+        let callable_local_ids: HashSet<crate::hir::HirLocalId> =
+            callable_ownership.keys().copied().collect();
+        let callable_live_after_by_block: HashMap<u32, HashSet<crate::hir::HirLocalId>> = body
+            .blocks
+            .iter()
+            .map(|block| {
+                let live_after = Self::hir_callable_references_reachable_from(
+                    body,
+                    &block.successors(),
+                    &callable_local_ids,
+                );
+                (block.id, live_after)
+            })
+            .collect();
         let mut parameter_index = 0;
         for local in body.locals.iter().filter(|local| local.parameter) {
             let (ty, slot) = slots.get(&local.id).cloned().unwrap();
@@ -1729,15 +1777,16 @@ entry:
                         decoded
                     )
                     .unwrap();
+                    if let Some(ownership_slot) = callable_ownership.get(&local).cloned() {
+                        self.emit_hir_release_if_owned(&local_slot, &ownership_slot, &mut out);
+                        writeln!(out, "  store %FusionCallable {}, ptr {}", decoded, local_slot).unwrap();
+                        writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
+                    } else {
+                        writeln!(out, "  store %FusionCallable {}, ptr {}", decoded, local_slot).unwrap();
+                    }
+                } else {
+                    writeln!(out, "  store {} {}, ptr {}", element_ty.text(), decoded, local_slot).unwrap();
                 }
-                writeln!(
-                    out,
-                    "  store {} {}, ptr {}",
-                    element_ty.text(),
-                    decoded,
-                    local_slot
-                )
-                .unwrap();
             }
             for operation in &block.operations {
                 match &operation.statement {
@@ -1762,7 +1811,17 @@ entry:
                             &mut out,
                         )?;
                         self.emit_callable_retain_for_hir_copy(value, ty, &emitted, &mut out);
-                        writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                        if ty == LlType::Callable {
+                            if let Some(ownership_slot) = callable_ownership.get(&local.id).cloned() {
+                                self.emit_hir_release_if_owned(&slot, &ownership_slot, &mut out);
+                                writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                                writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
+                            } else {
+                                writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                            }
+                        } else {
+                            writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                        }
                     }
                     S::Assignment { value, .. } => {
                         let reference = operation
@@ -1783,7 +1842,17 @@ entry:
                             &mut out,
                         )?;
                         self.emit_callable_retain_for_hir_copy(value, ty, &emitted, &mut out);
-                        writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                        if ty == LlType::Callable {
+                            if let Some(ownership_slot) = callable_ownership.get(&reference.local).cloned() {
+                                self.emit_hir_release_if_owned(&slot, &ownership_slot, &mut out);
+                                writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                                writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
+                            } else {
+                                writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                            }
+                        } else {
+                            writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                        }
                     }
                     S::Expression { expression, .. } => {
                         let _ = self.emit_hir_scalar_expr(
@@ -1796,6 +1865,42 @@ entry:
                         )?;
                     }
                     _ => return Err(self.unsupported("unsupported direct HIR operation")),
+                }
+            }
+            // Release callable locals at CFG edges once no reachable successor
+            // can read them. This is a conservative last-use approximation of
+            // lexical scope exit: branch/match joins retain a value if any
+            // successor may still use it, while goto/break/continue edges clean
+            // values that are dead beyond that edge. Return performs its own
+            // retain-result-then-release-all sequence below.
+            if !matches!(&block.terminator, T::Return(_) | T::Unreachable | T::Open) {
+                if let Some(live_after) = callable_live_after_by_block.get(&block.id) {
+                    let mut live_through_terminator = live_after.clone();
+                    for reference in &block.terminator_local_references {
+                        if callable_local_ids.contains(&reference.local) {
+                            live_through_terminator.insert(reference.local);
+                        }
+                    }
+                    if let T::Match { arms, .. } = &block.terminator {
+                        for arm in arms {
+                            for reference in &arm.guard_local_references {
+                                if callable_local_ids.contains(&reference.local) {
+                                    live_through_terminator.insert(reference.local);
+                                }
+                            }
+                        }
+                    }
+                    for local in &body.locals {
+                        if callable_local_ids.contains(&local.id)
+                            && !live_through_terminator.contains(&local.id)
+                        {
+                            if let (Some((_, slot)), Some(ownership_slot)) =
+                                (slots.get(&local.id), callable_ownership.get(&local.id))
+                            {
+                                self.emit_hir_release_if_owned(slot, ownership_slot, &mut out);
+                            }
+                        }
+                    }
                 }
             }
             match &block.terminator {
@@ -1836,16 +1941,20 @@ entry:
                         &mut out,
                     )?;
                     self.emit_callable_retain_for_hir_copy(value, return_type, &emitted, &mut out);
+                    self.emit_hir_release_all_owned(&body.locals, &slots, &callable_ownership, &mut out);
                     writeln!(out, "  ret {} {}", return_type.text(), emitted).unwrap();
                 }
-                T::Return(None) => match return_type {
+                T::Return(None) => {
+                    self.emit_hir_release_all_owned(&body.locals, &slots, &callable_ownership, &mut out);
+                    match return_type {
                     LlType::Void => out.push_str("  ret void\n"),
                     LlType::I64 => out.push_str("  ret i64 0\n"),
                     LlType::I1 => out.push_str("  ret i1 false\n"),
                     LlType::F64 => out.push_str("  ret double 0.0\n"),
                     LlType::Ptr => out.push_str("  ret ptr null\n"),
                     LlType::Callable => out.push_str("  ret %FusionCallable zeroinitializer\n"),
-                },
+                    }
+                }
                 T::For {
                     local,
                     start,
@@ -1968,14 +2077,25 @@ entry:
                                     "HIR match binding type differs from scalar scrutinee type",
                                 ));
                             }
-                            writeln!(
-                                out,
-                                "  store {} {}, ptr {}",
-                                binding_ty.text(),
-                                scrutinee,
-                                slot
-                            )
-                            .unwrap();
+                            if binding_ty == LlType::Callable {
+                                writeln!(out, "  call void @fusion_callable_retain(%FusionCallable {})", scrutinee).unwrap();
+                                if let Some(ownership_slot) = callable_ownership.get(&binding.local).cloned() {
+                                    self.emit_hir_release_if_owned(&slot, &ownership_slot, &mut out);
+                                    writeln!(out, "  store %FusionCallable {}, ptr {}", scrutinee, slot).unwrap();
+                                    writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
+                                } else {
+                                    writeln!(out, "  store %FusionCallable {}, ptr {}", scrutinee, slot).unwrap();
+                                }
+                            } else {
+                                writeln!(
+                                    out,
+                                    "  store {} {}, ptr {}",
+                                    binding_ty.text(),
+                                    scrutinee,
+                                    slot
+                                )
+                                .unwrap();
+                            }
                         }
                         if let Some(guard) = &arm.guard {
                             let guard_value = self.emit_hir_scalar_expr(
@@ -2102,6 +2222,52 @@ entry:
         Ok(out)
     }
 
+    /// Find callable locals referenced in any block reachable from the given
+    /// successor set. The result is deliberately conservative across branches:
+    /// a local is kept alive if even one reachable path can still read it.
+    fn hir_callable_references_reachable_from(
+        body: &crate::hir::HirBody,
+        starts: &[u32],
+        callable_locals: &HashSet<crate::hir::HirLocalId>,
+    ) -> HashSet<crate::hir::HirLocalId> {
+        let blocks_by_id: HashMap<u32, &crate::hir::HirBasicBlock> =
+            body.blocks.iter().map(|block| (block.id, block)).collect();
+        let mut pending: Vec<u32> = starts.to_vec();
+        let mut visited = HashSet::new();
+        let mut live = HashSet::new();
+        while let Some(block_id) = pending.pop() {
+            if !visited.insert(block_id) {
+                continue;
+            }
+            let Some(block) = blocks_by_id.get(&block_id).copied() else {
+                continue;
+            };
+            for operation in &block.operations {
+                for reference in &operation.local_references {
+                    if callable_locals.contains(&reference.local) {
+                        live.insert(reference.local);
+                    }
+                }
+            }
+            for reference in &block.terminator_local_references {
+                if callable_locals.contains(&reference.local) {
+                    live.insert(reference.local);
+                }
+            }
+            if let crate::hir::HirTerminator::Match { arms, .. } = &block.terminator {
+                for arm in arms {
+                    for reference in &arm.guard_local_references {
+                        if callable_locals.contains(&reference.local) {
+                            live.insert(reference.local);
+                        }
+                    }
+                }
+            }
+            pending.extend(block.successors());
+        }
+        live
+    }
+
     fn emit_hir_pattern_condition(
         &mut self,
         pattern: &crate::hir::HirPattern,
@@ -2139,6 +2305,37 @@ entry:
         }
     }
 
+    /// Attach a destructor to tuple/array storage when it owns callable boxes.
+    /// Callable pairs are boxed in tracked heap allocations; the tuple cleanup
+    /// pass invokes this callback before freeing the tuple's slot allocation.
+    fn emit_tuple_callable_destructor(
+        &mut self,
+        callable_indices: &[usize],
+        collection: &str,
+        out: &mut String,
+    ) {
+        if callable_indices.is_empty() {
+            return;
+        }
+        let id = self.next_tuple_drop;
+        self.next_tuple_drop += 1;
+        let symbol = format!("_Ffusion_tuple_drop_{}", id);
+        let mut definition = format!("define void @{}(ptr %data) {{\nentry:\n", symbol);
+        for (ordinal, index) in callable_indices.iter().enumerate() {
+            writeln!(definition, "  %slot{} = getelementptr inbounds i64, ptr %data, i64 {}", ordinal, index).unwrap();
+            writeln!(definition, "  %encoded{} = load i64, ptr %slot{}", ordinal, ordinal).unwrap();
+            writeln!(definition, "  %box{} = inttoptr i64 %encoded{} to ptr", ordinal, ordinal).unwrap();
+            writeln!(definition, "  %callable{} = load %FusionCallable, ptr %box{}, align 8", ordinal, ordinal).unwrap();
+            writeln!(definition, "  call void @fusion_callable_release(%FusionCallable %callable{})", ordinal).unwrap();
+        }
+        definition.push_str("  ret void\n}\n");
+        self.module.push_str(&definition);
+        self.module.push('\n');
+        let destructor_slot = self.temp();
+        writeln!(out, "  {} = getelementptr inbounds i64, ptr {}, i64 -1", destructor_slot, collection).unwrap();
+        writeln!(out, "  store ptr @{}, ptr {}, align 8", symbol, destructor_slot).unwrap();
+    }
+
     fn emit_hir_scalar_expr(
         &mut self,
         expression: &crate::hir::HirExpression,
@@ -2164,6 +2361,7 @@ entry:
                 )
                 .unwrap();
                 let mut element_type: Option<LlType> = None;
+                let mut callable_indices = Vec::new();
                 for (index, element) in elements.iter().enumerate() {
                     let mut child_path = path.to_vec();
                     child_path.push(index as u32);
@@ -2197,6 +2395,7 @@ entry:
                             bits
                         }
                         LlType::Callable => {
+                            callable_indices.push(index);
                             self.emit_callable_retain_for_hir_copy(element, ty, &value, out);
                             let pair_storage = self.temp();
                             writeln!(out, "  {} = call ptr @fusion_heap_alloc(i64 16)", pair_storage).unwrap();
@@ -2220,6 +2419,7 @@ entry:
                     .unwrap();
                     writeln!(out, "  store i64 {}, ptr {}", encoded, element_slot).unwrap();
                 }
+                self.emit_tuple_callable_destructor(&callable_indices, &collection, out);
                 Ok(collection)
             }
             E::Identifier { .. } => {
@@ -2716,6 +2916,48 @@ entry:
             let result = self.temp();
             writeln!(out, "  {} = call {} {}({})", result, return_ty.text(), entry, call_arguments.join(", ")).unwrap();
             Ok(result)
+        }
+    }
+
+    /// Release a previously owned callable in a local slot, if the ownership
+    /// bit says the slot currently contains an owned reference. The incoming
+    /// value must already have been retained or freshly produced before this
+    /// helper is called, making self-assignment safe.
+    fn emit_hir_release_if_owned(
+        &mut self,
+        slot: &str,
+        ownership_slot: &str,
+        out: &mut String,
+    ) {
+        let owned = self.temp();
+        writeln!(out, "  {} = load i1, ptr {}", owned, ownership_slot).unwrap();
+        let release_label = self.block("hir_callable_release_old");
+        let continue_label = self.block("hir_callable_after_release_old");
+        writeln!(out, "  br i1 {}, label %{}, label %{}", owned, release_label, continue_label).unwrap();
+        writeln!(out, "{}:", release_label).unwrap();
+        let previous = self.temp();
+        writeln!(out, "  {} = load %FusionCallable, ptr {}", previous, slot).unwrap();
+        writeln!(out, "  call void @fusion_callable_release(%FusionCallable {})", previous).unwrap();
+        writeln!(out, "  br label %{}", continue_label).unwrap();
+        writeln!(out, "{}:", continue_label).unwrap();
+        writeln!(out, "  store i1 false, ptr {}", ownership_slot).unwrap();
+    }
+
+    /// Release every callable local still owned by this function. Borrowed
+    /// parameters are skipped until reassignment marks their slots as owned.
+    fn emit_hir_release_all_owned(
+        &mut self,
+        locals: &[crate::hir::HirBodyLocal],
+        slots: &HashMap<crate::hir::HirLocalId, (LlType, String)>,
+        ownership: &HashMap<crate::hir::HirLocalId, String>,
+        out: &mut String,
+    ) {
+        for local in locals {
+            if let (Some((LlType::Callable, slot)), Some(ownership_slot)) =
+                (slots.get(&local.id), ownership.get(&local.id))
+            {
+                self.emit_hir_release_if_owned(slot, ownership_slot, out);
+            }
         }
     }
 
@@ -4385,6 +4627,25 @@ entry:
             }
             self.module.push_str(&definition);
             self.module.push('\n');
+
+            let callable_capture_offsets = capture_layout
+                .iter()
+                .filter_map(|(capture_type, offset)| {
+                    (*capture_type == LlType::Callable).then_some(*offset)
+                })
+                .collect::<Vec<_>>();
+            if !callable_capture_offsets.is_empty() {
+                let drop_symbol = format!("{}_drop", sanitize_symbol(&adapter_symbol));
+                let mut drop_definition = format!("define void @{}(ptr %env) {{\nentry:\n", drop_symbol);
+                for (index, offset) in callable_capture_offsets.iter().enumerate() {
+                    writeln!(drop_definition, "  %drop_slot{} = getelementptr inbounds i8, ptr %env, i64 {}", index, offset).unwrap();
+                    writeln!(drop_definition, "  %drop_callable{} = load %FusionCallable, ptr %drop_slot{}, align 8", index, index).unwrap();
+                    writeln!(drop_definition, "  call void @fusion_callable_release(%FusionCallable %drop_callable{})", index).unwrap();
+                }
+                drop_definition.push_str("  ret void\n}\n");
+                self.module.push_str(&drop_definition);
+                self.module.push('\n');
+            }
         }
 
         let environment = if captures.is_empty() {
@@ -4397,6 +4658,11 @@ entry:
                 environment, environment_size
             )
             .unwrap();
+            if capture_layout.iter().any(|(capture_type, _)| *capture_type == LlType::Callable) {
+                let destructor_slot = self.temp();
+                writeln!(out, "  {} = getelementptr inbounds i8, ptr {}, i64 -8", destructor_slot, environment).unwrap();
+                writeln!(out, "  store ptr @{}_drop, ptr {}, align 8", sanitize_symbol(&adapter_symbol), destructor_slot).unwrap();
+            }
             for ((capture_type, slot), (_, offset)) in
                 captured_slots.iter().zip(capture_layout.iter())
             {
@@ -4476,6 +4742,7 @@ entry:
                 let tuple_ptr = self.temp();
                 writeln!(out, "  {} = call ptr @fusion_tuple_new(i64 {})", tuple_ptr, elements.len()).unwrap();
                 let mut array_element_type: Option<LlType> = None;
+                let mut callable_indices = Vec::new();
                 for (index, element) in elements.iter().enumerate() {
                     let value = self.emit_expr(element, out)?;
                     let element_type = self.expr_type(element);
@@ -4506,6 +4773,7 @@ entry:
                             bits
                         }
                         LlType::Callable => {
+                            callable_indices.push(index);
                             self.emit_callable_retain_for_ast_copy(element, &value, out);
                             let pair_storage = self.temp();
                             writeln!(out, "  {} = call ptr @fusion_heap_alloc(i64 16)", pair_storage).unwrap();
@@ -4520,6 +4788,7 @@ entry:
                     writeln!(out, "  {} = getelementptr inbounds i64, ptr {}, i64 {}", slot_ptr, tuple_ptr, index).unwrap();
                     writeln!(out, "  store i64 {}, ptr {}, align 8", encoded, slot_ptr).unwrap();
                 }
+                self.emit_tuple_callable_destructor(&callable_indices, &tuple_ptr, out);
                 Ok(tuple_ptr)
             }
             Expression::StructConstructor { name, fields, .. } => {
@@ -5506,6 +5775,313 @@ mod hir_layout_tests {
     }
 
     #[test]
+    fn hir_callable_locals_are_released_on_goto_when_successors_do_not_use_them() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
+            HirLocalId, HirLocalReference, HirStatement as S, HirTerminator as T, HirType,
+        };
+        let callback_type = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let source = HirLocalId(0);
+        let owned = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let owned_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "release_at_goto".into(), owner: None,
+            entry: 0, exit: 1,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: callback_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: owned, name: "owned".into(), ty: callback_type.clone(), declaration_span: owned_span, parameter: false },
+            ],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0,
+                    operations: vec![HirBodyOperation {
+                        statement: S::VariableDeclaration {
+                            name: "owned".into(), declared_type: None,
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: owned_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Goto(1),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 1, operations: vec![], terminator: T::Return(None),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "release_at_goto", &[callback_type], &HirType::Num)
+            .expect("CFG-edge callable cleanup should lower");
+        let edge = ir.find("br label %hir_bb_1").expect("goto edge should be emitted");
+        let release = ir.find("call void @fusion_callable_release(%FusionCallable")
+            .expect("dead callable should be released before leaving its block");
+        assert!(release < edge, "release must precede the goto edge: {ir}");
+    }
+
+    #[test]
+    fn hir_callable_locals_are_released_on_break_and_continue_edges() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
+            HirLocalId, HirLocalReference, HirStatement as S, HirTerminator as T, HirType,
+        };
+        let callback_type = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let source_span = crate::span::Span::new(1, 7);
+        let owned_span = crate::span::Span::new(10, 18);
+        for (symbol, terminator) in [
+            ("release_on_break", T::Break(Some(1))),
+            ("release_on_continue", T::Continue(Some(1))),
+        ] {
+            let source = HirLocalId(0);
+            let owned = HirLocalId(1);
+            let body = HirBody {
+                module: "ownership".into(), name: symbol.into(), owner: None,
+                entry: 0, exit: 1,
+                locals: vec![
+                    HirBodyLocal { id: source, name: "source".into(), ty: callback_type.clone(), declaration_span: source_span, parameter: true },
+                    HirBodyLocal { id: owned, name: "owned".into(), ty: callback_type.clone(), declaration_span: owned_span, parameter: false },
+                ],
+                blocks: vec![
+                    HirBasicBlock {
+                        id: 0,
+                        operations: vec![HirBodyOperation {
+                            statement: S::VariableDeclaration {
+                                name: "owned".into(), declared_type: None,
+                                value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                                span: owned_span,
+                            },
+                            expression_types: vec![],
+                            local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                            call_references: vec![],
+                        }],
+                        terminator,
+                        terminator_expression_types: vec![],
+                        terminator_local_references: vec![],
+                        terminator_call_references: vec![],
+                    },
+                    HirBasicBlock {
+                        id: 1, operations: vec![], terminator: T::Return(None),
+                        terminator_expression_types: vec![],
+                        terminator_local_references: vec![], terminator_call_references: vec![],
+                    },
+                ],
+            };
+            let mut backend = LLVMBackend::new();
+            let ir = backend.emit_hir_body(&body, symbol, &[callback_type.clone()], &HirType::Num)
+                .expect("loop-control callable cleanup should lower");
+            let edge = ir.find("br label %hir_bb_1").expect("loop-control edge should be emitted");
+            let release = ir.find("call void @fusion_callable_release(%FusionCallable")
+                .expect("dead callable should be released before loop-control edge");
+            assert!(release < edge, "release must precede {symbol} edge: {ir}");
+        }
+    }
+
+    #[test]
+    fn hir_callable_locals_remain_owned_when_a_successor_uses_them() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
+            HirLocalId, HirLocalReference, HirStatement as S, HirTerminator as T, HirType,
+        };
+        let callback_type = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let source = HirLocalId(0);
+        let owned = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let owned_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "keep_for_successor".into(), owner: None,
+            entry: 0, exit: 1,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: callback_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: owned, name: "owned".into(), ty: callback_type.clone(), declaration_span: owned_span, parameter: false },
+            ],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0,
+                    operations: vec![HirBodyOperation {
+                        statement: S::VariableDeclaration {
+                            name: "owned".into(), declared_type: None,
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: owned_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Goto(1),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 1,
+                    operations: vec![HirBodyOperation {
+                        statement: S::Expression { expression: E::Identifier { name: "owned".into(), span: Some(owned_span) }, span: owned_span },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: owned }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Return(None),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "keep_for_successor", &[callback_type], &HirType::Num)
+            .expect("successor callable use should lower");
+        let edge = ir.find("br label %hir_bb_1").expect("goto edge should be emitted");
+        let successor = ir.find("hir_bb_1:").expect("successor block should be emitted");
+        let owned_flag_load = "load i1, ptr %hir_callable_owned_1";
+        // The declaration itself loads this flag to release a previous value
+        // before overwriting the slot. That is not the predecessor-edge cleanup,
+        // which only starts once the new value has been marked owned.
+        let ownership_store = ir
+            .find("store i1 true, ptr %hir_callable_owned_1")
+            .expect("the declaration should mark the new callable local as owned");
+        assert!(ownership_store < edge, "ownership must be established before the goto edge: {ir}");
+        assert!(!ir[ownership_store..edge].contains(owned_flag_load),
+            "the callable local used by the successor must not be released on the predecessor edge: {ir}");
+        assert!(ir[successor..].contains(owned_flag_load),
+            "the callable local should be considered for release after its successor's final use: {ir}");
+    }
+
+    #[test]
+    fn hir_callable_reassignment_releases_old_owned_value_and_return_cleans_locals() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
+            HirLocalId, HirLocalReference, HirStatement as S, HirTerminator as T, HirType,
+        };
+        let callback_type = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let source_id = HirLocalId(0);
+        let destination_id = HirLocalId(1);
+        let span = crate::span::Span::new(1, 8);
+        let body = HirBody {
+            module: "ownership".into(),
+            name: "replace_callback".into(),
+            owner: None,
+            entry: 0,
+            exit: 0,
+            locals: vec![
+                HirBodyLocal { id: source_id, name: "source".into(), ty: callback_type.clone(), declaration_span: span, parameter: true },
+                HirBodyLocal { id: destination_id, name: "destination".into(), ty: callback_type.clone(), declaration_span: crate::span::Span::new(10, 21), parameter: false },
+            ],
+            blocks: vec![HirBasicBlock {
+                id: 0,
+                operations: vec![HirBodyOperation {
+                    statement: S::Assignment {
+                        target: E::Identifier { name: "destination".into(), span: Some(span) },
+                        value: E::Identifier { name: "source".into(), span: Some(span) },
+                        span,
+                    },
+                    expression_types: vec![],
+                    local_references: vec![
+                        HirLocalReference { path: vec![0], local: destination_id },
+                        HirLocalReference { path: vec![1], local: source_id },
+                    ],
+                    call_references: vec![],
+                }],
+                terminator: T::Return(None),
+                terminator_expression_types: vec![],
+                terminator_local_references: vec![],
+                terminator_call_references: vec![],
+            }],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "replace_callback", &[callback_type], &HirType::Num)
+            .expect("callable reassignment and function-scope cleanup should lower");
+        assert!(ir.contains("call void @fusion_callable_retain(%FusionCallable"));
+        assert!(ir.contains("call void @fusion_callable_release(%FusionCallable"));
+        assert!(ir.contains("store i1 true, ptr %hir_callable_owned_1"));
+        assert!(ir.contains("store i1 false, ptr %hir_callable_owned_1"));
+    }
+
+    #[test]
+    fn hir_return_of_owned_callable_retains_result_then_releases_local() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
+            HirLocalId, HirLocalReference, HirStatement as S, HirTerminator as T, HirType,
+        };
+        let callback_type = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let source_id = HirLocalId(0);
+        let owned_id = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let owned_span = crate::span::Span::new(10, 20);
+        let body = HirBody {
+            module: "ownership".into(), name: "return_callback".into(), owner: None,
+            entry: 0, exit: 0,
+            locals: vec![
+                HirBodyLocal { id: source_id, name: "source".into(), ty: callback_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: owned_id, name: "owned".into(), ty: callback_type.clone(), declaration_span: owned_span, parameter: false },
+            ],
+            blocks: vec![HirBasicBlock {
+                id: 0,
+                operations: vec![HirBodyOperation {
+                    statement: S::VariableDeclaration {
+                        name: "owned".into(), declared_type: None,
+                        value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                        span: owned_span,
+                    },
+                    expression_types: vec![],
+                    local_references: vec![HirLocalReference { path: vec![0], local: source_id }],
+                    call_references: vec![],
+                }],
+                terminator: T::Return(Some(E::Identifier { name: "owned".into(), span: Some(owned_span) })),
+                terminator_expression_types: vec![],
+                terminator_local_references: vec![HirLocalReference { path: vec![0], local: owned_id }],
+                terminator_call_references: vec![],
+            }],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "return_callback", &[callback_type.clone()], &callback_type)
+            .expect("owned callable return should lower");
+        let return_retain = ir.rfind("call void @fusion_callable_retain(%FusionCallable").expect("return should retain");
+        let local_release = ir.rfind("call void @fusion_callable_release(%FusionCallable").expect("scope exit should release local");
+        let return_instruction = ir.rfind("ret %FusionCallable").expect("callable should be returned");
+        assert!(return_retain < local_release && local_release < return_instruction);
+    }
+
+    #[test]
+    fn callable_tuple_storage_registers_cleanup_for_boxed_callable_pairs() {
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert("callback".into(), (LlType::Callable, "%callback.slot".into()));
+        backend.callable_signatures_by_local.insert("callback".into(), crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(crate::hir::HirType::Num),
+        });
+        let tuple = Expression::Tuple {
+            elements: vec![Expression::Identifier { name: "callback".into(), span: crate::span::Span::new(1, 9) }],
+            span: crate::span::Span::new(0, 10),
+        };
+        let mut body = String::new();
+        backend.emit_expr(&tuple, &mut body).expect("callable tuple should lower");
+        assert!(backend.module.contains("define void @_Ffusion_tuple_drop_"));
+        assert!(backend.module.contains("call void @fusion_callable_release(%FusionCallable %callable0)"));
+        assert!(body.contains("store ptr @_Ffusion_tuple_drop_"));
+    }
+
+    #[test]
     fn closure_environments_use_program_arena_and_are_reclaimed_at_exit() {
         let source = "main:\n    print(42)\n";
         let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
@@ -5516,14 +6092,42 @@ mod hir_layout_tests {
 
         assert!(ir.contains("define ptr @fusion_closure_env_alloc(i64 %bytes)"));
         assert!(ir.contains("store atomic i64 1, ptr %allocation release, align 8"));
+        assert!(ir.contains("%allocation_bytes = add i64 %bytes, 16"));
+        assert!(ir.contains("call void %destructor(ptr %environment)"));
         assert!(ir.contains("define void @fusion_closure_env_retain(ptr %environment)"));
         assert!(ir.contains("atomicrmw add ptr %header, i64 1 acq_rel"));
         assert!(ir.contains("define void @fusion_closure_env_release(ptr %environment)"));
         assert!(ir.contains("atomicrmw sub ptr %header, i64 1 acq_rel"));
+        assert!(ir.contains("%last_reference = icmp eq i64 %previous, 1"));
         assert!(ir.contains("define void @fusion_callable_retain(%FusionCallable %callable)"));
         assert!(ir.contains("define void @fusion_callable_release(%FusionCallable %callable)"));
+        assert!(ir.contains("call void @fusion_tuple_cleanup()"));
+        assert!(ir.contains("call void %destructor(ptr %data)"));
         assert!(ir.contains("call void @fusion_heap_cleanup()"));
-        assert!(ir.contains("zero count is recorded but storage is"));
+        assert!(ir.contains("%destructor_slot = getelementptr inbounds i8, ptr %environment, i64 -8"));
+    }
+
+    #[test]
+    fn native_closure_environment_destructor_releases_captured_callable_pairs() {
+        let mut backend = LLVMBackend::new();
+        backend.current_module = Some("app".into());
+        let lifted = crate::module_system::mangle_function("app", "__lambda_with_callable");
+        backend.functions.insert(
+            lifted,
+            FunctionSig { params: vec![LlType::I64, LlType::Callable], ret: LlType::I64 },
+        );
+        backend.locals.insert("callback".into(), (LlType::Callable, "%callback.slot".into()));
+        let closure = Expression::Closure {
+            name: "__lambda_with_callable".into(),
+            captures: vec!["callback".into()],
+            span: crate::span::Span::new(1, 30),
+        };
+        let mut body = String::new();
+        backend.emit_expr(&closure, &mut body).expect("closure should lower");
+        let ir = format!("{}{}", backend.module, body);
+        assert!(ir.lines().any(|line| line.starts_with("define void @") && line.contains("_drop(ptr %env)")));
+        assert!(ir.contains("call void @fusion_callable_release(%FusionCallable %drop_callable0)"));
+        assert!(body.contains("store ptr @") && body.contains("_drop"));
     }
 
     #[test]
