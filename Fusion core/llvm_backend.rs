@@ -1722,6 +1722,14 @@ entry:
                         return Err(self.unsupported("cannot bind a void foreach element"))
                     }
                 };
+                if element_ty == LlType::Callable {
+                    writeln!(
+                        out,
+                        "  call void @fusion_callable_retain(%FusionCallable {})",
+                        decoded
+                    )
+                    .unwrap();
+                }
                 writeln!(
                     out,
                     "  store {} {}, ptr {}",
@@ -1745,7 +1753,7 @@ entry:
                             .find(|l| l.name == *name && l.declaration_span == *span)
                             .ok_or_else(|| self.unsupported("HIR declaration local missing"))?;
                         let (ty, slot) = slots.get(&local.id).cloned().unwrap();
-                        let value = self.emit_hir_scalar_expr(
+                        let emitted = self.emit_hir_scalar_expr(
                             value,
                             &[0],
                             &operation.local_references,
@@ -1753,7 +1761,8 @@ entry:
                             &slots,
                             &mut out,
                         )?;
-                        writeln!(out, "  store {} {}, ptr {}", ty.text(), value, slot).unwrap();
+                        self.emit_callable_retain_for_hir_copy(value, ty, &emitted, &mut out);
+                        writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
                     }
                     S::Assignment { value, .. } => {
                         let reference = operation
@@ -1765,7 +1774,7 @@ entry:
                             .get(&reference.local)
                             .cloned()
                             .ok_or_else(|| self.unsupported("assignment local missing"))?;
-                        let value = self.emit_hir_scalar_expr(
+                        let emitted = self.emit_hir_scalar_expr(
                             value,
                             &[1],
                             &operation.local_references,
@@ -1773,7 +1782,8 @@ entry:
                             &slots,
                             &mut out,
                         )?;
-                        writeln!(out, "  store {} {}, ptr {}", ty.text(), value, slot).unwrap();
+                        self.emit_callable_retain_for_hir_copy(value, ty, &emitted, &mut out);
+                        writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
                     }
                     S::Expression { expression, .. } => {
                         let _ = self.emit_hir_scalar_expr(
@@ -1817,7 +1827,7 @@ entry:
                     .unwrap();
                 }
                 T::Return(Some(value)) => {
-                    let value = self.emit_hir_scalar_expr(
+                    let emitted = self.emit_hir_scalar_expr(
                         value,
                         &[0],
                         &block.terminator_local_references,
@@ -1825,7 +1835,8 @@ entry:
                         &slots,
                         &mut out,
                     )?;
-                    writeln!(out, "  ret {} {}", return_type.text(), value).unwrap();
+                    self.emit_callable_retain_for_hir_copy(value, return_type, &emitted, &mut out);
+                    writeln!(out, "  ret {} {}", return_type.text(), emitted).unwrap();
                 }
                 T::Return(None) => match return_type {
                     LlType::Void => out.push_str("  ret void\n"),
@@ -2186,6 +2197,7 @@ entry:
                             bits
                         }
                         LlType::Callable => {
+                            self.emit_callable_retain_for_hir_copy(element, ty, &value, out);
                             let pair_storage = self.temp();
                             writeln!(out, "  {} = call ptr @fusion_heap_alloc(i64 16)", pair_storage).unwrap();
                             writeln!(out, "  store %FusionCallable {}, ptr {}, align 8", value, pair_storage).unwrap();
@@ -2707,6 +2719,59 @@ entry:
         }
     }
 
+    /// Retain a callable only when an expression copies an existing value.
+    /// Fresh closure/function values transfer their initial ownership into the
+    /// destination and must not be incremented here.
+    fn emit_callable_retain_for_ast_copy(
+        &self,
+        expression: &Expression,
+        value: &str,
+        out: &mut String,
+    ) {
+        if self.expr_type(expression) == LlType::Callable
+            && matches!(
+                expression,
+                Expression::Identifier { .. }
+                    | Expression::Index { .. }
+                    | Expression::Property { .. }
+            )
+        {
+            writeln!(
+                out,
+                "  call void @fusion_callable_retain(%FusionCallable {})",
+                value
+            )
+            .unwrap();
+        }
+    }
+
+    /// HIR uses explicit local references rather than AST names. The same
+    /// ownership rule applies: reading a callable from an existing local,
+    /// field, or indexed container creates another owning value.
+    fn emit_callable_retain_for_hir_copy(
+        &self,
+        expression: &crate::hir::HirExpression,
+        ty: LlType,
+        value: &str,
+        out: &mut String,
+    ) {
+        if ty == LlType::Callable
+            && matches!(
+                expression,
+                crate::hir::HirExpression::Identifier { .. }
+                    | crate::hir::HirExpression::Index { .. }
+                    | crate::hir::HirExpression::Property { .. }
+            )
+        {
+            writeln!(
+                out,
+                "  call void @fusion_callable_retain(%FusionCallable {})",
+                value
+            )
+            .unwrap();
+        }
+    }
+
     fn emit_statement(&mut self, s: &Statement, out: &mut String) -> Result<(), FusionError> {
         match s {
             Statement::VariableDeclarations { declarations, .. } => {
@@ -2729,6 +2794,9 @@ entry:
                         .unwrap_or(ty);
                     let slot = format!("%local_{}_{}", sanitize_symbol(&d.name), self.next_temp);
                     writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
+                    if let Some(source) = d.value.as_ref() {
+                        self.emit_callable_retain_for_ast_copy(source, &value, out);
+                    }
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), value, slot).unwrap();
                     self.locals.insert(d.name.clone(), (ty, slot));
                     if let Some(value) = d.value.as_ref() {
@@ -2787,6 +2855,7 @@ entry:
                     .map(|x| self.llvm_type_name(x))
                     .unwrap_or_else(|| self.expr_type(value));
                 let emitted_value = self.emit_expr(value, out)?;
+                self.emit_callable_retain_for_ast_copy(value, &emitted_value, out);
                 let slot = format!("%local_{}_{}", sanitize_symbol(name), self.next_temp);
                 writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
                 writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted_value, slot).unwrap();
@@ -2824,6 +2893,9 @@ entry:
                     let (address, native_type, _) =
                         self.emit_struct_field_address(object, field_name, out)?;
                     let emitted = self.emit_expr(value, out)?;
+                    if native_type == LlType::Callable {
+                        self.emit_callable_retain_for_ast_copy(value, &emitted, out);
+                    }
                     writeln!(
                         out,
                         "  store {} {}, ptr {}",
@@ -2843,6 +2915,7 @@ entry:
                 if let Some((ty, slot)) = self.locals.get(name).cloned() {
                     // Existing variable: evaluate the new value and store it.
                     let v = self.emit_expr(value, out)?;
+                    self.emit_callable_retain_for_ast_copy(value, &v, out);
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), v, slot).unwrap();
                     if ty == LlType::Callable {
                         self.remember_callable_signature_for_local(name, value);
@@ -2870,6 +2943,7 @@ entry:
                     // New variable: Fusion treats `x = value` as an inferred declaration.
                     let ty = self.expr_type(value);
                     let v = self.emit_expr(value, out)?;
+                    self.emit_callable_retain_for_ast_copy(value, &v, out);
                     let slot = format!("%local_{}_{}", sanitize_symbol(name), self.next_temp);
 
                     writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
@@ -2911,6 +2985,7 @@ entry:
                 }
                 if let Some(v) = value {
                     let x = self.emit_expr(v, out)?;
+                    self.emit_callable_retain_for_ast_copy(v, &x, out);
                     writeln!(out, "  ret {} {}", self.current_ret.text(), x).unwrap();
                 } else {
                     writeln!(out, "  ret void").unwrap();
@@ -3539,6 +3614,14 @@ entry:
                     } else {
                         let slot = self.temp();
                         writeln!(out, "  {} = alloca {}, align 8", slot, native.text()).unwrap();
+                        if native == LlType::Callable {
+                            writeln!(
+                                out,
+                                "  call void @fusion_callable_retain(%FusionCallable {})",
+                                decoded
+                            )
+                            .unwrap();
+                        }
                         writeln!(out, "  store {} {}, ptr {}", native.text(), decoded, slot)
                             .unwrap();
                         slot
@@ -4333,6 +4416,14 @@ entry:
                     destination, environment, offset
                 )
                 .unwrap();
+                if *capture_type == LlType::Callable {
+                    writeln!(
+                        out,
+                        "  call void @fusion_callable_retain(%FusionCallable {})",
+                        value
+                    )
+                    .unwrap();
+                }
                 writeln!(
                     out,
                     "  store {} {}, ptr {}, align {}",
@@ -4415,6 +4506,7 @@ entry:
                             bits
                         }
                         LlType::Callable => {
+                            self.emit_callable_retain_for_ast_copy(element, &value, out);
                             let pair_storage = self.temp();
                             writeln!(out, "  {} = call ptr @fusion_heap_alloc(i64 16)", pair_storage).unwrap();
                             writeln!(out, "  store %FusionCallable {}, ptr {}, align 8", value, pair_storage).unwrap();
@@ -4455,6 +4547,9 @@ entry:
                     let field_type = layout.fields.get(index).map(|(_, ty)| ty.clone()).ok_or_else(|| self.unsupported("HIR field index is outside struct layout"))?;
                     let emitted = self.emit_expr(field_value, out)?;
                     let native = self.native_type_for_fusion_type(&field_type);
+                    if native == LlType::Callable {
+                        self.emit_callable_retain_for_ast_copy(field_value, &emitted, out);
+                    }
                     let address = self.temp();
                     writeln!(out, "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}", address, llvm_name, value_ptr, index).unwrap();
                     writeln!(out, "  store {} {}, ptr {}", native.text(), emitted, address).unwrap();
@@ -4482,6 +4577,9 @@ entry:
                     for (index, (argument, payload_type)) in arguments.iter().zip(payload_types.iter()).enumerate() {
                         let emitted = self.emit_expr(argument, out)?;
                         let native = self.native_type_for_fusion_type(payload_type);
+                        if native == LlType::Callable {
+                            self.emit_callable_retain_for_ast_copy(argument, &emitted, out);
+                        }
                         let address = self.temp();
                         writeln!(out, "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}", address, payload_name, ptr, index).unwrap();
                         writeln!(out, "  store {} {}, ptr {}", native.text(), emitted, address).unwrap();
@@ -5263,6 +5361,151 @@ mod hir_layout_tests {
     }
 
     #[test]
+    fn callable_local_copies_emit_retain_but_fresh_values_are_transferred() {
+        let signature = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(crate::hir::HirType::Num),
+        };
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        backend
+            .callable_signatures_by_local
+            .insert("callback".into(), signature);
+        let copy = Expression::Identifier {
+            name: "callback".into(),
+            span: crate::span::Span::new(1, 9),
+        };
+        let mut output = String::new();
+        backend.emit_callable_retain_for_ast_copy(&copy, "%loaded", &mut output);
+        assert!(output.contains(
+            "call void @fusion_callable_retain(%FusionCallable %loaded)"
+        ));
+
+        let fresh = Expression::Closure {
+            name: "__lambda_fresh".into(),
+            captures: vec![],
+            span: crate::span::Span::new(10, 30),
+        };
+        let mut fresh_output = String::new();
+        backend.emit_callable_retain_for_ast_copy(&fresh, "%fresh", &mut fresh_output);
+        assert!(!fresh_output.contains("fusion_callable_retain"));
+    }
+
+    #[test]
+    fn callable_reassignment_and_return_emit_retain_for_copied_values() {
+        let signature = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(crate::hir::HirType::Num),
+        };
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert(
+            "source".into(),
+            (LlType::Callable, "%source.slot".into()),
+        );
+        backend.locals.insert(
+            "destination".into(),
+            (LlType::Callable, "%destination.slot".into()),
+        );
+        backend.callable_signatures_by_local.insert("source".into(), signature.clone());
+        backend.callable_signatures_by_local.insert("destination".into(), signature);
+        let source = Expression::Identifier {
+            name: "source".into(),
+            span: crate::span::Span::new(1, 7),
+        };
+        let assignment = Statement::Assignment {
+            target: Expression::Identifier {
+                name: "destination".into(),
+                span: crate::span::Span::new(10, 21),
+            },
+            value: source.clone(),
+            span: crate::span::Span::new(10, 28),
+        };
+        let mut assignment_ir = String::new();
+        backend
+            .emit_statement(&assignment, &mut assignment_ir)
+            .expect("callable reassignment should lower");
+        assert!(assignment_ir.contains("call void @fusion_callable_retain(%FusionCallable"));
+        assert!(assignment_ir.contains("store %FusionCallable"));
+
+        backend.current_ret = LlType::Callable;
+        let return_statement = Statement::Return {
+            value: Some(source),
+            span: crate::span::Span::new(30, 40),
+        };
+        let mut return_ir = String::new();
+        backend
+            .emit_statement(&return_statement, &mut return_ir)
+            .expect("callable return should lower");
+        assert!(return_ir.contains("call void @fusion_callable_retain(%FusionCallable"));
+        assert!(return_ir.contains("ret %FusionCallable"));
+    }
+
+    #[test]
+    fn callable_container_storage_and_nested_closure_capture_emit_retain() {
+        let signature = crate::hir::HirType::Function {
+            parameters: vec![crate::hir::HirType::Num],
+            return_type: Box::new(crate::hir::HirType::Num),
+        };
+        let mut backend = LLVMBackend::new();
+        backend.locals.insert(
+            "callback".into(),
+            (LlType::Callable, "%callback.slot".into()),
+        );
+        backend.callable_signatures_by_local.insert("callback".into(), signature);
+        let copied_callback = Expression::Identifier {
+            name: "callback".into(),
+            span: crate::span::Span::new(1, 9),
+        };
+        let tuple = Expression::Tuple {
+            elements: vec![copied_callback],
+            span: crate::span::Span::new(0, 12),
+        };
+        let mut tuple_ir = String::new();
+        backend
+            .emit_expr(&tuple, &mut tuple_ir)
+            .expect("tuple storage should lower");
+        assert!(tuple_ir.contains("call void @fusion_callable_retain(%FusionCallable"));
+
+        let lifted = crate::module_system::mangle_function("crate", "__lambda_nested");
+        backend.functions.insert(
+            lifted,
+            FunctionSig { params: vec![LlType::I64, LlType::Callable], ret: LlType::I64 },
+        );
+        let nested = Expression::Closure {
+            name: "__lambda_nested".into(),
+            captures: vec!["callback".into()],
+            span: crate::span::Span::new(20, 50),
+        };
+        let mut closure_ir = String::new();
+        backend
+            .emit_expr(&nested, &mut closure_ir)
+            .expect("nested closure capture should lower");
+        assert!(closure_ir.contains("call void @fusion_callable_retain(%FusionCallable"));
+    }
+
+    #[test]
+    fn hir_callable_local_copies_emit_retain() {
+        let expression = crate::hir::HirExpression::Identifier {
+            name: "callback".into(),
+            span: Some(crate::span::Span::new(1, 9)),
+        };
+        let backend = LLVMBackend::new();
+        let mut output = String::new();
+        backend.emit_callable_retain_for_hir_copy(
+            &expression,
+            LlType::Callable,
+            "%loaded",
+            &mut output,
+        );
+        assert!(output.contains(
+            "call void @fusion_callable_retain(%FusionCallable %loaded)"
+        ));
+    }
+
+    #[test]
     fn closure_environments_use_program_arena_and_are_reclaimed_at_exit() {
         let source = "main:\n    print(42)\n";
         let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
@@ -5388,6 +5631,7 @@ mod hir_layout_tests {
         assert!(body.contains("call ptr @fusion_closure_env_alloc(i64 32)"));
         assert!(body.contains("load i1, ptr %flag.slot"));
         assert!(body.contains("load %FusionCallable, ptr %callback.slot"));
+        assert!(body.contains("call void @fusion_callable_retain(%FusionCallable %t"));
         assert!(body.contains("load ptr, ptr %tuple.slot"));
         assert!(body.contains("store %FusionCallable"));
         assert!(body.contains("store ptr"));
