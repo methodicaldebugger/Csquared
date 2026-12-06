@@ -83,6 +83,9 @@ fn execute_task(program: Arc<Program>, name: &str, args: Vec<Data>) -> TaskOutco
     if catch_unwind(AssertUnwindSafe(|| interp.register_declarations(&program))).is_err() {
         return Err("could not initialise task interpreter".to_string());
     }
+    if catch_unwind(AssertUnwindSafe(|| interp.initialize_task_constants(&program))).is_err() {
+        return Err("could not initialise module-level constants for the task".to_string());
+    }
     run_function(&mut interp, name, args)
 }
 
@@ -322,6 +325,10 @@ pub fn parallel_map(
             interp.attach_program(program.clone());
             if catch_unwind(AssertUnwindSafe(|| interp.register_declarations(&program))).is_err() {
                 done.complete(Err("could not initialise task interpreter".to_string()));
+                return;
+            }
+            if catch_unwind(AssertUnwindSafe(|| interp.initialize_task_constants(&program))).is_err() {
+                done.complete(Err("could not initialise module-level constants for the task".to_string()));
                 return;
             }
             let mut results = Vec::with_capacity(chunk.len());

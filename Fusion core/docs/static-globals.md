@@ -30,18 +30,22 @@ field, so name resolution, module mangling and `pub` export work unchanged.
 * `x += e`, `-=`, `*=`, `/=` are desugared by the parser to `x = x op e` (the target is
   evaluated twice).
 
+## Tasks
+
+`task_spawn`, `spawn`, `pool_spawn` and `parallel_map` run functions in a fresh interpreter. These
+interpreters now evaluate the immutable module-level declarations (`const`, `static`) in source
+order before the task function runs, so tasks can read them. Output printed by an initializer is
+discarded. `static mut` is deliberately **not** shared: a task that reads or assigns one fails with
+a clear "not available here" error instead of an unknown-variable error or a silently created
+local. Shared mutable state across tasks needs an explicit synchronised cell (not implemented).
+
 ## Not implemented yet (known gaps)
 
-1. **Tasks do not see module-level values.** `task_spawn`/`spawn`/`pool_spawn` start a fresh
-   interpreter that registers declarations but never runs module-level statements, so a
-   spawned function cannot read any `const`/`static`/`static mut`. A plain assignment to an
-   unknown name inside a task silently creates a local. A concurrency policy is needed before
-   this is safe: either reject `static mut` reachable from async/task functions, or put
-   `static mut` behind a lock/atomic cell shared by all interpreters.
+1. **Shared mutable state across tasks** (see above).
 2. **`const` is not checked for compile-time evaluability**, and `static` initialisers may be
    arbitrary expressions in the interpreter.
 3. **Writes from another module** through the qualified path (`config.request_count = 0`) are
    currently allowed. The ownership rule "only the declaring module writes" is not enforced.
 4. **Native backend**: `static mut` is rejected with a diagnostic when read or assigned.
    Lowering needs a mutable LLVM `global`, load/store emission and a thread-safety decision.
-5. No compiler was available when this was written; nothing here has been built or run.
+5. `fusion doc` does not list `static` declarations.

@@ -25,7 +25,7 @@ An interpreter can evaluate the AST directly, evaluate HIR, or execute bytecode
 */
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, Write};
@@ -85,6 +85,10 @@ pub struct Interpreter {
     output: Vec<String>,
     program: Option<std::sync::Arc<Program>>,
     concurrent_async: bool,
+    /// Names of `static mut` declarations in the registered program. They are initialised only
+    /// by the main interpreter, so a task (which runs in an isolated interpreter) that touches
+    /// one gets a clear error instead of an "unknown variable" or a silently created local.
+    static_mut_names: HashSet<String>,
 }
 
 /// Stack reserved for a thread that runs the interpreter. The interpreter is a recursive tree
@@ -178,6 +182,7 @@ impl Interpreter {
             environment: Environment::new(),
             functions: HashMap::new(),
             closure_captures: HashMap::new(),
+            static_mut_names: HashSet::new(),
             next_closure_id: 0,
             structs: HashMap::new(),
             structs_by_id: HashMap::new(),
@@ -1659,12 +1664,47 @@ impl Interpreter {
     }
 
     /// Registers structs, enums, functions and impl methods without running any statements.
+    /// Evaluates the immutable module-level declarations (`const` and `static`) in source order.
+    /// Tasks run in a fresh interpreter that never executes module-level statements, so without
+    /// this a task function could not read any module-level constant. `static mut` is left
+    /// uninitialised on purpose: mutable module storage is not shared across tasks. Output
+    /// printed by an initializer is discarded so a task does not repeat it.
+    pub fn initialize_task_constants(&mut self, program: &Program) {
+        for statement in &program.statements {
+            if let Statement::ConstDeclaration { storage, .. } = statement {
+                if *storage != StorageClass::StaticMut {
+                    let _ = self.execute_statement(statement);
+                }
+            }
+        }
+        self.output.clear();
+    }
+
+    fn static_mut_unavailable(name: &str) -> String {
+        format!(
+            "`static mut` '{}' is not available here: tasks run in isolated interpreters and cannot access mutable module-level storage (or it was used before its declaration ran)",
+            name
+        )
+    }
+
     pub fn register_declarations(&mut self, program: &Program) {
         self.type_definition_ids = crate::module_system::backend_type_definition_ids(program);
         self.method_definition_ids = crate::module_system::backend_method_definition_ids(program);
         self.trait_definition_ids = crate::module_system::backend_trait_definition_ids(program);
         self.constant_definition_ids =
             crate::module_system::backend_constant_definition_ids(program);
+        self.static_mut_names = program
+            .statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::ConstDeclaration {
+                    name,
+                    storage: StorageClass::StaticMut,
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
         self.struct_field_definition_ids.clear();
         self.enum_variant_definition_ids.clear();
         self.structs_by_id.clear();
@@ -1992,6 +2032,8 @@ impl Interpreter {
                             if let Err(error) = self.environment.assign(name, result) {
                                 panic!("{}", error);
                             }
+                        } else if self.static_mut_names.contains(name) {
+                            panic!("{}", Self::static_mut_unavailable(name));
                         } else {
                             // Preserve the existing language behavior:
                             // assigning an unknown name creates a variable.
@@ -2659,6 +2701,9 @@ impl Interpreter {
                 None => match self.resolve_function_value(name) {
                     Some(symbol) => Value::Function(symbol),
                     None if crate::stdlib_ext::is_builtin(name) => Value::Builtin(name.clone()),
+                    None if self.static_mut_names.contains(name) => {
+                        panic!("{}", Self::static_mut_unavailable(name))
+                    }
                     None => panic!("Runtime error: unknown variable '{}'", name),
                 },
             },

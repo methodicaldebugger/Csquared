@@ -144,3 +144,42 @@ fn immutable_static_may_be_imported_by_bare_name() {
     interpreter.execute(&program);
     assert_eq!(interpreter.output().to_vec(), vec!["7"]);
 }
+
+#[test]
+fn tasks_can_read_const_and_static() {
+    let output = run_single_file(
+        "const FACTOR = 3\nstatic OFFSET = 4\n\
+         fn scale(x: num) -> num:\n    return x * FACTOR + OFFSET\n\
+         main:\n    print(task_join(task_spawn(\"scale\", [2])))\n",
+    );
+    assert_eq!(output, vec!["10"]);
+}
+
+#[test]
+fn tasks_get_a_clear_error_for_static_mut() {
+    let program = fusion::compile_source(
+        "static mut hits = 0\nfn bump() -> num:\n    hits += 1\n    return hits\n\
+         main:\n    print(task_join(task_spawn(\"bump\", [])))\n",
+    )
+    .expect("program should compile");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut interpreter = fusion::interpreter::Interpreter::new();
+        interpreter.execute(&program);
+    }));
+    let payload = result.expect_err("a task must not access static mut");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(message.contains("static mut"), "unexpected panic: {message}");
+}
+
+#[test]
+fn main_interpreter_still_reads_and_writes_static_mut() {
+    let output = run_single_file(
+        "static mut total = 10\nfn add(n: num):\n    total += n\n\
+         main:\n    add(5)\n    add(7)\n    print(total)\n",
+    );
+    assert_eq!(output, vec!["22"]);
+}
