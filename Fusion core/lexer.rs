@@ -98,6 +98,11 @@ pub enum Token {
     At,
     /// `?`: error propagation, `value = parse(text)?`.
     Question,
+    /// Compound assignment operators: `+=`, `-=`, `*=`, `/=`.
+    PlusEqual,
+    MinusEqual,
+    StarEqual,
+    SlashEqual,
     LeftParen,
     RightParen,
     LeftBracket,
@@ -771,13 +776,22 @@ impl Lexer {
                 }
                 '+' => {
                     self.advance();
-                    return Ok(Spanned::new(Token::Plus, start, self.position));
+                    let token = if self.peek() == Some('=') {
+                        self.advance();
+                        Token::PlusEqual
+                    } else {
+                        Token::Plus
+                    };
+                    return Ok(Spanned::new(token, start, self.position));
                 }
                 '-' => {
                     self.advance();
                     let token = if self.peek() == Some('>') {
                         self.advance();
                         Token::Arrow
+                    } else if self.peek() == Some('=') {
+                        self.advance();
+                        Token::MinusEqual
                     } else {
                         Token::Minus
                     };
@@ -785,11 +799,23 @@ impl Lexer {
                 }
                 '*' => {
                     self.advance();
-                    return Ok(Spanned::new(Token::Star, start, self.position));
+                    let token = if self.peek() == Some('=') {
+                        self.advance();
+                        Token::StarEqual
+                    } else {
+                        Token::Star
+                    };
+                    return Ok(Spanned::new(token, start, self.position));
                 }
                 '/' => {
                     self.advance();
-                    return Ok(Spanned::new(Token::Slash, start, self.position));
+                    let token = if self.peek() == Some('=') {
+                        self.advance();
+                        Token::SlashEqual
+                    } else {
+                        Token::Slash
+                    };
+                    return Ok(Spanned::new(token, start, self.position));
                 }
                 '=' => {
                     self.advance();

@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn run_single_file(source: &str) -> Vec<String> {
     let program = fusion::compile_source(source).expect("program should compile");
@@ -15,10 +15,11 @@ fn run_single_file(source: &str) -> Vec<String> {
 /// Same program through the project pipeline (module system and HIR passes), which is what
 /// `fusion run` uses.
 fn run_as_project(source: &str) -> Vec<String> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    // Windows system-clock resolution can be coarse enough for parallel tests
+    // to receive the same timestamp. A process-local atomic nonce guarantees
+    // distinct project roots even when tests start in the same clock tick.
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "fusion-generic-test-{}-{nonce}",
         std::process::id()

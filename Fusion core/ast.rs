@@ -208,6 +208,34 @@ pub enum PatternKind {
     },
 }
 
+/// How a module-level declaration is stored.
+///
+/// * `Const`: compile-time constant, immutable.
+/// * `Static`: module-level storage, initialised once, immutable afterwards.
+/// * `StaticMut`: module-level storage that may be assigned after initialisation. Other
+///   modules reach it only through the qualified module path (`config.request_count`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageClass {
+    Const,
+    Static,
+    StaticMut,
+}
+
+impl StorageClass {
+    pub fn is_mutable(self) -> bool {
+        matches!(self, StorageClass::StaticMut)
+    }
+
+    /// The source spelling, used in diagnostics.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            StorageClass::Const => "const",
+            StorageClass::Static => "static",
+            StorageClass::StaticMut => "static mut",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Statement {
     VariableDeclarations {
@@ -215,11 +243,15 @@ pub enum Statement {
         span: Span,
     },
 
+    /// A module-level `const`, `static` or `static mut` declaration. The three share one node
+    /// because they share name resolution, module mangling and export rules; `storage` carries
+    /// the only difference (see `StorageClass`).
     ConstDeclaration {
         name: String,
         name_span: Span,
         declared_type: Option<TypeAnnotation>,
         value: Expression,
+        storage: StorageClass,
         span: Span,
     },
 

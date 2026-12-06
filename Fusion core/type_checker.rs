@@ -3476,6 +3476,7 @@ impl TypeChecker {
                 name,
                 declared_type,
                 value,
+                storage,
                 span,
                 ..
             } => {
@@ -3500,7 +3501,7 @@ impl TypeChecker {
                     None => value_type,
                 };
 
-                self.declare_variable(name.clone(), final_type, false, *span)
+                self.declare_variable(name.clone(), final_type, storage.is_mutable(), *span)
             }
 
             Statement::Assignment {

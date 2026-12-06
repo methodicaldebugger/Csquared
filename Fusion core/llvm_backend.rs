@@ -117,6 +117,8 @@ pub struct LLVMBackend {
     /// Module constants lowered to package-owned LLVM globals.
     global_constants: HashMap<String, (LlType, String)>,
     unsupported_global_constants: HashSet<String>,
+    /// `static mut` declarations; the native backend does not lower mutable globals yet.
+    static_mut_globals: HashSet<String>,
     struct_field_definition_ids: HashMap<(String, String), crate::hir::HirDefinitionId>,
     enum_variant_definition_ids: HashMap<(String, String), crate::hir::HirDefinitionId>,
     tuple_types: HashMap<String, Vec<Type>>,
@@ -124,6 +126,10 @@ pub struct LLVMBackend {
     next_temp: u32,
     next_block: u32,
     next_tuple_drop: u64,
+    /// Nominal-aggregate HIR locals of the body being emitted directly. Array and
+    /// tuple literals consult this to decide which `Identifier` elements hold a
+    /// refcounted aggregate that the container must retain and later release.
+    hir_aggregate_locals: HashSet<crate::hir::HirLocalId>,
     locals: HashMap<String, (LlType, String)>,
     /// Nominal HIR identities carried by local pointer values.
     nominal_types_by_local: HashMap<String, crate::hir::HirDefinitionId>,
@@ -170,6 +176,7 @@ impl LLVMBackend {
             constant_definition_ids: HashMap::new(),
             global_constants: HashMap::new(),
             unsupported_global_constants: HashSet::new(),
+            static_mut_globals: HashSet::new(),
             struct_field_definition_ids: HashMap::new(),
             enum_variant_definition_ids: HashMap::new(),
             tuple_types: HashMap::new(),
@@ -177,6 +184,7 @@ impl LLVMBackend {
             next_temp: 0,
             next_block: 0,
             next_tuple_drop: 0,
+            hir_aggregate_locals: HashSet::new(),
             locals: HashMap::new(),
             nominal_types_by_local: HashMap::new(),
             loop_targets: Vec::new(),
@@ -482,6 +490,15 @@ impl LLVMBackend {
         llvm_type_name: &str,
         out: &mut String,
     ) -> String {
+        self.emit_heap_allocation_for_named_type_with_destructor(llvm_type_name, "null", out)
+    }
+
+    fn emit_heap_allocation_for_named_type_with_destructor(
+        &mut self,
+        llvm_type_name: &str,
+        destructor: &str,
+        out: &mut String,
+    ) -> String {
         let end = self.temp();
         writeln!(
             out,
@@ -494,11 +511,182 @@ impl LLVMBackend {
         let pointer = self.temp();
         writeln!(
             out,
-            "  {} = call ptr @fusion_heap_alloc(i64 {})",
-            pointer, size
+            "  {} = call ptr @fusion_aggregate_alloc(i64 {}, ptr {})",
+            pointer, size, destructor
         )
         .unwrap();
         pointer
+    }
+
+    fn aggregate_destructor_symbol(identity: &crate::hir::HirDefinitionId) -> String {
+        let prefix = match identity.kind {
+            crate::hir::HirDefinitionKind::Enum => "fusion_drop_enum",
+            _ => "fusion_drop_struct",
+        };
+        format!(
+            "{}{}",
+            prefix,
+            sanitize_symbol(&format!("{}_{}", identity.module, identity.name))
+        )
+    }
+
+    fn emit_aggregate_retain_for_ast_copy(
+        &self,
+        expression: &Expression,
+        field_type: &Type,
+        value: &str,
+        out: &mut String,
+    ) {
+        let is_nominal_aggregate = self.nominal_identity_for_field_type(field_type).is_some();
+        if is_nominal_aggregate
+            && matches!(
+                expression,
+                Expression::Identifier { .. }
+                    | Expression::Index { .. }
+                    | Expression::Property { .. }
+            )
+        {
+            writeln!(out, "  call void @fusion_aggregate_retain(ptr {})", value).unwrap();
+        }
+    }
+
+    fn nominal_identity_for_field_type(&self, ty: &Type) -> Option<crate::hir::HirDefinitionId> {
+        match ty {
+            Type::Struct(name) | Type::Enum(name) => self
+                .type_definition_ids
+                .get(name)
+                .cloned()
+                .or_else(|| {
+                    let mut matches = self
+                        .type_definition_ids
+                        .values()
+                        .filter(|identity| identity.name == name.as_str());
+                    let first = matches.next()?.clone();
+                    if matches.next().is_none() { Some(first) } else { None }
+                }),
+            Type::Applied(base, _) => self.nominal_identity_for_field_type(base),
+            _ => None,
+        }
+    }
+
+    fn emit_struct_destructor_definitions(&mut self) {
+        let mut structs: Vec<_> = self
+            .struct_layouts_by_id
+            .iter()
+            .map(|(identity, layout)| (identity.clone(), layout.clone()))
+            .collect();
+        structs.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+        for (identity, layout) in structs {
+            let Some(llvm_name) = self.llvm_type_names_by_id.get(&identity).cloned() else {
+                continue;
+            };
+            let symbol = Self::aggregate_destructor_symbol(&identity);
+            let mut definition = String::new();
+            writeln!(definition, "define void @{}(ptr %aggregate) {{", symbol).unwrap();
+            writeln!(definition, "entry:").unwrap();
+            for (index, (_, field_type)) in layout.fields.iter().enumerate() {
+                let drop_callable = self.native_type_for_fusion_type(field_type) == LlType::Callable;
+                let drop_aggregate = !drop_callable
+                    && self.nominal_identity_for_field_type(field_type).is_some();
+                if !drop_callable && !drop_aggregate { continue; }
+                let address = format!("%field_addr_{}", index);
+                let value = format!("%field_value_{}", index);
+                writeln!(
+                    definition,
+                    "  {} = getelementptr inbounds {}, ptr %aggregate, i32 0, i32 {}",
+                    address, llvm_name, index
+                ).unwrap();
+                if drop_callable {
+                    writeln!(definition, "  {} = load %FusionCallable, ptr {}, align 8", value, address).unwrap();
+                    writeln!(definition, "  call void @fusion_callable_release(%FusionCallable {})", value).unwrap();
+                } else {
+                    writeln!(definition, "  {} = load ptr, ptr {}, align 8", value, address).unwrap();
+                    writeln!(definition, "  call void @fusion_aggregate_release(ptr {})", value).unwrap();
+                }
+            }
+            writeln!(definition, "  ret void").unwrap();
+            writeln!(definition, "}}\n").unwrap();
+            self.module.push_str(&definition);
+        }
+
+        // Enum payload records are separately allocated arena objects. The enum
+        // itself owns the active payload; its destructor dispatches by tag and
+        // releases only the fields belonging to that active variant.
+        let mut enums: Vec<_> = self
+            .type_definition_ids
+            .values()
+            .filter(|identity| identity.kind == crate::hir::HirDefinitionKind::Enum)
+            .cloned()
+            .collect();
+        enums.sort();
+        enums.dedup();
+        for identity in enums {
+            let Some(enum_llvm_name) = self.llvm_type_names_by_id.get(&identity).cloned() else {
+                continue;
+            };
+            let mut expected_scope = identity.scope.clone();
+            expected_scope.push(identity.name.clone());
+            let mut variants: Vec<_> = self.enum_variant_definition_ids.values()
+                .filter(|variant| variant.module == identity.module && variant.scope == expected_scope)
+                .cloned()
+                .collect();
+            variants.sort();
+            variants.dedup();
+            if variants.is_empty() { continue; }
+
+            let symbol = Self::aggregate_destructor_symbol(&identity);
+            let mut definition = String::new();
+            writeln!(definition, "define void @{}(ptr %aggregate) {{", symbol).unwrap();
+            writeln!(definition, "entry:").unwrap();
+            writeln!(definition, "  %tag_addr = getelementptr inbounds {}, ptr %aggregate, i32 0, i32 0", enum_llvm_name).unwrap();
+            writeln!(definition, "  %tag = load i32, ptr %tag_addr, align 4").unwrap();
+            let cases: Vec<_> = variants.iter().filter_map(|variant| {
+                self.enum_variant_discriminants_by_id.get(variant).map(|tag| (variant.clone(), *tag))
+            }).collect();
+            if cases.is_empty() {
+                writeln!(definition, "  ret void\n}}\n").unwrap();
+                self.module.push_str(&definition);
+                continue;
+            }
+            writeln!(definition, "  switch i32 %tag, label %done [").unwrap();
+            for (_variant, tag) in &cases {
+                let label = format!("variant_{}", tag);
+                writeln!(definition, "    i32 {}, label %{}", tag, label).unwrap();
+            }
+            writeln!(definition, "  ]").unwrap();
+
+            for (variant, tag) in cases {
+                let payload_types = self.enum_payloads_by_id.get(&variant).cloned().unwrap_or_default();
+                let label = format!("variant_{}", tag);
+                writeln!(definition, "{}:", label).unwrap();
+                let payload_layout = self.enum_variant_layout_names_by_id.get(&variant).cloned();
+                if !payload_types.is_empty() {
+                    if let Some(payload_layout) = payload_layout {
+                        writeln!(definition, "  %payload_addr_{} = getelementptr inbounds {}, ptr %aggregate, i32 0, i32 1", tag, enum_llvm_name).unwrap();
+                        writeln!(definition, "  %payload_{} = load ptr, ptr %payload_addr_{}, align 8", tag, tag).unwrap();
+                        for (index, field_type) in payload_types.iter().enumerate() {
+                            let drop_callable = self.native_type_for_fusion_type(field_type) == LlType::Callable;
+                            let drop_aggregate = !drop_callable && self.nominal_identity_for_field_type(field_type).is_some();
+                            if !drop_callable && !drop_aggregate { continue; }
+                            writeln!(definition, "  %payload_field_addr_{}_{} = getelementptr inbounds {}, ptr %payload_{}, i32 0, i32 {}", tag, index, payload_layout, tag, index).unwrap();
+                            if drop_callable {
+                                writeln!(definition, "  %payload_callable_{}_{} = load %FusionCallable, ptr %payload_field_addr_{}_{}, align 8", tag, index, tag, index).unwrap();
+                                writeln!(definition, "  call void @fusion_callable_release(%FusionCallable %payload_callable_{}_{})", tag, index).unwrap();
+                            } else {
+                                writeln!(definition, "  %payload_aggregate_{}_{} = load ptr, ptr %payload_field_addr_{}_{}, align 8", tag, index, tag, index).unwrap();
+                                writeln!(definition, "  call void @fusion_aggregate_release(ptr %payload_aggregate_{}_{})", tag, index).unwrap();
+                            }
+                        }
+                    }
+                }
+                writeln!(definition, "  br label %done").unwrap();
+            }
+            writeln!(definition, "done:").unwrap();
+            writeln!(definition, "  ret void").unwrap();
+            writeln!(definition, "}}\n").unwrap();
+            self.module.push_str(&definition);
+        }
     }
 
     /// Resolve a lowered owner/field pair through its field HIR identity.
@@ -775,6 +963,55 @@ entry:
   ret void
 }
 
+; Nominal aggregate header immediately precedes the user-visible payload:
+;   [i64 atomic reference count][ptr destructor][aggregate payload]
+; The arena remains the physical owner until program exit. Reaching zero
+; invokes the type-specific destructor exactly once; arena cleanup reclaims
+; the backing allocation later.
+define ptr @fusion_aggregate_alloc(i64 %bytes, ptr %destructor) {
+entry:
+  %allocation_bytes = add i64 %bytes, 16
+  %header = call ptr @fusion_heap_alloc(i64 %allocation_bytes)
+  store atomic i64 1, ptr %header release, align 8
+  %destructor_slot = getelementptr inbounds i8, ptr %header, i64 8
+  store ptr %destructor, ptr %destructor_slot, align 8
+  %payload = getelementptr inbounds i8, ptr %header, i64 16
+  ret ptr %payload
+}
+
+define void @fusion_aggregate_retain(ptr %aggregate) {
+entry:
+  %is_null = icmp eq ptr %aggregate, null
+  br i1 %is_null, label %exit, label %retain
+retain:
+  %header = getelementptr inbounds i8, ptr %aggregate, i64 -16
+  %previous = atomicrmw add ptr %header, i64 1 acq_rel
+  br label %exit
+exit:
+  ret void
+}
+
+define void @fusion_aggregate_release(ptr %aggregate) {
+entry:
+  %is_null = icmp eq ptr %aggregate, null
+  br i1 %is_null, label %exit, label %release
+release:
+  %header = getelementptr inbounds i8, ptr %aggregate, i64 -16
+  %previous = atomicrmw sub ptr %header, i64 1 acq_rel
+  %last_reference = icmp eq i64 %previous, 1
+  br i1 %last_reference, label %destroy, label %exit
+destroy:
+  %destructor_slot = getelementptr inbounds i8, ptr %aggregate, i64 -8
+  %destructor = load ptr, ptr %destructor_slot, align 8
+  %has_destructor = icmp ne ptr %destructor, null
+  br i1 %has_destructor, label %run_destructor, label %exit
+run_destructor:
+  call void %destructor(ptr %aggregate)
+  br label %exit
+exit:
+  ret void
+}
+
 define void @fusion_heap_cleanup() {
 entry:
   br label %loop
@@ -881,16 +1118,22 @@ entry:
             crate::module_system::backend_constant_definition_ids(program);
         self.global_constants.clear();
         self.unsupported_global_constants.clear();
+        self.static_mut_globals.clear();
         for statement in &program.statements {
             let Statement::ConstDeclaration {
                 name,
                 declared_type,
                 value,
+                storage,
                 ..
             } = statement
             else {
                 continue;
             };
+            if *storage == crate::ast::StorageClass::StaticMut {
+                self.static_mut_globals.insert(name.clone());
+                continue;
+            }
             let Some(identity) = self.constant_definition_ids.get(name).cloned() else {
                 continue;
             };
@@ -1556,6 +1799,7 @@ entry:
             ));
         }
         self.module.push_str("\n");
+        self.emit_struct_destructor_definitions();
     }
 
     fn reset_function_state(&mut self, ret: LlType) {
@@ -1637,6 +1881,8 @@ entry:
         return_type: &crate::hir::HirType,
     ) -> Result<String, FusionError> {
         use crate::hir::{HirStatement as S, HirTerminator as T};
+        let return_is_nominal_aggregate =
+            matches!(return_type, crate::hir::HirType::Nominal(_));
         let return_type = hir_scalar_llvm_type(return_type)
             .ok_or_else(|| self.unsupported("unsupported HIR function return type"))?;
         let parameter_types: Vec<LlType> = parameter_types
@@ -1652,6 +1898,7 @@ entry:
         // borrowed values; declarations/copies become owned after their retain
         // (or fresh-value transfer) is stored.
         let mut callable_ownership: HashMap<crate::hir::HirLocalId, String> = HashMap::new();
+        let mut aggregate_ownership: HashMap<crate::hir::HirLocalId, String> = HashMap::new();
         let mut loop_steps: HashMap<u32, String> = HashMap::new();
         // The HIR CFG represents foreach binding as a local plus an explicit
         // loop terminator. Materialize the current element on entry to its body.
@@ -1683,6 +1930,11 @@ entry:
                 writeln!(out, "  {} = alloca i1, align 1", ownership_slot).unwrap();
                 writeln!(out, "  store i1 false, ptr {}", ownership_slot).unwrap();
                 callable_ownership.insert(local.id, ownership_slot);
+            } else if matches!(&local.ty, crate::hir::HirType::Nominal(_)) {
+                let ownership_slot = format!("%hir_aggregate_owned_{}", local.id.0);
+                writeln!(out, "  {} = alloca i1, align 1", ownership_slot).unwrap();
+                writeln!(out, "  store i1 false, ptr {}", ownership_slot).unwrap();
+                aggregate_ownership.insert(local.id, ownership_slot);
             }
             slots.insert(local.id, (ty, slot));
         }
@@ -1696,6 +1948,21 @@ entry:
                     body,
                     &block.successors(),
                     &callable_local_ids,
+                );
+                (block.id, live_after)
+            })
+            .collect();
+        let aggregate_local_ids: HashSet<crate::hir::HirLocalId> =
+            aggregate_ownership.keys().copied().collect();
+        self.hir_aggregate_locals = aggregate_local_ids.clone();
+        let aggregate_live_after_by_block: HashMap<u32, HashSet<crate::hir::HirLocalId>> = body
+            .blocks
+            .iter()
+            .map(|block| {
+                let live_after = Self::hir_callable_references_reachable_from(
+                    body,
+                    &block.successors(),
+                    &aggregate_local_ids,
                 );
                 (block.id, live_after)
             })
@@ -1784,6 +2051,14 @@ entry:
                     } else {
                         writeln!(out, "  store %FusionCallable {}, ptr {}", decoded, local_slot).unwrap();
                     }
+                } else if let Some(ownership_slot) = aggregate_ownership.get(&local).cloned() {
+                    // The array owns its element. The loop variable takes its own
+                    // reference so it can be reassigned or released independently,
+                    // and rebinding on the next iteration drops the previous one.
+                    writeln!(out, "  call void @fusion_aggregate_retain(ptr {})", decoded).unwrap();
+                    self.emit_hir_aggregate_release_if_owned(&local_slot, &ownership_slot, &mut out);
+                    writeln!(out, "  store ptr {}, ptr {}", decoded, local_slot).unwrap();
+                    writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
                 } else {
                     writeln!(out, "  store {} {}, ptr {}", element_ty.text(), decoded, local_slot).unwrap();
                 }
@@ -1819,6 +2094,12 @@ entry:
                             } else {
                                 writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
                             }
+                        } else if let Some(ownership_slot) = aggregate_ownership.get(&local.id).cloned() {
+                            if Self::hir_expression_is_aggregate_copy(value) {
+                                writeln!(out, "  call void @fusion_aggregate_retain(ptr {})", emitted).unwrap();
+                            }
+                            writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                            writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
                         } else {
                             writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
                         }
@@ -1850,6 +2131,13 @@ entry:
                             } else {
                                 writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
                             }
+                        } else if let Some(ownership_slot) = aggregate_ownership.get(&reference.local).cloned() {
+                            if Self::hir_expression_is_aggregate_copy(value) {
+                                writeln!(out, "  call void @fusion_aggregate_retain(ptr {})", emitted).unwrap();
+                            }
+                            self.emit_hir_aggregate_release_if_owned(&slot, &ownership_slot, &mut out);
+                            writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
+                            writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
                         } else {
                             writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted, slot).unwrap();
                         }
@@ -1902,6 +2190,34 @@ entry:
                         }
                     }
                 }
+                if let Some(live_after) = aggregate_live_after_by_block.get(&block.id) {
+                    let mut live_through_terminator = live_after.clone();
+                    for reference in &block.terminator_local_references {
+                        if aggregate_local_ids.contains(&reference.local) {
+                            live_through_terminator.insert(reference.local);
+                        }
+                    }
+                    if let T::Match { arms, .. } = &block.terminator {
+                        for arm in arms {
+                            for reference in &arm.guard_local_references {
+                                if aggregate_local_ids.contains(&reference.local) {
+                                    live_through_terminator.insert(reference.local);
+                                }
+                            }
+                        }
+                    }
+                    for local in &body.locals {
+                        if aggregate_local_ids.contains(&local.id)
+                            && !live_through_terminator.contains(&local.id)
+                        {
+                            if let (Some((_, slot)), Some(ownership_slot)) =
+                                (slots.get(&local.id), aggregate_ownership.get(&local.id))
+                            {
+                                self.emit_hir_aggregate_release_if_owned(slot, ownership_slot, &mut out);
+                            }
+                        }
+                    }
+                }
             }
             match &block.terminator {
                 T::Goto(target) => {
@@ -1941,11 +2257,16 @@ entry:
                         &mut out,
                     )?;
                     self.emit_callable_retain_for_hir_copy(value, return_type, &emitted, &mut out);
+                    if return_is_nominal_aggregate && Self::hir_expression_is_aggregate_copy(value) {
+                        writeln!(out, "  call void @fusion_aggregate_retain(ptr {})", emitted).unwrap();
+                    }
                     self.emit_hir_release_all_owned(&body.locals, &slots, &callable_ownership, &mut out);
+                    self.emit_hir_release_all_owned_aggregates(&body.locals, &slots, &aggregate_ownership, &mut out);
                     writeln!(out, "  ret {} {}", return_type.text(), emitted).unwrap();
                 }
                 T::Return(None) => {
                     self.emit_hir_release_all_owned(&body.locals, &slots, &callable_ownership, &mut out);
+                    self.emit_hir_release_all_owned_aggregates(&body.locals, &slots, &aggregate_ownership, &mut out);
                     match return_type {
                     LlType::Void => out.push_str("  ret void\n"),
                     LlType::I64 => out.push_str("  ret i64 0\n"),
@@ -2022,6 +2343,12 @@ entry:
                     arms,
                     fallback,
                 } => {
+                    let scrutinee_is_fresh_aggregate = self.hir_expression_is_nominal_aggregate(
+                        value,
+                        &[0],
+                        &block.terminator_local_references,
+                        &block.terminator_call_references,
+                    ) && !Self::hir_expression_is_aggregate_copy(value);
                     let scrutinee = self.emit_hir_scalar_expr(
                         value,
                         &[0],
@@ -2086,6 +2413,14 @@ entry:
                                 } else {
                                     writeln!(out, "  store %FusionCallable {}, ptr {}", scrutinee, slot).unwrap();
                                 }
+                            } else if let Some(ownership_slot) = aggregate_ownership.get(&binding.local).cloned() {
+                                // Always retain: a failed guard falls through to a later
+                                // arm that may bind the same scrutinee, so each binding
+                                // must hold a reference of its own.
+                                writeln!(out, "  call void @fusion_aggregate_retain(ptr {})", scrutinee).unwrap();
+                                self.emit_hir_aggregate_release_if_owned(&slot, &ownership_slot, &mut out);
+                                writeln!(out, "  store ptr {}, ptr {}", scrutinee, slot).unwrap();
+                                writeln!(out, "  store i1 true, ptr {}", ownership_slot).unwrap();
                             } else {
                                 writeln!(
                                     out,
@@ -2111,13 +2446,47 @@ entry:
                             } else {
                                 format!("hir_match_{}_{}", block.id, index + 1)
                             };
+                            let guard_pass = format!("hir_match_guard_pass_{}_{}", block.id, index);
+                            let guard_fail = format!("hir_match_guard_fail_{}_{}", block.id, index);
                             writeln!(
                                 out,
-                                "  br i1 {}, label %hir_bb_{}, label %{}",
-                                guard_value, arm.block, guard_next
+                                "  br i1 {}, label %{}, label %{}",
+                                guard_value, guard_pass, guard_fail
                             )
                             .unwrap();
+
+                            // A failed guard abandons this arm's bindings. Release
+                            // their independently retained references before trying
+                            // the next arm; the scrutinee itself remains alive until
+                            // a later arm succeeds or the match reaches fallback.
+                            writeln!(out, "{}:", guard_fail).unwrap();
+                            for binding in &arm.bindings {
+                                let Some((binding_ty, slot)) = slots.get(&binding.local).cloned() else {
+                                    continue;
+                                };
+                                if binding_ty == LlType::Callable {
+                                    if let Some(ownership_slot) = callable_ownership.get(&binding.local).cloned() {
+                                        self.emit_hir_release_if_owned(&slot, &ownership_slot, &mut out);
+                                    }
+                                } else if let Some(ownership_slot) = aggregate_ownership.get(&binding.local).cloned() {
+                                    self.emit_hir_aggregate_release_if_owned(&slot, &ownership_slot, &mut out);
+                                }
+                            }
+                            writeln!(out, "  br label %{}", guard_next).unwrap();
+
+                            writeln!(out, "{}:", guard_pass).unwrap();
+                            if scrutinee_is_fresh_aggregate {
+                                // The binding(s) now own their retained references;
+                                // drop the original reference produced by the call.
+                                writeln!(out, "  call void @fusion_aggregate_release(ptr {})", scrutinee).unwrap();
+                            }
+                            writeln!(out, "  br label %hir_bb_{}", arm.block).unwrap();
                         } else {
+                            if scrutinee_is_fresh_aggregate {
+                                // No later arm can inspect this value after an
+                                // unguarded pattern succeeds.
+                                writeln!(out, "  call void @fusion_aggregate_release(ptr {})", scrutinee).unwrap();
+                            }
                             writeln!(out, "  br label %hir_bb_{}", arm.block).unwrap();
                         }
                         if index + 1 < arms.len() {
@@ -2125,6 +2494,11 @@ entry:
                         }
                     }
                     writeln!(out, "hir_match_fallback_{}:", block.id).unwrap();
+                    if scrutinee_is_fresh_aggregate {
+                        // No arm accepted the fresh scrutinee, so the match owns
+                        // the only remaining reference and must release it here.
+                        writeln!(out, "  call void @fusion_aggregate_release(ptr {})", scrutinee).unwrap();
+                    }
                     writeln!(out, "  br label %hir_bb_{}", fallback).unwrap();
                 }
                 T::Break(Some(target)) => writeln!(out, "  br label %hir_bb_{}", target).unwrap(),
@@ -2305,16 +2679,20 @@ entry:
         }
     }
 
-    /// Attach a destructor to tuple/array storage when it owns callable boxes.
-    /// Callable pairs are boxed in tracked heap allocations; the tuple cleanup
-    /// pass invokes this callback before freeing the tuple's slot allocation.
+    /// Attach a destructor to tuple/array storage when it owns callable boxes
+    /// or refcounted nominal aggregates. Callable pairs are boxed in tracked
+    /// heap allocations; aggregate elements are stored as raw pointers that the
+    /// container owns one reference to. The tuple cleanup pass invokes this
+    /// callback before freeing the tuple's slot allocation, so each owned
+    /// element reference is released exactly once.
     fn emit_tuple_callable_destructor(
         &mut self,
         callable_indices: &[usize],
+        aggregate_indices: &[usize],
         collection: &str,
         out: &mut String,
     ) {
-        if callable_indices.is_empty() {
+        if callable_indices.is_empty() && aggregate_indices.is_empty() {
             return;
         }
         let id = self.next_tuple_drop;
@@ -2327,6 +2705,12 @@ entry:
             writeln!(definition, "  %box{} = inttoptr i64 %encoded{} to ptr", ordinal, ordinal).unwrap();
             writeln!(definition, "  %callable{} = load %FusionCallable, ptr %box{}, align 8", ordinal, ordinal).unwrap();
             writeln!(definition, "  call void @fusion_callable_release(%FusionCallable %callable{})", ordinal).unwrap();
+        }
+        for (ordinal, index) in aggregate_indices.iter().enumerate() {
+            writeln!(definition, "  %aggregate_slot{} = getelementptr inbounds i64, ptr %data, i64 {}", ordinal, index).unwrap();
+            writeln!(definition, "  %aggregate_encoded{} = load i64, ptr %aggregate_slot{}", ordinal, ordinal).unwrap();
+            writeln!(definition, "  %aggregate_element{} = inttoptr i64 %aggregate_encoded{} to ptr", ordinal, ordinal).unwrap();
+            writeln!(definition, "  call void @fusion_aggregate_release(ptr %aggregate_element{})", ordinal).unwrap();
         }
         definition.push_str("  ret void\n}\n");
         self.module.push_str(&definition);
@@ -2362,6 +2746,7 @@ entry:
                 .unwrap();
                 let mut element_type: Option<LlType> = None;
                 let mut callable_indices = Vec::new();
+                let mut aggregate_indices = Vec::new();
                 for (index, element) in elements.iter().enumerate() {
                     let mut child_path = path.to_vec();
                     child_path.push(index as u32);
@@ -2390,6 +2775,15 @@ entry:
                             bits
                         }
                         LlType::Ptr => {
+                            // A nominal aggregate stored in a container gains an owning
+                            // reference: copies of existing locals are retained, while a
+                            // fresh call result transfers its reference to the container.
+                            if self.hir_expression_is_nominal_aggregate(element, &child_path, refs, calls) {
+                                aggregate_indices.push(index);
+                                if Self::hir_expression_is_aggregate_copy(element) {
+                                    writeln!(out, "  call void @fusion_aggregate_retain(ptr {})", value).unwrap();
+                                }
+                            }
                             let bits = self.temp();
                             writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, value).unwrap();
                             bits
@@ -2419,7 +2813,7 @@ entry:
                     .unwrap();
                     writeln!(out, "  store i64 {}, ptr {}", encoded, element_slot).unwrap();
                 }
-                self.emit_tuple_callable_destructor(&callable_indices, &collection, out);
+                self.emit_tuple_callable_destructor(&callable_indices, &aggregate_indices, &collection, out);
                 Ok(collection)
             }
             E::Identifier { .. } => {
@@ -2961,6 +3355,86 @@ entry:
         }
     }
 
+    /// Release a previously owned nominal aggregate in a local slot when its
+    /// ownership bit is set. The caller must retain the replacement (or obtain
+    /// a fresh owned value) before invoking this helper, so self-assignment is
+    /// safe.
+    fn emit_hir_aggregate_release_if_owned(
+        &mut self,
+        slot: &str,
+        ownership_slot: &str,
+        out: &mut String,
+    ) {
+        let owned = self.temp();
+        writeln!(out, "  {} = load i1, ptr {}", owned, ownership_slot).unwrap();
+        let release_label = self.block("hir_aggregate_release_old");
+        let continue_label = self.block("hir_aggregate_after_release_old");
+        writeln!(out, "  br i1 {}, label %{}, label %{}", owned, release_label, continue_label).unwrap();
+        writeln!(out, "{}:", release_label).unwrap();
+        let previous = self.temp();
+        writeln!(out, "  {} = load ptr, ptr {}", previous, slot).unwrap();
+        writeln!(out, "  call void @fusion_aggregate_release(ptr {})", previous).unwrap();
+        writeln!(out, "  br label %{}", continue_label).unwrap();
+        writeln!(out, "{}:", continue_label).unwrap();
+        writeln!(out, "  store i1 false, ptr {}", ownership_slot).unwrap();
+    }
+
+    /// Release all nominal aggregate locals still owned by this function.
+    /// Borrowed parameters remain unowned unless reassignment replaces them
+    /// with a newly retained or freshly produced value.
+    fn emit_hir_release_all_owned_aggregates(
+        &mut self,
+        locals: &[crate::hir::HirBodyLocal],
+        slots: &HashMap<crate::hir::HirLocalId, (LlType, String)>,
+        ownership: &HashMap<crate::hir::HirLocalId, String>,
+        out: &mut String,
+    ) {
+        for local in locals {
+            if let (Some((_, slot)), Some(ownership_slot)) =
+                (slots.get(&local.id), ownership.get(&local.id))
+            {
+                self.emit_hir_aggregate_release_if_owned(slot, ownership_slot, out);
+            }
+        }
+    }
+
+    /// Whether a direct-HIR expression evaluates to a refcounted nominal
+    /// aggregate: an aggregate local, or a call whose resolved return type is
+    /// nominal. Strings and other pointer-typed values are not refcounted and
+    /// must never be retained or released as aggregates.
+    fn hir_expression_is_nominal_aggregate(
+        &self,
+        expression: &crate::hir::HirExpression,
+        path: &[u32],
+        refs: &[crate::hir::HirLocalReference],
+        calls: &[crate::hir::HirCallReference],
+    ) -> bool {
+        match expression {
+            crate::hir::HirExpression::Identifier { .. } => refs
+                .iter()
+                .find(|reference| reference.path == path)
+                .map(|reference| self.hir_aggregate_locals.contains(&reference.local))
+                .unwrap_or(false),
+            crate::hir::HirExpression::Call { .. } | crate::hir::HirExpression::MethodCall { .. } => calls
+                .iter()
+                .find(|call| call.path == path)
+                .map(|call| matches!(call.call.return_hir_type, crate::hir::HirType::Nominal(_)))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// An identifier/property/index expression reads an existing aggregate
+    /// reference and therefore creates another owning reference when stored.
+    fn hir_expression_is_aggregate_copy(expression: &crate::hir::HirExpression) -> bool {
+        matches!(
+            expression,
+            crate::hir::HirExpression::Identifier { .. }
+                | crate::hir::HirExpression::Index { .. }
+                | crate::hir::HirExpression::Property { .. }
+        )
+    }
+
     /// Retain a callable only when an expression copies an existing value.
     /// Fresh closure/function values transfer their initial ownership into the
     /// destination and must not be incremented here.
@@ -3154,6 +3628,10 @@ entry:
                     ));
                 };
 
+                if self.static_mut_globals.contains(name) {
+                    return Err(self.unsupported(format!("assignment to `static mut` '{}' is not supported by the native backend yet; mutable globals currently run only in the interpreter", name)));
+                }
+
                 if let Some((ty, slot)) = self.locals.get(name).cloned() {
                     // Existing variable: evaluate the new value and store it.
                     let v = self.emit_expr(value, out)?;
@@ -3228,6 +3706,11 @@ entry:
                 if let Some(v) = value {
                     let x = self.emit_expr(v, out)?;
                     self.emit_callable_retain_for_ast_copy(v, &x, out);
+                    // Callers own what a function returns, so returning an existing
+                    // aggregate (a parameter, local, field, or element) must hand
+                    // back its own reference rather than a borrowed one.
+                    let returned_type = self.fusion_type_of_expr(v);
+                    self.emit_aggregate_retain_for_ast_copy(v, &returned_type, &x, out);
                     writeln!(out, "  ret {} {}", self.current_ret.text(), x).unwrap();
                 } else {
                     writeln!(out, "  ret void").unwrap();
@@ -4743,6 +5226,7 @@ entry:
                 writeln!(out, "  {} = call ptr @fusion_tuple_new(i64 {})", tuple_ptr, elements.len()).unwrap();
                 let mut array_element_type: Option<LlType> = None;
                 let mut callable_indices = Vec::new();
+                let mut aggregate_indices = Vec::new();
                 for (index, element) in elements.iter().enumerate() {
                     let value = self.emit_expr(element, out)?;
                     let element_type = self.expr_type(element);
@@ -4768,6 +5252,13 @@ entry:
                             bits
                         }
                         LlType::Ptr => {
+                            // Nominal aggregates stored in a container are owned by it:
+                            // copies retain, fresh constructor/call results transfer.
+                            let element_fusion_type = self.fusion_type_of_expr(element);
+                            if self.nominal_identity_for_field_type(&element_fusion_type).is_some() {
+                                aggregate_indices.push(index);
+                                self.emit_aggregate_retain_for_ast_copy(element, &element_fusion_type, &value, out);
+                            }
                             let bits = self.temp();
                             writeln!(out, "  {} = ptrtoint ptr {} to i64", bits, value).unwrap();
                             bits
@@ -4788,7 +5279,7 @@ entry:
                     writeln!(out, "  {} = getelementptr inbounds i64, ptr {}, i64 {}", slot_ptr, tuple_ptr, index).unwrap();
                     writeln!(out, "  store i64 {}, ptr {}, align 8", encoded, slot_ptr).unwrap();
                 }
-                self.emit_tuple_callable_destructor(&callable_indices, &tuple_ptr, out);
+                self.emit_tuple_callable_destructor(&callable_indices, &aggregate_indices, &tuple_ptr, out);
                 Ok(tuple_ptr)
             }
             Expression::StructConstructor { name, fields, .. } => {
@@ -4804,7 +5295,12 @@ entry:
                 if fields.len() != layout.fields.len() {
                     return Err(self.unsupported(format!("struct constructor '{}' supplies {} fields but the declaration requires {}", name, fields.len(), layout.fields.len())));
                 }
-                let value_ptr = self.emit_heap_allocation_for_named_type(&llvm_name, out);
+                let destructor = Self::aggregate_destructor_symbol(&identity);
+                let value_ptr = self.emit_heap_allocation_for_named_type_with_destructor(
+                    &llvm_name,
+                    &format!("@{}", destructor),
+                    out,
+                );
                 let mut initialized_fields = HashSet::new();
                 for (field_name, field_value) in fields {
                     if !initialized_fields.insert(field_name.as_str()) {
@@ -4818,6 +5314,13 @@ entry:
                     let native = self.native_type_for_fusion_type(&field_type);
                     if native == LlType::Callable {
                         self.emit_callable_retain_for_ast_copy(field_value, &emitted, out);
+                    } else {
+                        self.emit_aggregate_retain_for_ast_copy(
+                            field_value,
+                            &field_type,
+                            &emitted,
+                            out,
+                        );
                     }
                     let address = self.temp();
                     writeln!(out, "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}", address, llvm_name, value_ptr, index).unwrap();
@@ -4848,6 +5351,8 @@ entry:
                         let native = self.native_type_for_fusion_type(payload_type);
                         if native == LlType::Callable {
                             self.emit_callable_retain_for_ast_copy(argument, &emitted, out);
+                        } else {
+                            self.emit_aggregate_retain_for_ast_copy(argument, payload_type, &emitted, out);
                         }
                         let address = self.temp();
                         writeln!(out, "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}", address, payload_name, ptr, index).unwrap();
@@ -4855,7 +5360,12 @@ entry:
                     }
                     ptr
                 };
-                let enum_ptr = self.emit_heap_allocation_for_named_type(&enum_llvm_name, out);
+                let enum_destructor = Self::aggregate_destructor_symbol(&enum_identity);
+                let enum_ptr = self.emit_heap_allocation_for_named_type_with_destructor(
+                    &enum_llvm_name,
+                    &format!("@{}", enum_destructor),
+                    out,
+                );
                 let tag_ptr = self.temp();
                 writeln!(out, "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 0", tag_ptr, enum_llvm_name, enum_ptr).unwrap();
                 writeln!(out, "  store i32 {}, ptr {}", discriminant, tag_ptr).unwrap();
@@ -4933,6 +5443,9 @@ entry:
                     let value = self.temp();
                     writeln!(out, "  {} = load {}, ptr @{}", value, ty.text(), symbol).unwrap();
                     return Ok(value);
+                }
+                if self.static_mut_globals.contains(name) {
+                    return Err(self.unsupported(format!("`static mut` '{}' is not supported by the native backend yet; mutable globals currently run only in the interpreter", name)));
                 }
                 if self.unsupported_global_constants.contains(name) {
                     return Err(self.unsupported(format!("package constant '{}' has a non-literal initializer and cannot yet be emitted as a cross-package global", name)));
@@ -5619,6 +6132,117 @@ mod hir_layout_tests {
     use crate::hir::{HirDefinitionId, HirDefinitionKind};
 
     #[test]
+    fn struct_destructor_releases_callable_fields() {
+        let mut backend = LLVMBackend::new();
+        let identity = HirDefinitionId::new("callbacks", "CallbackBox", HirDefinitionKind::Struct);
+        backend.type_definition_ids.insert("callbacks_CallbackBox".into(), identity.clone());
+        backend.llvm_type_names_by_id.insert(identity.clone(), "%fusion.struct.callback_box".into());
+        backend.struct_layouts_by_id.insert(
+            identity,
+            StructDefinition {
+                generic_parameters: Vec::new(),
+                fields: vec![(
+                    "callback".into(),
+                    Type::Function(vec![Type::Num], Box::new(Type::Num)),
+                )],
+            },
+        );
+
+        backend.emit_preamble();
+        assert!(backend.module.contains(
+            "define void @fusion_drop_struct_Fcallbacks_CallbackBox(ptr %aggregate)"
+        ));
+        assert!(backend.module.contains("load %FusionCallable, ptr %field_addr_0"));
+        assert!(backend.module.contains(
+            "call void @fusion_callable_release(%FusionCallable %field_value_0)"
+        ));
+    }
+
+    #[test]
+    fn struct_destructor_releases_nested_aggregate_fields() {
+        let mut backend = LLVMBackend::new();
+        let inner = HirDefinitionId::new("model", "Inner", HirDefinitionKind::Struct);
+        let outer = HirDefinitionId::new("model", "Outer", HirDefinitionKind::Struct);
+        backend.type_definition_ids.insert("model_Inner".into(), inner.clone());
+        backend.type_definition_ids.insert("model_Outer".into(), outer.clone());
+        backend.llvm_type_names_by_id.insert(inner.clone(), "%fusion.struct.inner".into());
+        backend.llvm_type_names_by_id.insert(outer.clone(), "%fusion.struct.outer".into());
+        backend.struct_layouts_by_id.insert(
+            inner,
+            StructDefinition { generic_parameters: Vec::new(), fields: vec![("value".into(), Type::Num)] },
+        );
+        backend.struct_layouts_by_id.insert(
+            outer,
+            StructDefinition { generic_parameters: Vec::new(), fields: vec![("child".into(), Type::Struct("Inner".into()))] },
+        );
+
+        backend.emit_preamble();
+        let destructor = "define void @fusion_drop_struct_Fmodel_Outer(ptr %aggregate)";
+        assert!(backend.module.contains(destructor));
+        assert!(backend.module.contains("call void @fusion_aggregate_release(ptr %field_value_0)"));
+    }
+
+    #[test]
+    fn struct_constructor_retains_copied_nested_aggregate_fields() {
+        let mut backend = LLVMBackend::new();
+        let inner = HirDefinitionId::new("model", "Inner", HirDefinitionKind::Struct);
+        let outer = HirDefinitionId::new("model", "Outer", HirDefinitionKind::Struct);
+        backend.type_definition_ids.insert("model_Inner".into(), inner.clone());
+        backend.type_definition_ids.insert("model_Outer".into(), outer.clone());
+        backend.llvm_type_names_by_id.insert(inner.clone(), "%fusion.struct.inner".into());
+        backend.llvm_type_names_by_id.insert(outer.clone(), "%fusion.struct.outer".into());
+        backend.struct_layouts_by_id.insert(
+            inner.clone(),
+            StructDefinition { generic_parameters: Vec::new(), fields: vec![("value".into(), Type::Num)] },
+        );
+        backend.struct_layouts_by_id.insert(
+            outer.clone(),
+            StructDefinition { generic_parameters: Vec::new(), fields: vec![("child".into(), Type::Struct("Inner".into()))] },
+        );
+        backend.locals.insert("child".into(), (LlType::Ptr, "%child.slot".into()));
+        backend.nominal_types_by_local.insert("child".into(), inner);
+        backend.struct_field_definition_ids.insert(
+            ("model_Outer".into(), "child".into()),
+            HirDefinitionId::scoped("model", ["Outer".into()], "child", HirDefinitionKind::Field),
+        );
+        backend.struct_field_indices_by_id.insert(
+            HirDefinitionId::scoped("model", ["Outer".into()], "child", HirDefinitionKind::Field),
+            0,
+        );
+
+        let constructor = Expression::StructConstructor {
+            name: "model_Outer".into(),
+            fields: vec![(
+                "child".into(),
+                Expression::Identifier {
+                    name: "child".into(),
+                    span: crate::span::Span::new(1, 6),
+                },
+            )],
+            span: crate::span::Span::new(0, 10),
+        };
+        let mut ir = String::new();
+        backend.emit_expr(&constructor, &mut ir).expect("struct should lower");
+        assert!(ir.contains("call void @fusion_aggregate_retain(ptr "));
+        assert!(ir.contains("ptr @fusion_drop_struct_Fmodel_Outer"));
+    }
+
+    #[test]
+    fn aggregate_release_invokes_destructor_only_for_last_reference() {
+        let source = "main:\n    print(1)\n";
+        let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
+        let tokens = lexer.tokenize().expect("source should lex");
+        let mut parser = crate::parser::Parser::new(tokens);
+        let program = parser.parse().expect("source should parse");
+        let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
+        // The runtime's decrement result is compared with one before the only
+        // destructor call site, so non-final releases cannot invoke destruction.
+        assert!(ir.contains("%previous = atomicrmw sub ptr %header, i64 1 acq_rel"));
+        assert!(ir.contains("%last_reference = icmp eq i64 %previous, 1"));
+        assert!(ir.contains("call void %destructor(ptr %aggregate)"));
+    }
+
+    #[test]
     fn emitted_module_declares_the_native_callable_pair() {
         let source = "main:\n    print(42)\n";
         let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
@@ -5772,6 +6396,706 @@ mod hir_layout_tests {
         assert!(output.contains(
             "call void @fusion_callable_retain(%FusionCallable %loaded)"
         ));
+    }
+
+    #[test]
+    fn hir_aggregate_copies_retain_and_release_on_last_use_and_return() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirDefinitionId,
+            HirDefinitionKind, HirExpression as E, HirLocalId, HirLocalReference,
+            HirStatement as S, HirTerminator as T, HirType,
+        };
+        let aggregate_type = HirType::Nominal(HirDefinitionId::new(
+            "ownership", "Node", HirDefinitionKind::Struct,
+        ));
+        let source = HirLocalId(0);
+        let copied = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let copied_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "aggregate_copy".into(), owner: None,
+            entry: 0, exit: 1,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: aggregate_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: copied, name: "copied".into(), ty: aggregate_type.clone(), declaration_span: copied_span, parameter: false },
+            ],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0,
+                    operations: vec![HirBodyOperation {
+                        statement: S::VariableDeclaration {
+                            name: "copied".into(), declared_type: None,
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: copied_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Goto(1),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 1, operations: vec![], terminator: T::Return(None),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "aggregate_copy", &[aggregate_type], &HirType::Num)
+            .expect("nominal aggregate ownership should lower");
+        assert!(ir.contains("call void @fusion_aggregate_retain(ptr"));
+        assert!(ir.contains("call void @fusion_aggregate_release(ptr"));
+        assert!(ir.contains("%hir_aggregate_owned_1"));
+        let edge = ir.find("br label %hir_bb_1").expect("goto should be emitted");
+        let release = ir.find("call void @fusion_aggregate_release(ptr")
+            .expect("last-use edge should release the copied aggregate");
+        assert!(release < edge, "aggregate release must precede its dead CFG edge: {ir}");
+    }
+
+    #[test]
+    fn hir_aggregate_reassignment_and_return_preserve_reference_ownership() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirDefinitionId,
+            HirDefinitionKind, HirExpression as E, HirLocalId, HirLocalReference,
+            HirStatement as S, HirTerminator as T, HirType,
+        };
+        let aggregate_type = HirType::Nominal(HirDefinitionId::new(
+            "ownership", "Node", HirDefinitionKind::Struct,
+        ));
+        let source = HirLocalId(0);
+        let target = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let target_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "aggregate_reassign_return".into(), owner: None,
+            entry: 0, exit: 0,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: aggregate_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: target, name: "target".into(), ty: aggregate_type.clone(), declaration_span: target_span, parameter: false },
+            ],
+            blocks: vec![HirBasicBlock {
+                id: 0,
+                operations: vec![
+                    HirBodyOperation {
+                        statement: S::VariableDeclaration {
+                            name: "target".into(), declared_type: None,
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: target_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                        call_references: vec![],
+                    },
+                    HirBodyOperation {
+                        statement: S::Assignment {
+                            target: E::Identifier { name: "target".into(), span: Some(target_span) },
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: target_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![
+                            HirLocalReference { path: vec![0], local: target },
+                            HirLocalReference { path: vec![1], local: source },
+                        ],
+                        call_references: vec![],
+                    },
+                ],
+                terminator: T::Return(Some(E::Identifier {
+                    name: "target".into(), span: Some(target_span),
+                })),
+                terminator_expression_types: vec![],
+                terminator_local_references: vec![HirLocalReference { path: vec![0], local: target }],
+                terminator_call_references: vec![],
+            }],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "aggregate_reassign_return", &[aggregate_type.clone()], &aggregate_type)
+            .expect("aggregate reassignment and return should lower");
+        assert!(ir.matches("call void @fusion_aggregate_retain(ptr").count() >= 3,
+            "declaration, reassignment, and returned copy each need a retain: {ir}");
+        assert!(ir.matches("call void @fusion_aggregate_release(ptr").count() >= 2,
+            "reassignment and function cleanup must release owned references: {ir}");
+        assert!(ir.contains("ret ptr"));
+    }
+
+    #[test]
+    fn hir_aggregate_parameters_remain_borrowed_when_copied_and_returned() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirDefinitionId,
+            HirDefinitionKind, HirExpression as E, HirLocalId, HirLocalReference,
+            HirStatement as S, HirTerminator as T, HirType,
+        };
+        let aggregate_type = HirType::Nominal(HirDefinitionId::new(
+            "ownership", "Node", HirDefinitionKind::Struct,
+        ));
+        let source = HirLocalId(0);
+        let copied = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let copied_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "borrowed_aggregate_copy_return".into(), owner: None,
+            entry: 0, exit: 0,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: aggregate_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: copied, name: "copied".into(), ty: aggregate_type.clone(), declaration_span: copied_span, parameter: false },
+            ],
+            blocks: vec![HirBasicBlock {
+                id: 0,
+                operations: vec![HirBodyOperation {
+                    statement: S::VariableDeclaration {
+                        name: "copied".into(), declared_type: None,
+                        value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                        span: copied_span,
+                    },
+                    expression_types: vec![],
+                    local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                    call_references: vec![],
+                }],
+                terminator: T::Return(Some(E::Identifier { name: "source".into(), span: Some(source_span) })),
+                terminator_expression_types: vec![],
+                terminator_local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                terminator_call_references: vec![],
+            }],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "borrowed_aggregate_copy_return", &[aggregate_type.clone()], &aggregate_type)
+            .expect("borrowed aggregate parameter should be copied and returned safely");
+        let parameter_flag = "%hir_aggregate_owned_0";
+        let parameter_stores: Vec<&str> = ir.lines()
+            .filter(|line| line.contains("store i1") && line.contains(parameter_flag))
+            .collect();
+        assert!(!parameter_stores.is_empty(), "parameter ownership flag should be initialized: {ir}");
+        assert!(parameter_stores.iter().all(|line| line.contains("store i1 false")),
+            "borrowed aggregate parameter must never become owned: {ir}");
+        assert!(ir.contains("call void @fusion_aggregate_retain(ptr"),
+            "copy and return of the borrowed parameter must retain references: {ir}");
+        assert!(ir.contains("ret ptr"), "aggregate result should be returned: {ir}");
+    }
+
+    #[test]
+    fn hir_aggregate_branch_keeps_value_alive_on_the_successor_that_uses_it() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirDefinitionId,
+            HirDefinitionKind, HirExpression as E, HirLocalId, HirLocalReference,
+            HirStatement as S, HirTerminator as T, HirType, HirTypedExpression,
+        };
+        let aggregate_type = HirType::Nominal(HirDefinitionId::new(
+            "ownership", "Node", HirDefinitionKind::Struct,
+        ));
+        let source = HirLocalId(0);
+        let owned = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let owned_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "aggregate_branch_liveness".into(), owner: None,
+            entry: 0, exit: 2,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: aggregate_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: owned, name: "owned".into(), ty: aggregate_type.clone(), declaration_span: owned_span, parameter: false },
+            ],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0,
+                    operations: vec![HirBodyOperation {
+                        statement: S::VariableDeclaration {
+                            name: "owned".into(), declared_type: None,
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: owned_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Branch { condition: E::Boolean(true), then_block: 1, else_block: 2 },
+                    terminator_expression_types: vec![HirTypedExpression { path: vec![0], ty: HirType::Bool }],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 1,
+                    operations: vec![HirBodyOperation {
+                        statement: S::Expression {
+                            expression: E::Identifier { name: "owned".into(), span: Some(owned_span) },
+                            span: owned_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: owned }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Return(None),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 2, operations: vec![], terminator: T::Return(None),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "aggregate_branch_liveness", &[aggregate_type], &HirType::Num)
+            .expect("aggregate branch liveness should lower");
+        let branch = ir.find("br i1 true, label %hir_bb_1, label %hir_bb_2")
+            .expect("conditional branch should be emitted");
+        // The emitter may generate a guarded release for the borrowed source
+        // parameter before the branch. Its ownership flag is initialized false,
+        // so that release is a runtime no-op. The owned copy must remain live
+        // until the successor that uses it has executed.
+        let before_branch = &ir[..branch];
+        assert!(!before_branch.contains("load ptr, ptr %hir_local_1"),
+            "the owned copy must not be released before its successor use: {ir}");
+        let owned_copy_load = ir[branch..]
+            .find("load ptr, ptr %hir_local_1")
+            .map(|offset| branch + offset)
+            .expect("successor should access the owned aggregate copy");
+        let then_block_end = ir.find("hir_bb_2:")
+            .expect("second successor block should be emitted");
+        let then_block = &ir[branch..then_block_end];
+        let owned_slot_release_load = then_block
+            .rfind("load ptr, ptr %hir_local_1")
+            .map(|offset| branch + offset)
+            .expect("using successor cleanup should load the owned aggregate slot");
+        let successor_release = ir[owned_slot_release_load..]
+            .find("call void @fusion_aggregate_release(ptr")
+            .map(|offset| owned_slot_release_load + offset)
+            .expect("owned aggregate should be released after its successor use");
+        assert!(branch < owned_copy_load && owned_copy_load < owned_slot_release_load
+                && owned_slot_release_load < successor_release,
+            "owned aggregate must remain live through the using successor: {ir}");
+        assert!(ir.matches("call void @fusion_aggregate_release(ptr").count() >= 2,
+            "each returning branch must contain guarded cleanup for its owned aggregate: {ir}");
+    }
+
+    #[test]
+    fn hir_array_literal_retains_aggregate_copies_and_registers_release() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirDefinitionId,
+            HirDefinitionKind, HirExpression as E, HirLocalId, HirLocalReference,
+            HirStatement as S, HirTerminator as T, HirType,
+        };
+        let node = HirType::Nominal(HirDefinitionId::new("containers", "Node", HirDefinitionKind::Struct));
+        let source = HirLocalId(0);
+        let items = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let items_span = crate::span::Span::new(10, 15);
+        let body = HirBody {
+            module: "containers".into(), name: "wrap".into(), owner: None,
+            entry: 0, exit: 0,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: node.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: items, name: "items".into(), ty: HirType::Array(Box::new(node.clone())), declaration_span: items_span, parameter: false },
+            ],
+            blocks: vec![HirBasicBlock {
+                id: 0,
+                operations: vec![HirBodyOperation {
+                    statement: S::VariableDeclaration {
+                        name: "items".into(), declared_type: None,
+                        value: E::Array(vec![E::Identifier { name: "source".into(), span: Some(source_span) }]),
+                        span: items_span,
+                    },
+                    expression_types: vec![],
+                    local_references: vec![HirLocalReference { path: vec![0, 0], local: source }],
+                    call_references: vec![],
+                }],
+                terminator: T::Return(None),
+                terminator_expression_types: vec![],
+                terminator_local_references: vec![],
+                terminator_call_references: vec![],
+            }],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "wrap", &[node], &HirType::Num)
+            .expect("array of aggregate copies should lower");
+        let retain = ir.find("call void @fusion_aggregate_retain(ptr")
+            .expect("storing an aggregate copy in an array must retain it");
+        let encode = ir.find(" = ptrtoint ptr ").expect("the element pointer should be encoded into the slot");
+        assert!(retain < encode, "the array's reference must exist before the element is stored: {ir}");
+        assert!(ir.contains("store ptr @_Ffusion_tuple_drop_"),
+            "an array owning aggregates needs a destructor: {ir}");
+        assert!(backend.module.contains("define void @_Ffusion_tuple_drop_"));
+        assert!(backend.module.contains("call void @fusion_aggregate_release(ptr %aggregate_element0)"),
+            "the destructor must release each owned aggregate element exactly once");
+    }
+
+    #[test]
+    fn hir_array_literal_of_strings_has_no_aggregate_ownership() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
+            HirLocalId, HirStatement as S, HirTerminator as T, HirType,
+        };
+        let items = HirLocalId(0);
+        let items_span = crate::span::Span::new(0, 5);
+        let body = HirBody {
+            module: "containers".into(), name: "words".into(), owner: None,
+            entry: 0, exit: 0,
+            locals: vec![HirBodyLocal { id: items, name: "items".into(), ty: HirType::Array(Box::new(HirType::String)), declaration_span: items_span, parameter: false }],
+            blocks: vec![HirBasicBlock {
+                id: 0,
+                operations: vec![HirBodyOperation {
+                    statement: S::VariableDeclaration {
+                        name: "items".into(), declared_type: None,
+                        value: E::Array(vec![E::String("a".into()), E::String("b".into())]),
+                        span: items_span,
+                    },
+                    expression_types: vec![], local_references: vec![], call_references: vec![],
+                }],
+                terminator: T::Return(None),
+                terminator_expression_types: vec![],
+                terminator_local_references: vec![],
+                terminator_call_references: vec![],
+            }],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "words", &[], &HirType::Num)
+            .expect("string array should lower");
+        // Strings are plain pointers, not refcounted aggregates, so they must
+        // never be retained or released as owned references.
+        assert!(!ir.contains("call void @fusion_aggregate_retain(ptr"), "{ir}");
+        assert!(!ir.contains("store ptr @_Ffusion_tuple_drop_"), "{ir}");
+        assert!(!backend.module.contains("define void @_Ffusion_tuple_drop_"));
+    }
+
+    #[test]
+    fn hir_foreach_over_aggregates_binds_an_owned_reference() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirDefinitionId, HirDefinitionKind,
+            HirExpression as E, HirLocalId, HirLocalReference, HirTerminator as T, HirType,
+            HirTypedExpression,
+        };
+        let node = HirType::Nominal(HirDefinitionId::new("containers", "Node", HirDefinitionKind::Struct));
+        let nodes_type = HirType::Array(Box::new(node.clone()));
+        let nodes = HirLocalId(0);
+        let item = HirLocalId(1);
+        let body = HirBody {
+            module: "containers".into(), name: "visit".into(), owner: None,
+            entry: 0, exit: 2,
+            locals: vec![
+                HirBodyLocal { id: nodes, name: "nodes".into(), ty: nodes_type.clone(), declaration_span: crate::span::Span::new(0, 1), parameter: true },
+                HirBodyLocal { id: item, name: "item".into(), ty: node.clone(), declaration_span: crate::span::Span::new(2, 3), parameter: false },
+            ],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0, operations: vec![],
+                    terminator: T::ForEach {
+                        variable: "item".into(), local: item,
+                        iterable: E::Identifier { name: "nodes".into(), span: None },
+                        body: 1, exit: 2,
+                    },
+                    terminator_expression_types: vec![HirTypedExpression { path: vec![0], ty: nodes_type.clone() }],
+                    terminator_local_references: vec![HirLocalReference { path: vec![0], local: nodes }],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 1, operations: vec![],
+                    terminator: T::Return(Some(E::Number(1))),
+                    terminator_expression_types: vec![], terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 2, operations: vec![],
+                    terminator: T::Return(Some(E::Number(0))),
+                    terminator_expression_types: vec![], terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "visit", &[nodes_type], &HirType::Num)
+            .expect("foreach over aggregates should lower");
+        let body_start = ir.find("hir_bb_1:").expect("loop body block should be emitted");
+        let body_ir = &ir[body_start..];
+        let retain = body_ir.find("call void @fusion_aggregate_retain(ptr")
+            .expect("the loop variable must take its own reference to the element");
+        let release_old = body_ir.find("call void @fusion_aggregate_release(ptr")
+            .expect("rebinding must release the previous iteration's reference");
+        let owned = body_ir.find("store i1 true, ptr %hir_aggregate_owned_1")
+            .expect("the loop variable must be marked owned once it holds a reference");
+        assert!(retain < release_old && release_old < owned,
+            "retain, then release the old value, then mark owned: {ir}");
+    }
+
+    #[test]
+    fn hir_match_binding_of_aggregate_takes_its_own_reference() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirCallReference, HirDefinitionId,
+            HirDefinitionKind, HirExpression as E, HirLocalId, HirLocalReference,
+            HirMatchTarget, HirPattern as P, HirPatternBinding, HirTerminator as T, HirType,
+        };
+        let node = HirType::Nominal(HirDefinitionId::new("patterns", "Node", HirDefinitionKind::Struct));
+        let input = HirLocalId(0);
+        let bound = HirLocalId(1);
+        let body = HirBody {
+            module: "patterns".into(), name: "bind_node".into(), owner: None,
+            entry: 0, exit: 2,
+            locals: vec![
+                HirBodyLocal { id: input, name: "input".into(), ty: node.clone(), declaration_span: crate::span::Span::new(0, 1), parameter: true },
+                HirBodyLocal { id: bound, name: "node".into(), ty: node.clone(), declaration_span: crate::span::Span::new(2, 3), parameter: false },
+            ],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0, operations: vec![],
+                    terminator: T::Match {
+                        value: E::Identifier { name: "input".into(), span: None },
+                        arms: vec![HirMatchTarget {
+                            pattern: P::Identifier("node".into()),
+                            bindings: vec![HirPatternBinding { name: "node".into(), local: bound, path: vec![] }],
+                            guard: None,
+                            guard_expression_types: vec![],
+                            guard_local_references: vec![],
+                            guard_call_references: Vec::<HirCallReference>::new(),
+                            block: 1,
+                        }],
+                        fallback: 2,
+                    },
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![HirLocalReference { path: vec![0], local: input }],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 1, operations: vec![],
+                    terminator: T::Return(Some(E::Number(1))),
+                    terminator_expression_types: vec![], terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 2, operations: vec![],
+                    terminator: T::Return(Some(E::Number(0))),
+                    terminator_expression_types: vec![], terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "bind_node", &[node], &HirType::Num)
+            .expect("aggregate match binding should lower");
+        let arm = ir.find("hir_match_arm_0_0:").expect("match arm should be emitted");
+        let arm_ir = &ir[arm..];
+        let retain = arm_ir.find("call void @fusion_aggregate_retain(ptr")
+            .expect("the binding must retain the scrutinee it keeps");
+        let release_old = arm_ir.find("call void @fusion_aggregate_release(ptr")
+            .expect("rebinding must release a previously owned value");
+        let owned = arm_ir.find("store i1 true, ptr %hir_aggregate_owned_1")
+            .expect("the binding must be marked owned");
+        assert!(retain < release_old && release_old < owned,
+            "retain, then release the old value, then mark owned: {ir}");
+    }
+
+    #[test]
+    fn hir_match_guard_failure_releases_binding_and_preserves_fresh_scrutinee() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirCallKind, HirCallReference,
+            HirDefinitionId, HirDefinitionKind, HirExpression as E, HirLocalId,
+            HirMatchTarget, HirPattern as P, HirPatternBinding, HirResolvedCall,
+            HirTerminator as T, HirType,
+        };
+
+        let node_id = HirDefinitionId::new("patterns", "Node", HirDefinitionKind::Struct);
+        let factory_id = HirDefinitionId::new("patterns", "make_node", HirDefinitionKind::Function);
+        let node_type = HirType::Nominal(node_id.clone());
+        let bound = HirLocalId(0);
+        let body = HirBody {
+            module: "patterns".into(),
+            name: "guarded_fresh_node".into(),
+            owner: None,
+            entry: 0,
+            exit: 2,
+            locals: vec![HirBodyLocal {
+                id: bound,
+                name: "node".into(),
+                ty: node_type.clone(),
+                declaration_span: crate::span::Span::new(0, 1),
+                parameter: false,
+            }],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0,
+                    operations: vec![],
+                    terminator: T::Match {
+                        value: E::Call {
+                            name: "make_node".into(),
+                            arguments: vec![],
+                            generic_arguments: vec![],
+                            span: crate::span::Span::new(2, 12),
+                        },
+                        arms: vec![HirMatchTarget {
+                            pattern: P::Identifier("node".into()),
+                            bindings: vec![HirPatternBinding {
+                                name: "node".into(),
+                                local: bound,
+                                path: vec![],
+                            }],
+                            guard: Some(E::Boolean(false)),
+                            guard_expression_types: vec![],
+                            guard_local_references: vec![],
+                            guard_call_references: vec![],
+                            block: 1,
+                        }],
+                        fallback: 2,
+                    },
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![HirCallReference {
+                        path: vec![0],
+                        call: HirResolvedCall {
+                            module: "patterns".into(),
+                            span: crate::span::Span::new(2, 12),
+                            kind: HirCallKind::Function,
+                            declaration: factory_id.clone(),
+                            receiver_type: None,
+                            parameter_types: vec![],
+                            argument_types: vec![],
+                            return_type: Some(node_id),
+                            generic_parameters: vec![],
+                            explicit_generic_arguments: vec![],
+                            is_async: false,
+                            receiver_hir_type: None,
+                            parameter_hir_types: vec![],
+                            argument_hir_types: vec![],
+                            return_hir_type: node_type.clone(),
+                        },
+                    }],
+                },
+                HirBasicBlock {
+                    id: 1,
+                    operations: vec![],
+                    terminator: T::Return(Some(E::Number(1))),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 2,
+                    operations: vec![],
+                    terminator: T::Return(Some(E::Number(0))),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+            ],
+        };
+
+        let mut backend = LLVMBackend::new();
+        backend.function_symbols_by_id.insert(factory_id, "make_node".into());
+        backend.functions.insert(
+            "make_node".into(),
+            FunctionSig { params: vec![], ret: LlType::Ptr },
+        );
+        let ir = backend
+            .emit_hir_body(&body, "guarded_fresh_node", &[], &HirType::Num)
+            .expect("fresh aggregate match with a guard should lower");
+
+        let scrutinee = ir
+            .lines()
+            .find(|line| line.contains(" = call ptr @_Fmake_node("))
+            .and_then(|line| line.split(" = ").next())
+            .expect("factory call should produce the fresh scrutinee")
+            .trim()
+            .to_string();
+        let retain = ir
+            .find(&format!("call void @fusion_aggregate_retain(ptr {})", scrutinee))
+            .unwrap_or_else(|| {
+    panic!(
+        "the arm binding must retain its own reference for scrutinee {}:\n{}",
+        scrutinee, ir
+    )
+});
+        let guard_fail = ir
+            .find("hir_match_guard_fail_0_0:")
+            .expect("guard failure cleanup block should be emitted");
+        let guard_fail_end = ir[guard_fail..]
+            .find("hir_match_guard_pass_0_0:")
+            .map(|offset| guard_fail + offset)
+            .expect("guard pass block should follow guard failure cleanup");
+        let failed_arm = &ir[guard_fail..guard_fail_end];
+        assert!(
+            failed_arm.contains("load ptr, ptr %hir_local_0")
+                && failed_arm.contains("call void @fusion_aggregate_release(ptr"),
+            "a failed guard must release the arm binding's retained reference: {ir}"
+        );
+        let guard_pass = &ir[guard_fail_end..];
+        let fallback = ir
+            .find("hir_match_fallback_0:")
+            .expect("fallback block should be emitted");
+        assert!(
+            guard_pass[..fallback - guard_fail_end]
+                .contains(&format!("call void @fusion_aggregate_release(ptr {})", scrutinee)),
+            "a successful arm must release the original fresh scrutinee after binding retention: {ir}"
+        );
+        assert!(
+            ir[fallback..].contains(&format!("call void @fusion_aggregate_release(ptr {})", scrutinee)),
+            "if every arm fails, fallback must release the original fresh scrutinee: {ir}"
+        );
+        assert!(retain < guard_fail, "binding retention must happen before guard evaluation: {ir}");
+    }
+
+    #[test]
+    fn hir_aggregate_self_assignment_retains_before_releasing_previous_value() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirDefinitionId,
+            HirDefinitionKind, HirExpression as E, HirLocalId, HirLocalReference,
+            HirStatement as S, HirTerminator as T, HirType,
+        };
+        let aggregate_type = HirType::Nominal(HirDefinitionId::new(
+            "ownership", "Node", HirDefinitionKind::Struct,
+        ));
+        let source = HirLocalId(0);
+        let owned = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let owned_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "aggregate_self_assignment".into(), owner: None,
+            entry: 0, exit: 0,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: aggregate_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: owned, name: "owned".into(), ty: aggregate_type.clone(), declaration_span: owned_span, parameter: false },
+            ],
+            blocks: vec![HirBasicBlock {
+                id: 0,
+                operations: vec![
+                    HirBodyOperation {
+                        statement: S::VariableDeclaration {
+                            name: "owned".into(), declared_type: None,
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: owned_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                        call_references: vec![],
+                    },
+                    HirBodyOperation {
+                        statement: S::Assignment {
+                            target: E::Identifier { name: "owned".into(), span: Some(owned_span) },
+                            value: E::Identifier { name: "owned".into(), span: Some(owned_span) },
+                            span: owned_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![
+                            HirLocalReference { path: vec![0], local: owned },
+                            HirLocalReference { path: vec![1], local: owned },
+                        ],
+                        call_references: vec![],
+                    },
+                ],
+                terminator: T::Return(None),
+                terminator_expression_types: vec![],
+                terminator_local_references: vec![],
+                terminator_call_references: vec![],
+            }],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "aggregate_self_assignment", &[aggregate_type], &HirType::Num)
+            .expect("aggregate self-assignment should lower");
+        let retain_positions: Vec<usize> = ir.match_indices("call void @fusion_aggregate_retain(ptr")
+            .map(|(position, _)| position)
+            .collect();
+        let release = ir.find("call void @fusion_aggregate_release(ptr")
+            .expect("self-assignment must release the previous owned reference");
+        assert!(retain_positions.len() >= 2,
+            "declaration and self-assignment must each retain their copied value: {ir}");
+        assert!(retain_positions[1] < release,
+            "the self-assignment retain must precede release of the old slot value: {ir}");
     }
 
     #[test]
@@ -5962,6 +7286,82 @@ mod hir_layout_tests {
     }
 
     #[test]
+    fn hir_callable_parameters_are_borrowed_and_never_marked_owned() {
+        use crate::hir::{
+            HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
+            HirLocalId, HirLocalReference, HirStatement as S, HirTerminator as T, HirType,
+        };
+        let callback_type = HirType::Function {
+            parameters: vec![HirType::Num],
+            return_type: Box::new(HirType::Num),
+        };
+        let source = HirLocalId(0);
+        let owned = HirLocalId(1);
+        let source_span = crate::span::Span::new(1, 7);
+        let owned_span = crate::span::Span::new(10, 18);
+        let body = HirBody {
+            module: "ownership".into(), name: "keep_for_successor".into(), owner: None,
+            entry: 0, exit: 1,
+            locals: vec![
+                HirBodyLocal { id: source, name: "source".into(), ty: callback_type.clone(), declaration_span: source_span, parameter: true },
+                HirBodyLocal { id: owned, name: "owned".into(), ty: callback_type.clone(), declaration_span: owned_span, parameter: false },
+            ],
+            blocks: vec![
+                HirBasicBlock {
+                    id: 0,
+                    operations: vec![HirBodyOperation {
+                        statement: S::VariableDeclaration {
+                            name: "owned".into(), declared_type: None,
+                            value: E::Identifier { name: "source".into(), span: Some(source_span) },
+                            span: owned_span,
+                        },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: source }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Goto(1),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![],
+                    terminator_call_references: vec![],
+                },
+                HirBasicBlock {
+                    id: 1,
+                    operations: vec![HirBodyOperation {
+                        statement: S::Expression { expression: E::Identifier { name: "owned".into(), span: Some(owned_span) }, span: owned_span },
+                        expression_types: vec![],
+                        local_references: vec![HirLocalReference { path: vec![0], local: owned }],
+                        call_references: vec![],
+                    }],
+                    terminator: T::Return(None),
+                    terminator_expression_types: vec![],
+                    terminator_local_references: vec![], terminator_call_references: vec![],
+                },
+            ],
+        };
+        let mut backend = LLVMBackend::new();
+        let ir = backend.emit_hir_body(&body, "keep_for_successor", &[callback_type], &HirType::Num)
+            .expect("parameter callable use should lower");
+        // `source` is HIR local 0 and a parameter: the caller keeps ownership of
+        // it, so the callee must never set its ownership flag. The release-if-owned
+        // cleanup emitted for it is then a runtime no-op and cannot free the
+        // caller's value.
+        let parameter_flag = "%hir_callable_owned_0";
+        let flag_stores: Vec<&str> = ir
+            .lines()
+            .filter(|line| line.contains("store i1") && line.contains(parameter_flag))
+            .collect();
+        assert!(!flag_stores.is_empty(), "the parameter's ownership flag should be initialised: {ir}");
+        assert!(
+            flag_stores.iter().all(|line| line.contains("store i1 false")),
+            "a borrowed callable parameter must never be marked owned: {ir}"
+        );
+        // The value the callee creates from it (`owned`, local 1) is retained and
+        // does become owned, which confirms the check above is not vacuous.
+        assert!(ir.contains("call void @fusion_callable_retain(%FusionCallable"));
+        assert!(ir.contains("store i1 true, ptr %hir_callable_owned_1"), "{ir}");
+    }
+
+    #[test]
     fn hir_callable_reassignment_releases_old_owned_value_and_return_cleans_locals() {
         use crate::hir::{
             HirBasicBlock, HirBody, HirBodyLocal, HirBodyOperation, HirExpression as E,
@@ -6101,6 +7501,10 @@ mod hir_layout_tests {
         assert!(ir.contains("%last_reference = icmp eq i64 %previous, 1"));
         assert!(ir.contains("define void @fusion_callable_retain(%FusionCallable %callable)"));
         assert!(ir.contains("define void @fusion_callable_release(%FusionCallable %callable)"));
+        assert!(ir.contains("define ptr @fusion_aggregate_alloc(i64 %bytes, ptr %destructor)"));
+        assert!(ir.contains("define void @fusion_aggregate_retain(ptr %aggregate)"));
+        assert!(ir.contains("define void @fusion_aggregate_release(ptr %aggregate)"));
+        assert!(ir.contains("call void %destructor(ptr %aggregate)"));
         assert!(ir.contains("call void @fusion_tuple_cleanup()"));
         assert!(ir.contains("call void %destructor(ptr %data)"));
         assert!(ir.contains("call void @fusion_heap_cleanup()"));
@@ -6917,7 +8321,8 @@ mod hir_layout_tests {
         let value = backend
             .emit_expr(&constructor, &mut constructor_ir)
             .unwrap();
-        assert!(constructor_ir.contains("call ptr @fusion_heap_alloc"));
+        assert!(constructor_ir.contains("call ptr @fusion_aggregate_alloc(i64"));
+        assert!(constructor_ir.contains("ptr @fusion_drop_struct_Fgeometry_Point"));
         assert!(constructor_ir.contains("getelementptr inbounds %fusion.struct.0"));
         assert!(constructor_ir.contains("store i64 7"));
 
@@ -6982,6 +8387,202 @@ mod hir_layout_tests {
         assert!(ir.contains("store i64 42"));
         assert!(ir.contains("store i32 1"));
         assert!(ir.contains("store ptr"));
+    }
+
+    #[test]
+    fn deeply_nested_struct_enum_aggregate_destruction_is_recursive() {
+        let mut backend = LLVMBackend::new();
+        let leaf = HirDefinitionId::new("model", "Leaf", HirDefinitionKind::Struct);
+        let boxed = HirDefinitionId::new("model", "Boxed", HirDefinitionKind::Enum);
+        let middle = HirDefinitionId::new("model", "Middle", HirDefinitionKind::Struct);
+        let outer = HirDefinitionId::new("model", "Outer", HirDefinitionKind::Struct);
+        let item = HirDefinitionId::scoped(
+            "model",
+            ["Boxed".into()],
+            "Item",
+            HirDefinitionKind::Variant,
+        );
+
+        for (name, identity) in [
+            ("Leaf", leaf.clone()),
+            ("Boxed", boxed.clone()),
+            ("Middle", middle.clone()),
+            ("Outer", outer.clone()),
+        ] {
+            backend
+                .type_definition_ids
+                .insert(format!("model_{}", name), identity);
+        }
+
+        backend
+            .llvm_type_names_by_id
+            .insert(leaf.clone(), "%fusion.struct.leaf".into());
+        backend
+            .llvm_type_names_by_id
+            .insert(boxed.clone(), "%fusion.enum.boxed".into());
+        backend
+            .llvm_type_names_by_id
+            .insert(middle.clone(), "%fusion.struct.middle".into());
+        backend
+            .llvm_type_names_by_id
+            .insert(outer.clone(), "%fusion.struct.outer".into());
+
+        backend.struct_layouts_by_id.insert(
+            leaf,
+            StructDefinition {
+                generic_parameters: Vec::new(),
+                fields: vec![(
+                    "callback".into(),
+                    Type::Function(vec![Type::Num], Box::new(Type::Num)),
+                )],
+            },
+        );
+        backend.struct_layouts_by_id.insert(
+            middle,
+            StructDefinition {
+                generic_parameters: Vec::new(),
+                fields: vec![("boxed".into(), Type::Enum("Boxed".into()))],
+            },
+        );
+        backend.struct_layouts_by_id.insert(
+            outer,
+            StructDefinition {
+                generic_parameters: Vec::new(),
+                fields: vec![("middle".into(), Type::Struct("Middle".into()))],
+            },
+        );
+
+        backend
+            .enum_variant_definition_ids
+            .insert(("model_Boxed".into(), "Item".into()), item.clone());
+        backend
+            .enum_variant_discriminants_by_id
+            .insert(item.clone(), 7);
+        backend
+            .enum_variant_layout_names_by_id
+            .insert(item.clone(), "%fusion.variant.boxed_item".into());
+        backend
+            .enum_payloads_by_id
+            .insert(item, vec![Type::Struct("Leaf".into())]);
+
+        backend.emit_struct_destructor_definitions();
+        let ir = &backend.module;
+
+        // The leaf owns a callable and releases it when its own final
+        // aggregate reference is destroyed.
+        assert!(ir.contains(
+            "define void @fusion_drop_struct_Fmodel_Leaf(ptr %aggregate)"
+        ));
+        assert!(ir.contains(
+            "call void @fusion_callable_release(%FusionCallable %field_value_0)"
+        ));
+
+        // The enum releases only its active payload's nested aggregate.
+        assert!(ir.contains(
+            "define void @fusion_drop_enum_Fmodel_Boxed(ptr %aggregate)"
+        ));
+        assert!(ir.contains(
+            "call void @fusion_aggregate_release(ptr %payload_aggregate_7_0)"
+        ));
+
+        // The middle and outer structs continue the same recursive release
+        // chain through the aggregate runtime's type-specific destructor slot.
+        assert!(ir.contains(
+            "define void @fusion_drop_struct_Fmodel_Middle(ptr %aggregate)"
+        ));
+        assert!(ir.contains(
+            "call void @fusion_aggregate_release(ptr %field_value_0)"
+        ));
+        assert!(ir.contains(
+            "define void @fusion_drop_struct_Fmodel_Outer(ptr %aggregate)"
+        ));
+    }
+
+    #[test]
+    fn enum_destructor_dispatches_to_active_variant_and_releases_callable_payload() {
+        let mut backend = LLVMBackend::new();
+        let enum_id = HirDefinitionId::new("model", "Event", HirDefinitionKind::Enum);
+        let callback_variant = HirDefinitionId::scoped(
+            "model", ["Event".into()], "Callback", HirDefinitionKind::Variant,
+        );
+        let number_variant = HirDefinitionId::scoped(
+            "model", ["Event".into()], "Number", HirDefinitionKind::Variant,
+        );
+        backend.type_definition_ids.insert("model_Event".into(), enum_id.clone());
+        backend.llvm_type_names_by_id.insert(enum_id.clone(), "%fusion.enum.event".into());
+        backend.enum_variant_definition_ids.insert(("model_Event".into(), "Callback".into()), callback_variant.clone());
+        backend.enum_variant_definition_ids.insert(("model_Event".into(), "Number".into()), number_variant.clone());
+        backend.enum_variant_discriminants_by_id.insert(callback_variant.clone(), 0);
+        backend.enum_variant_discriminants_by_id.insert(number_variant.clone(), 1);
+        backend.enum_variant_layout_names_by_id.insert(callback_variant.clone(), "%fusion.variant.event_callback".into());
+        backend.enum_variant_layout_names_by_id.insert(number_variant.clone(), "%fusion.variant.event_number".into());
+        backend.enum_payloads_by_id.insert(callback_variant, vec![Type::Function(vec![Type::Num], Box::new(Type::Num))]);
+        backend.enum_payloads_by_id.insert(number_variant, vec![Type::Num]);
+
+        backend.emit_struct_destructor_definitions();
+        let ir = &backend.module;
+        assert!(ir.contains("define void @fusion_drop_enum_Fmodel_Event(ptr %aggregate)"));
+        assert!(ir.contains("switch i32 %tag"));
+        assert!(ir.contains("call void @fusion_callable_release(%FusionCallable %payload_callable_0_0)"));
+        assert!(ir.contains("variant_1:"));
+    }
+
+    #[test]
+    fn enum_destructor_releases_nested_aggregate_payload_fields() {
+        let mut backend = LLVMBackend::new();
+        let inner = HirDefinitionId::new("model", "Inner", HirDefinitionKind::Struct);
+        let enum_id = HirDefinitionId::new("model", "Envelope", HirDefinitionKind::Enum);
+        let variant = HirDefinitionId::scoped(
+            "model", ["Envelope".into()], "Item", HirDefinitionKind::Variant,
+        );
+        backend.type_definition_ids.insert("model_Inner".into(), inner.clone());
+        backend.type_definition_ids.insert("model_Envelope".into(), enum_id.clone());
+        backend.llvm_type_names_by_id.insert(inner.clone(), "%fusion.struct.inner".into());
+        backend.llvm_type_names_by_id.insert(enum_id, "%fusion.enum.envelope".into());
+        backend.struct_layouts_by_id.insert(inner, StructDefinition {
+            generic_parameters: Vec::new(), fields: vec![("value".into(), Type::Num)],
+        });
+        backend.enum_variant_definition_ids.insert(("model_Envelope".into(), "Item".into()), variant.clone());
+        backend.enum_variant_discriminants_by_id.insert(variant.clone(), 0);
+        backend.enum_variant_layout_names_by_id.insert(variant.clone(), "%fusion.variant.envelope_item".into());
+        backend.enum_payloads_by_id.insert(variant, vec![Type::Struct("Inner".into())]);
+
+        backend.emit_struct_destructor_definitions();
+        assert!(backend.module.contains("call void @fusion_aggregate_release(ptr %payload_aggregate_0_0)"));
+    }
+
+    #[test]
+    fn enum_constructor_installs_destructor_and_retains_copied_aggregate_payload() {
+        let mut backend = LLVMBackend::new();
+        let inner = HirDefinitionId::new("model", "Inner", HirDefinitionKind::Struct);
+        let enum_id = HirDefinitionId::new("model", "Envelope", HirDefinitionKind::Enum);
+        let variant = HirDefinitionId::scoped(
+            "model", ["Envelope".into()], "Item", HirDefinitionKind::Variant,
+        );
+        backend.type_definition_ids.insert("model_Inner".into(), inner.clone());
+        backend.type_definition_ids.insert("model_Envelope".into(), enum_id.clone());
+        backend.llvm_type_names_by_id.insert(inner.clone(), "%fusion.struct.inner".into());
+        backend.llvm_type_names_by_id.insert(enum_id, "%fusion.enum.envelope".into());
+        backend.enum_variant_definition_ids.insert(("model_Envelope".into(), "Item".into()), variant.clone());
+        backend.enum_variant_discriminants_by_id.insert(variant.clone(), 0);
+        backend.enum_variant_layout_names_by_id.insert(variant.clone(), "%fusion.variant.envelope_item".into());
+        backend.enum_payloads_by_id.insert(variant, vec![Type::Struct("Inner".into())]);
+        backend.locals.insert("child".into(), (LlType::Ptr, "%child.slot".into()));
+        backend.nominal_types_by_local.insert("child".into(), inner);
+
+        let expression = Expression::EnumConstructor {
+            enum_name: "model_Envelope".into(),
+            variant: "Item".into(),
+            arguments: vec![Expression::Identifier {
+                name: "child".into(),
+                span: crate::span::Span::new(1, 6),
+            }],
+            span: crate::span::Span::new(0, 10),
+        };
+        let mut ir = String::new();
+        backend.emit_expr(&expression, &mut ir).expect("enum constructor should lower");
+        assert!(ir.contains("call void @fusion_aggregate_retain(ptr "));
+        assert!(ir.contains("ptr @fusion_drop_enum_Fmodel_Envelope"));
     }
 
     #[test]

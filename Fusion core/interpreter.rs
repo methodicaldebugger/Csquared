@@ -1955,17 +1955,27 @@ impl Interpreter {
                 name,
                 declared_type,
                 value,
+                storage,
                 ..
             } => {
                 let result = self.evaluate(value);
 
+                let label = if *storage == StorageClass::Const {
+                    "Constant"
+                } else {
+                    "Static"
+                };
                 self.check_value_type(
-                    &format!("Constant '{}' type error", name),
+                    &format!("{} '{}' type error", label, name),
                     declared_type.as_deref(),
                     &result,
                 );
 
-                self.environment.declare(name.clone(), result, false);
+                // `const` and `static` are immutable after this point; only `static mut`
+                // may be assigned (by any function, since module-level bindings live in the
+                // outermost scope).
+                self.environment
+                    .declare(name.clone(), result, storage.is_mutable());
 
                 Flow::Normal
             }

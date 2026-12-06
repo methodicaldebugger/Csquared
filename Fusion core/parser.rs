@@ -790,6 +790,10 @@ impl Parser {
                 Ok(Some(self.parse_foreign_block()?))
             }
 
+            Token::Identifier(name) if name == "static" && self.static_declaration_follows() => {
+                Ok(Some(self.parse_static()?))
+            }
+
             Token::Await => self.error("'await' must be used as an expression"),
 
             Token::Identifier(_)
@@ -891,6 +895,75 @@ impl Parser {
             name_span,
             declared_type,
             value,
+            storage: StorageClass::Const,
+            span: self.span_from(start),
+        })
+    }
+
+    // ------------------------------------------------------------
+    // static / static mut
+    // ------------------------------------------------------------
+
+    /// `static` and `mut` are contextual keywords, like `extern`: `static` starts a declaration
+    /// only when an identifier (or `mut` and an identifier) follows, so a variable that happens
+    /// to be called `static` keeps working.
+    fn static_declaration_follows(&self) -> bool {
+        match self.peek_at(self.position + 1) {
+            Some(Token::Identifier(next)) if next == "mut" => {
+                matches!(self.peek_at(self.position + 2), Some(Token::Identifier(_)))
+            }
+            Some(Token::Identifier(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// `static NAME [: type] = expr` and `static mut NAME [: type] = expr`.
+    fn parse_static(&mut self) -> Result<Statement, ParseError> {
+        if self.function_depth > 0 {
+            return self.error("'static' declarations are only allowed at module level");
+        }
+
+        let start = self.current_span().start;
+        self.advance();
+
+        let storage = if matches!(self.current(), Token::Identifier(word) if word == "mut") {
+            self.advance();
+            StorageClass::StaticMut
+        } else {
+            StorageClass::Static
+        };
+
+        let name_span = self.current_span();
+
+        let name = match self.current() {
+            Token::Identifier(name) => {
+                let name = name.clone();
+                self.advance();
+                name
+            }
+            _ => {
+                return self.error("Expected identifier after 'static'");
+            }
+        };
+
+        let declared_type = if self.consume(&Token::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+
+        if !self.consume(&Token::Equal) {
+            return self.error("Expected '=' in static declaration: module-level storage must be initialized");
+        }
+
+        let value = self.parse_expression()?;
+
+        Ok(Statement::ConstDeclaration {
+            name,
+            name_span,
+            declared_type,
+            value,
+            storage,
             span: self.span_from(start),
         })
     }
@@ -1160,6 +1233,42 @@ impl Parser {
     fn parse_expression_statement(&mut self) -> Result<Statement, ParseError> {
         let start = self.current_span().start;
         let expression = self.parse_expression()?;
+
+        // Compound assignment: `x += e` is `x = x + e`. The target expression is evaluated
+        // twice, so a target with side effects (`items[next()] += 1`) is not supported.
+        let compound = match self.current() {
+            Token::PlusEqual => Some(Operator::Plus),
+            Token::MinusEqual => Some(Operator::Minus),
+            Token::StarEqual => Some(Operator::Multiply),
+            Token::SlashEqual => Some(Operator::Divide),
+            _ => None,
+        };
+        if let Some(operator) = compound {
+            if !matches!(
+                expression,
+                Expression::Identifier { .. }
+                    | Expression::Property { .. }
+                    | Expression::Index { .. }
+            ) {
+                return self.error(
+                    "The left side of a compound assignment must be a variable, field or element",
+                );
+            }
+            self.advance();
+            let right = self.parse_expression()?;
+            let value_span = expression.span().merge(right.span());
+            let value = Expression::Binary {
+                left: Box::new(expression.clone()),
+                operator,
+                right: Box::new(right),
+                span: value_span,
+            };
+            return Ok(Statement::Assignment {
+                target: expression,
+                value,
+                span: self.span_from(start),
+            });
+        }
 
         if self.consume(&Token::Equal) {
             let value = self.parse_expression()?;

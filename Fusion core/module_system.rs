@@ -274,7 +274,8 @@ impl Loader {
                 }
                 continue;
             }
-            let name = ["fn ", "async fn ", "struct ", "enum ", "trait ", "const "]
+            // `static mut ` must precede `static `, or the declared name would be read as `mut`.
+            let name = ["fn ", "async fn ", "struct ", "enum ", "trait ", "const ", "static mut ", "static "]
                 .iter()
                 .find_map(|prefix| {
                     item.strip_prefix(prefix).map(|tail| {
@@ -791,6 +792,21 @@ pub fn lower_project_trait_constant_namespaces(
                     &mut HashSet::new(),
                 ) {
                     let internal = mangle_constant(&provider.name, &symbol);
+                    if !import.selected.is_empty()
+                        && module_declares_static_mut(provider, &symbol)
+                    {
+                        return Err(format!(
+                            "cannot import `static mut` '{symbol}' by name from module '{module_name}': \
+                             import the module and access it as `{module_alias}.{symbol}` so the declaring \
+                             module stays visible at every use",
+                            module_name = provider.name,
+                            module_alias = import
+                                .path
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&import.path),
+                        ));
+                    }
                     if !import.selected.is_empty() && !local_constant_names.contains(&symbol) {
                         if let Some(previous) =
                             imported_constants.insert(symbol.clone(), internal.clone())
@@ -882,6 +898,20 @@ pub fn mangle_constant(module: &str, name: &str) -> String {
 fn reexport_allows(import: &ModuleImport, symbol: &str) -> bool {
     import.re_exported
         && (import.selected.is_empty() || import.selected.iter().any(|name| name == symbol))
+}
+
+/// Whether `module` itself declares `symbol` as `static mut`.
+fn module_declares_static_mut(module: &ModuleUnit, symbol: &str) -> bool {
+    module.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::ConstDeclaration {
+                name,
+                storage: crate::ast::StorageClass::StaticMut,
+                ..
+            } if name == symbol
+        )
+    })
 }
 
 fn find_exported_constant_provider<'a>(
