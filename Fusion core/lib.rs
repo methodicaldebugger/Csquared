@@ -5485,6 +5485,7 @@ pub fn make_failure(message: string) -> model.Outcome:
                     // with the BDWGC import libraries. Request the UCRT explicitly so
                     // Fusion's emitted printf/puts/strcmp calls resolve consistently.
 
+
                     let dll = std::env::var_os("FUSION_BDWGC_DLL")
                         .map(std::path::PathBuf::from)
                         .expect("FUSION_GC_BACKEND=bdwgc requires FUSION_BDWGC_DLL");

@@ -178,6 +178,10 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <Project>{9B3C4529-152B-302E-B74B-03964D9E226D}</Project>
       <Name>fusion_memory_bdwgc</Name>
     </ProjectReference>
+    <ProjectReference Include="C:\Users\zapla\OneDrive\Namizje\programming\rust\fusion\Fusion core\runtime\memory\build\fusion_memory_finalizer_smoke.vcxproj">
+      <Project>{7615866E-3651-375B-B2D2-2DD8A23D2D1A}</Project>
+      <Name>fusion_memory_finalizer_smoke</Name>
+    </ProjectReference>
     <ProjectReference Include="C:\Users\zapla\OneDrive\Namizje\programming\rust\fusion\Fusion core\runtime\memory\build\fusion_memory_smoke.vcxproj">
       <Project>{253B47CB-F252-3BFC-9569-8AECDCC75D40}</Project>
       <Name>fusion_memory_smoke</Name>

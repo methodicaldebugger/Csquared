@@ -144,11 +144,16 @@ fn configure_native_heap_runtime(runtime_ir: &str, use_bdwgc: bool) -> String {
         return runtime_ir.to_string();
     }
 
-    // Keep the existing arena linkage as an additional conservative root set
-    // while native managed-reference storage paths are migrated and audited.
-    // Both aggregate/closure allocations and tuple backing storage use scanned
-    // GC allocations in this mode.
+    // Both aggregate/closure allocations and tuple backing storage use
+    // scanned GC allocations in this mode. Tuple storage keeps its own root
+    // list for now; aggregate/closure allocations no longer need an arena
+    // root because their reachable references live in scanned memory/roots.
     let configured = runtime_ir
+        .replace("@fusion_heap_head = global ptr null\n", "")
+        .replace(
+            "  %next_slot = getelementptr inbounds i64, ptr %raw, i64 1\n  %old_head = load ptr, ptr @fusion_heap_head\n  %old_int = ptrtoint ptr %old_head to i64\n  store i64 %old_int, ptr %next_slot, align 8\n  store ptr %raw, ptr @fusion_heap_head\n",
+            "",
+        )
         .replace(
             "  %raw = call ptr @malloc(i64 %total)",
             "  %raw = call ptr @fusion_mem_alloc(i64 %total)",
@@ -168,7 +173,7 @@ fn configure_native_heap_runtime(runtime_ir: &str, use_bdwgc: bool) -> String {
         );
     let gc_finalizer = r#"; BDWGC callback for aggregate and closure allocations.
 ; The collector passes the allocation base. fusion_heap_alloc reserves the first
-; 16 bytes for its arena link, followed by the logical refcount/destructor header.
+; 16 bytes as a stable prefix, followed by the logical refcount/destructor header.
 define void @fusion_heap_gc_finalizer(ptr %base, ptr %client_data) {
 entry:
   %header = getelementptr inbounds i8, ptr %base, i64 16
@@ -188,8 +193,8 @@ exit:
     let configured = format!("{}\n{}", configured, gc_finalizer);
     let gc_arena_cleanup = r#"define void @fusion_heap_cleanup() {
 entry:
-  ; BDWGC owns the physical storage. Keep the arena root list intact until
-  ; process exit so values hidden in integer-encoded tuple slots stay live.
+  ; Aggregate and closure allocations are no longer rooted by a program-wide
+  ; linked list. BDWGC reclaims them when no scanned root/reference remains.
   ret void
 }"#;
     // Replace the cleanup function by its boundaries rather than matching its
@@ -681,7 +686,7 @@ impl LLVMBackend {
             self.module.push_str(&definition);
         }
 
-        // Enum payload records are separately allocated arena objects. The enum
+        // Enum payload records are separately allocated managed objects. The enum
         // itself owns the active payload; its destructor dispatches by tag and
         // releases only the fields belonging to that active variant.
         let mut enums: Vec<_> = self
@@ -980,9 +985,8 @@ entry:
 
 ; Closure environment header (immediately before the payload):
 ;   [i64 atomic reference count][ptr destructor][capture payload]
-; The arena remains the physical owner until program exit. When the logical
-; count reaches zero, the destructor releases callable values retained by the
-; environment; storage itself is reclaimed by fusion_heap_cleanup.
+; In BDWGC mode the allocation is collector-managed. Explicit release invokes
+; the destructor at refcount zero; the GC finalizer handles unreachable cycles.
 define ptr @fusion_closure_env_alloc(i64 %bytes) {
 entry:
   %allocation_bytes = add i64 %bytes, 16
@@ -1046,9 +1050,9 @@ entry:
 
 ; Nominal aggregate header immediately precedes the user-visible payload:
 ;   [i64 atomic reference count][ptr destructor][aggregate payload]
-; The arena remains the physical owner until program exit. Reaching zero
-; invokes the type-specific destructor exactly once; arena cleanup reclaims
-; the backing allocation later.
+; In BDWGC mode the allocation is collector-managed. Explicit release invokes
+; the type-specific destructor at refcount zero; the finalizer handles objects
+; that become unreachable while still carrying cyclic references.
 define ptr @fusion_aggregate_alloc(i64 %bytes, ptr %destructor) {
 entry:
   %allocation_bytes = add i64 %bytes, 16
@@ -6225,12 +6229,21 @@ mod hir_layout_tests {
     use crate::hir::{HirDefinitionId, HirDefinitionKind};
 
     #[test]
-    fn bdwgc_heap_runtime_uses_scanned_allocations_and_keeps_arena_roots() {
-        let runtime = r#"define ptr @fusion_heap_alloc(i64 %bytes) {
+    fn bdwgc_heap_runtime_uses_scanned_allocations_without_aggregate_arena_roots() {
+        let runtime = r#"@fusion_tuple_head = global ptr null
+@fusion_heap_head = global ptr null
+
+define ptr @fusion_heap_alloc(i64 %bytes) {
 entry:
   %total = add i64 %bytes, 16
   %raw = call ptr @malloc(i64 %total)
-  ret ptr %raw
+  %next_slot = getelementptr inbounds i64, ptr %raw, i64 1
+  %old_head = load ptr, ptr @fusion_heap_head
+  %old_int = ptrtoint ptr %old_head to i64
+  store i64 %old_int, ptr %next_slot, align 8
+  store ptr %raw, ptr @fusion_heap_head
+  %data = getelementptr inbounds i8, ptr %raw, i64 16
+  ret ptr %data
 }
 
 define void @fusion_heap_cleanup() {
@@ -6243,6 +6256,11 @@ define ptr @fusion_tuple_new(i64 %count) {
 entry:
   %bytes = mul i64 %count, 8
   %raw = call ptr @malloc(i64 %bytes)
+  %next_slot = getelementptr inbounds i64, ptr %raw, i64 1
+  %old_head = load ptr, ptr @fusion_tuple_head
+  %old_int = ptrtoint ptr %old_head to i64
+  store i64 %old_int, ptr %next_slot, align 8
+  store ptr %raw, ptr @fusion_tuple_head
   ret ptr %raw
 }
 
@@ -6254,8 +6272,12 @@ entry:
 }"#;
         let configured = configure_native_heap_runtime(runtime, true);
         assert!(configured.contains("call ptr @fusion_mem_alloc(i64 %total)"));
-        assert!(!configured.contains("define void @fusion_heap_cleanup() {\nentry:\n  call void @free"));
-        assert!(configured.contains("Keep the arena root list intact until"));
+        assert!(configured.contains("%data = getelementptr inbounds i8, ptr %raw, i64 16"));
+        assert!(!configured.contains("@fusion_heap_head"));
+        assert!(!configured.contains("store ptr %raw, ptr @fusion_heap_head"));
+        assert!(configured.contains("define void @fusion_heap_cleanup() {\nentry:\n  ; Aggregate and closure allocations are no longer rooted"));
+        assert!(configured.contains("@fusion_tuple_head = global ptr null"));
+        assert!(configured.contains("store ptr %raw, ptr @fusion_tuple_head"));
         assert!(configured.contains("call ptr @fusion_mem_alloc(i64 %bytes)"));
         assert!(configured.contains("call void @fusion_mem_free(ptr %raw)"));
         assert!(configured.contains("@fusion_heap_gc_finalizer(ptr %base, ptr %client_data)"));

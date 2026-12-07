@@ -70,9 +70,22 @@ target_link_libraries(fusion_memory_smoke
     PRIVATE fusion_memory_bdwgc
 )
 
+# Collector-specific lifecycle tests exercise actual finalizer invocation and
+# the distinction between scanned and atomic allocations.
+add_executable(fusion_memory_finalizer_smoke
+    tests/finalizer_smoke.c
+)
+target_include_directories(fusion_memory_finalizer_smoke
+    PRIVATE "${BDWGC_INCLUDE_DIR}"
+)
+target_link_libraries(fusion_memory_finalizer_smoke
+    PRIVATE fusion_memory_bdwgc
+)
+
 enable_testing()
 add_test(NAME fusion_memory_system_smoke COMMAND fusion_memory_system_smoke)
 add_test(NAME fusion_memory_smoke COMMAND fusion_memory_smoke)
+add_test(NAME fusion_memory_finalizer_smoke COMMAND fusion_memory_finalizer_smoke)
 
 if(WIN32)
     find_file(BDWGC_RUNTIME_DLL
@@ -88,6 +101,11 @@ if(WIN32)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${BDWGC_RUNTIME_DLL}"
                 "$<TARGET_FILE_DIR:fusion_memory_smoke>"
+        )
+        add_custom_command(TARGET fusion_memory_finalizer_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${BDWGC_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:fusion_memory_finalizer_smoke>"
         )
     else()
         message(FATAL_ERROR
