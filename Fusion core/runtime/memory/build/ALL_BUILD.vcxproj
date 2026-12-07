@@ -182,6 +182,14 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <Project>{253B47CB-F252-3BFC-9569-8AECDCC75D40}</Project>
       <Name>fusion_memory_smoke</Name>
     </ProjectReference>
+    <ProjectReference Include="C:\Users\zapla\OneDrive\Namizje\programming\rust\fusion\Fusion core\runtime\memory\build\fusion_memory_system.vcxproj">
+      <Project>{91150A6A-2703-39FC-BB3C-A0FF0F16951B}</Project>
+      <Name>fusion_memory_system</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\zapla\OneDrive\Namizje\programming\rust\fusion\Fusion core\runtime\memory\build\fusion_memory_system_smoke.vcxproj">
+      <Project>{BF7D4661-DB7A-3DD7-BB3C-3D56807D7F28}</Project>
+      <Name>fusion_memory_system_smoke</Name>
+    </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

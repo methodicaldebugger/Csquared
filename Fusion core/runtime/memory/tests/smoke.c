@@ -15,6 +15,14 @@ struct test_node {
  */
 static struct test_node * volatile root;
 
+static unsigned finalizer_calls;
+
+static void count_finalizer(void *object, void *client_data) {
+    (void)object;
+    (void)client_data;
+    ++finalizer_calls;
+}
+
 int main(void) {
     struct test_node *child;
     unsigned char *bytes;
@@ -31,6 +39,7 @@ int main(void) {
     root->value = 0xF0510u;
     child->value = 0xC011EC7u;
     root->child = child;
+    fusion_mem_register_finalizer(root, count_finalizer);
 
     bytes = (unsigned char *)fusion_mem_alloc_atomic(32);
     assert(bytes != NULL);
@@ -51,5 +60,6 @@ int main(void) {
     assert(root->child->value == 0xC011EC7u);
     assert(bytes[0] == 0x5a);
 
+    assert(finalizer_calls == 0);
     return 0;
 }

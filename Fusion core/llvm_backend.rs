@@ -139,6 +139,77 @@ pub struct LLVMBackend {
     current_is_main: bool,
 }
 
+fn configure_native_heap_runtime(runtime_ir: &str, use_bdwgc: bool) -> String {
+    if !use_bdwgc {
+        return runtime_ir.to_string();
+    }
+
+    // Keep the existing arena linkage as an additional conservative root set
+    // while native managed-reference storage paths are migrated and audited.
+    // Both aggregate/closure allocations and tuple backing storage use scanned
+    // GC allocations in this mode.
+    let configured = runtime_ir
+        .replace(
+            "  %raw = call ptr @malloc(i64 %total)",
+            "  %raw = call ptr @fusion_mem_alloc(i64 %total)",
+        )
+        // Tuple/array backing storage is scanned as well: its slots can hold
+        // pointer values, including pointer-to-integer encoded references.
+        .replace(
+            "  %raw = call ptr @malloc(i64 %bytes)",
+            "  %raw = call ptr @fusion_mem_alloc(i64 %bytes)",
+        )
+        // Keep tuple destructors and list traversal, but let the selected
+        // backend decide whether the storage is physically freed. BDWGC's
+        // implementation is intentionally a no-op.
+        .replace(
+            "  call void @free(ptr %raw)",
+            "  call void @fusion_mem_free(ptr %raw)",
+        );
+    let gc_finalizer = r#"; BDWGC callback for aggregate and closure allocations.
+; The collector passes the allocation base. fusion_heap_alloc reserves the first
+; 16 bytes for its arena link, followed by the logical refcount/destructor header.
+define void @fusion_heap_gc_finalizer(ptr %base, ptr %client_data) {
+entry:
+  %header = getelementptr inbounds i8, ptr %base, i64 16
+  %destructor_slot = getelementptr inbounds i8, ptr %header, i64 8
+  ; Claim the destructor exactly once. Explicit refcount release uses the same
+  ; atomic exchange before invoking it.
+  %destructor = atomicrmw xchg ptr %destructor_slot, ptr null acq_rel
+  %has_destructor = icmp ne ptr %destructor, null
+  br i1 %has_destructor, label %run_destructor, label %exit
+run_destructor:
+  %payload = getelementptr inbounds i8, ptr %header, i64 16
+  call void %destructor(ptr %payload)
+  br label %exit
+exit:
+  ret void
+}"#;
+    let configured = format!("{}\n{}", configured, gc_finalizer);
+    let gc_arena_cleanup = r#"define void @fusion_heap_cleanup() {
+entry:
+  ; BDWGC owns the physical storage. Keep the arena root list intact until
+  ; process exit so values hidden in integer-encoded tuple slots stay live.
+  ret void
+}"#;
+    // Replace the cleanup function by its boundaries rather than matching its
+    // entire body. This keeps the transformation robust to harmless changes
+    // in the system-backend cleanup implementation.
+    let Some(cleanup_start) = configured.find("define void @fusion_heap_cleanup() {") else {
+        return configured;
+    };
+    let Some(cleanup_end_relative) = configured[cleanup_start..].find("\n}") else {
+        return configured;
+    };
+    let cleanup_end = cleanup_start + cleanup_end_relative + 2;
+    format!(
+        "{}{}{}",
+        &configured[..cleanup_start],
+        gc_arena_cleanup,
+        &configured[cleanup_end..],
+    )
+}
+
 impl LLVMBackend {
     pub fn new() -> Self {
         Self {
@@ -879,9 +950,16 @@ impl LLVMBackend {
         out.push_str("declare i32 @strcmp(ptr, ptr)\n");
         out.push_str("declare ptr @malloc(i64)\n");
         out.push_str("declare void @free(ptr)\n");
+        let use_bdwgc = std::env::var("FUSION_GC_BACKEND")
+            .map(|value| value.eq_ignore_ascii_case("bdwgc"))
+            .unwrap_or(false);
+        if use_bdwgc {
+            out.push_str("declare ptr @fusion_mem_alloc(i64)\n");
+            out.push_str("declare void @fusion_mem_free(ptr)\n");
+            out.push_str("declare void @fusion_mem_register_finalizer(ptr, ptr)\n");
+        }
         out.push_str("declare void @llvm.trap()\n");
-        out.push_str(
-            r#"
+        let runtime_ir = r#"
 @fusion_tuple_head = global ptr null
 @fusion_heap_head = global ptr null
 
@@ -912,6 +990,9 @@ entry:
   store atomic i64 1, ptr %allocation release, align 8
   %destructor_slot = getelementptr inbounds i8, ptr %allocation, i64 8
   store ptr null, ptr %destructor_slot, align 8
+  ; The adapter resolves this interior header pointer to the GC allocation base.
+  ; The finalizer checks the destructor slot at collection time, after it is installed.
+  call void @fusion_mem_register_finalizer(ptr %allocation, ptr @fusion_heap_gc_finalizer)
   %environment = getelementptr inbounds i8, ptr %allocation, i64 16
   ret ptr %environment
 }
@@ -939,7 +1020,7 @@ release:
   br i1 %last_reference, label %destroy, label %exit
 destroy:
   %destructor_slot = getelementptr inbounds i8, ptr %environment, i64 -8
-  %destructor = load ptr, ptr %destructor_slot, align 8
+  %destructor = atomicrmw xchg ptr %destructor_slot, ptr null acq_rel
   %has_destructor = icmp ne ptr %destructor, null
   br i1 %has_destructor, label %run_destructor, label %exit
 run_destructor:
@@ -975,6 +1056,7 @@ entry:
   store atomic i64 1, ptr %header release, align 8
   %destructor_slot = getelementptr inbounds i8, ptr %header, i64 8
   store ptr %destructor, ptr %destructor_slot, align 8
+  call void @fusion_mem_register_finalizer(ptr %header, ptr @fusion_heap_gc_finalizer)
   %payload = getelementptr inbounds i8, ptr %header, i64 16
   ret ptr %payload
 }
@@ -1002,7 +1084,7 @@ release:
   br i1 %last_reference, label %destroy, label %exit
 destroy:
   %destructor_slot = getelementptr inbounds i8, ptr %aggregate, i64 -8
-  %destructor = load ptr, ptr %destructor_slot, align 8
+  %destructor = atomicrmw xchg ptr %destructor_slot, ptr null acq_rel
   %has_destructor = icmp ne ptr %destructor, null
   br i1 %has_destructor, label %run_destructor, label %exit
 run_destructor:
@@ -1081,8 +1163,9 @@ entry:
   %length = load i64, ptr %header, align 8
   ret i64 %length
 }
-"#,
-        );
+"#;
+        let runtime_ir = configure_native_heap_runtime(runtime_ir, use_bdwgc);
+        out.push_str(&runtime_ir);
         out.push_str("\n");
         Ok(out)
     }
@@ -6140,6 +6223,50 @@ fn llvm_escape(s: &str) -> String {
 mod hir_layout_tests {
     use super::*;
     use crate::hir::{HirDefinitionId, HirDefinitionKind};
+
+    #[test]
+    fn bdwgc_heap_runtime_uses_scanned_allocations_and_keeps_arena_roots() {
+        let runtime = r#"define ptr @fusion_heap_alloc(i64 %bytes) {
+entry:
+  %total = add i64 %bytes, 16
+  %raw = call ptr @malloc(i64 %total)
+  ret ptr %raw
+}
+
+define void @fusion_heap_cleanup() {
+entry:
+  call void @free(ptr null)
+  ret void
+}
+
+define ptr @fusion_tuple_new(i64 %count) {
+entry:
+  %bytes = mul i64 %count, 8
+  %raw = call ptr @malloc(i64 %bytes)
+  ret ptr %raw
+}
+
+define void @fusion_tuple_cleanup() {
+entry:
+  %raw = call ptr @malloc(i64 8)
+  call void @free(ptr %raw)
+  ret void
+}"#;
+        let configured = configure_native_heap_runtime(runtime, true);
+        assert!(configured.contains("call ptr @fusion_mem_alloc(i64 %total)"));
+        assert!(!configured.contains("define void @fusion_heap_cleanup() {\nentry:\n  call void @free"));
+        assert!(configured.contains("Keep the arena root list intact until"));
+        assert!(configured.contains("call ptr @fusion_mem_alloc(i64 %bytes)"));
+        assert!(configured.contains("call void @fusion_mem_free(ptr %raw)"));
+        assert!(configured.contains("@fusion_heap_gc_finalizer(ptr %base, ptr %client_data)"));
+        assert!(configured.contains("atomicrmw xchg ptr %destructor_slot, ptr null acq_rel"));
+    }
+
+    #[test]
+    fn system_heap_runtime_is_left_unchanged() {
+        let runtime = "  %raw = call ptr @malloc(i64 %total)";
+        assert_eq!(configure_native_heap_runtime(runtime, false), runtime);
+    }
 
     #[test]
     fn struct_destructor_releases_callable_fields() {

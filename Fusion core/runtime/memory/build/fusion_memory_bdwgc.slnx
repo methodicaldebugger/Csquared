@@ -11,6 +11,8 @@
 		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
 		<BuildDependency Project="fusion_memory_bdwgc.vcxproj"/>
 		<BuildDependency Project="fusion_memory_smoke.vcxproj"/>
+		<BuildDependency Project="fusion_memory_system.vcxproj"/>
+		<BuildDependency Project="fusion_memory_system_smoke.vcxproj"/>
 		<Build Solution="Debug|*" Project="false"/>
 		<Build Solution="Release|*" Project="false"/>
 		<Build Solution="MinSizeRel|*" Project="false"/>
@@ -30,5 +32,12 @@
 	<Project Path="fusion_memory_smoke.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="253b47cb-f252-3bfc-9569-8aecdcc75d40">
 		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
 		<BuildDependency Project="fusion_memory_bdwgc.vcxproj"/>
+	</Project>
+	<Project Path="fusion_memory_system.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="91150a6a-2703-39fc-bb3c-a0ff0f16951b">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+	</Project>
+	<Project Path="fusion_memory_system_smoke.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="bf7d4661-db7a-3dd7-bb3c-3d56807d7f28">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="fusion_memory_system.vcxproj"/>
 	</Project>
 </Solution>

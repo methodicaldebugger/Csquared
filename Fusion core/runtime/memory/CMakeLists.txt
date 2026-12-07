@@ -46,6 +46,22 @@ target_link_libraries(fusion_memory_bdwgc
     PUBLIC "${BDWGC_LIBRARY}"
 )
 
+# Backend-neutral system allocator. This is the compatibility/default
+# implementation for native builds that do not enable a tracing collector.
+add_library(fusion_memory_system STATIC
+    system_backend.c
+)
+target_include_directories(fusion_memory_system
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_executable(fusion_memory_system_smoke
+    tests/system_smoke.c
+)
+target_link_libraries(fusion_memory_system_smoke
+    PRIVATE fusion_memory_system
+)
+
 add_executable(fusion_memory_smoke
     tests/smoke.c
 )
@@ -55,6 +71,7 @@ target_link_libraries(fusion_memory_smoke
 )
 
 enable_testing()
+add_test(NAME fusion_memory_system_smoke COMMAND fusion_memory_system_smoke)
 add_test(NAME fusion_memory_smoke COMMAND fusion_memory_smoke)
 
 if(WIN32)
