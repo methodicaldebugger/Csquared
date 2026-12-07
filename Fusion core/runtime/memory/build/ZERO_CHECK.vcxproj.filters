@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\zapla\OneDrive\Namizje\programming\rust\fusion\Fusion core\runtime\memory\build\CMakeFiles\3c563ec00df9d7999975190457e241ea\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{F6FF193E-D889-31F6-BC72-F06B0F049ACD}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

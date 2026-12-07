@@ -5446,13 +5446,63 @@ pub fn make_failure(message: string) -> model.Outcome:
             std::fs::write(&model_path, &model_ir).unwrap();
             std::fs::write(&consumer_path, &consumer_ir).unwrap();
             std::fs::write(&entry_path, &entry_ir).unwrap();
-            let link = std::process::Command::new("clang")
+            let mut link_command = std::process::Command::new("clang");
+            link_command.arg("-v");
+            link_command
                 .arg("-O0")
                 .arg(&entry_path)
                 .arg(&model_path)
-                .arg(&consumer_path)
-                .arg("-o")
-                .arg(&executable)
+                .arg(&consumer_path);
+
+            // Package-level native integration tests invoke Clang directly rather than
+            // going through main.rs::link_llvm. When BDWGC is enabled, they must link
+            // the same runtime libraries as ordinary native builds.
+            let use_bdwgc = std::env::var("FUSION_GC_BACKEND")
+                .map(|value| value.eq_ignore_ascii_case("bdwgc"))
+                .unwrap_or(false);
+            let bdwgc_dll = if use_bdwgc {
+                let memory_runtime = std::env::var_os("FUSION_MEMORY_RUNTIME_LIB")
+                    .map(std::path::PathBuf::from)
+                    .expect("FUSION_GC_BACKEND=bdwgc requires FUSION_MEMORY_RUNTIME_LIB");
+                let bdwgc_library = std::env::var_os("FUSION_BDWGC_LIBRARY")
+                    .map(std::path::PathBuf::from)
+                    .expect("FUSION_GC_BACKEND=bdwgc requires FUSION_BDWGC_LIBRARY");
+                assert!(
+                    memory_runtime.is_file(),
+                    "Fusion memory runtime library does not exist: {}",
+                    memory_runtime.display()
+                );
+                assert!(
+                    bdwgc_library.is_file(),
+                    "BDWGC import library does not exist: {}",
+                    bdwgc_library.display()
+                );
+                link_command.arg(memory_runtime).arg(bdwgc_library);
+
+                if cfg!(windows) {
+                    // Clang's direct-IR link path can omit the UCRT default library
+                    // directive when linking these pre-generated LLVM modules together
+                    // with the BDWGC import libraries. Request the UCRT explicitly so
+                    // Fusion's emitted printf/puts/strcmp calls resolve consistently.
+
+                    let dll = std::env::var_os("FUSION_BDWGC_DLL")
+                        .map(std::path::PathBuf::from)
+                        .expect("FUSION_GC_BACKEND=bdwgc requires FUSION_BDWGC_DLL");
+                    assert!(
+                        dll.is_file(),
+                        "BDWGC runtime DLL does not exist: {}",
+                        dll.display()
+                    );
+                    Some(dll)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            link_command.arg("-o").arg(&executable);
+            let link = link_command
                 .output()
                 .expect("start clang for aggregate package integration test");
             assert!(
@@ -5461,6 +5511,23 @@ pub fn make_failure(message: string) -> model.Outcome:
                 String::from_utf8_lossy(&link.stdout),
                 String::from_utf8_lossy(&link.stderr)
             );
+            if let Some(dll) = bdwgc_dll {
+                let destination = executable
+                    .parent()
+                    .expect("temporary executable should have a parent directory")
+                    .join(dll.file_name().expect("BDWGC DLL path should name a file"));
+                if dll != destination {
+                    std::fs::copy(&dll, &destination).unwrap_or_else(|error| {
+                        panic!(
+                            "could not copy BDWGC runtime DLL '{}' to '{}': {}",
+                            dll.display(),
+                            destination.display(),
+                            error
+                        )
+                    });
+                }
+            }
+
             let run = std::process::Command::new(&executable)
                 .output()
                 .expect("run native aggregate package integration executable");

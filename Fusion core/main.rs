@@ -120,6 +120,44 @@ fn find_clang() -> Result<PathBuf, String> {
     ))
 }
 
+fn bdwgc_link_config() -> Result<Option<(PathBuf, PathBuf, Option<PathBuf>)>, String> {
+    let backend = match env::var("FUSION_GC_BACKEND") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(error) => return Err(format!("could not read FUSION_GC_BACKEND: {}", error)),
+    };
+
+    if backend.eq_ignore_ascii_case("none") || backend.is_empty() {
+        return Ok(None);
+    }
+    if !backend.eq_ignore_ascii_case("bdwgc") {
+        return Err(format!(
+            "unsupported FUSION_GC_BACKEND '{}'; supported values are 'bdwgc' and 'none'",
+            backend
+        ));
+    }
+
+    let required_path = |variable: &str| -> Result<PathBuf, String> {
+        let value = env::var_os(variable)
+            .ok_or_else(|| format!("FUSION_GC_BACKEND=bdwgc requires {}", variable))?;
+        let path = PathBuf::from(value);
+        if !path.is_file() {
+            return Err(format!("{} does not exist: '{}'", variable, path.display()));
+        }
+        Ok(path)
+    };
+
+    let memory_runtime = required_path("FUSION_MEMORY_RUNTIME_LIB")?;
+    let bdwgc_library = required_path("FUSION_BDWGC_LIBRARY")?;
+    let runtime_dll = if cfg!(windows) {
+        Some(required_path("FUSION_BDWGC_DLL")?)
+    } else {
+        env::var_os("FUSION_BDWGC_DLL").map(PathBuf::from)
+    };
+
+    Ok(Some((memory_runtime, bdwgc_library, runtime_dll)))
+}
+
 fn link_llvm(inputs: &[String], output: &str) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("at least one LLVM input is required".into());
@@ -129,13 +167,14 @@ fn link_llvm(inputs: &[String], output: &str) -> Result<(), String> {
             return Err(format!("LLVM input '{}' does not exist", input));
         }
     }
+    let bdwgc = bdwgc_link_config()?;
     let clang = find_clang()?;
     let mut command = Command::new(&clang);
-    command
-        .args(linker_config::FLAGS)
-        .args(inputs)
-        .arg("-o")
-        .arg(output);
+    command.args(linker_config::FLAGS).args(inputs);
+    if let Some((memory_runtime, bdwgc_library, _)) = &bdwgc {
+        command.arg(memory_runtime).arg(bdwgc_library);
+    }
+    command.arg("-o").arg(output);
     let status = command
         .status()
         .map_err(|e| format!("could not start clang at '{}': {}", clang.display(), e))?;
@@ -144,6 +183,21 @@ fn link_llvm(inputs: &[String], output: &str) -> Result<(), String> {
             "clang failed while linking LLVM IR (using '{}')",
             clang.display()
         ));
+    }
+
+    if let Some((_, _, Some(runtime_dll))) = bdwgc {
+        let output_path = PathBuf::from(output);
+        let output_dir = output_path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let dll_name = runtime_dll.file_name()
+            .ok_or_else(|| "FUSION_BDWGC_DLL must name a file".to_string())?;
+        let destination = output_dir.join(dll_name);
+        if runtime_dll != destination {
+            fs::copy(&runtime_dll, &destination).map_err(|e| {
+                format!("could not copy BDWGC runtime DLL '{}' to '{}': {}",
+                    runtime_dll.display(), destination.display(), e)
+            })?;
+        }
     }
     Ok(())
 }

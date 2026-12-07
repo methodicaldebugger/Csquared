@@ -1,0 +1,18 @@
+Start testing: Dec 07 19:37 Srednjeevropski standardni cas
+----------------------------------------------------------
+1/1 Testing: fusion_memory_smoke
+1/1 Test: fusion_memory_smoke
+Command: "C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/Release/fusion_memory_smoke.exe"
+Directory: C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build
+"fusion_memory_smoke" start time: Dec 07 19:37 Srednjeevropski standardni cas
+Output:
+----------------------------------------------------------
+<end of output>
+Test time =   0.09 sec
+----------------------------------------------------------
+Test Passed.
+"fusion_memory_smoke" end time: Dec 07 19:37 Srednjeevropski standardni cas
+"fusion_memory_smoke" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Dec 07 19:37 Srednjeevropski standardni cas

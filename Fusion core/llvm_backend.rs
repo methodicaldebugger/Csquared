@@ -1858,9 +1858,19 @@ entry:
                 ret: LlType::I64,
             },
         );
+        let use_bdwgc = std::env::var("FUSION_GC_BACKEND")
+            .map(|value| value.eq_ignore_ascii_case("bdwgc"))
+            .unwrap_or(false);
+        if use_bdwgc {
+            self.module.push_str("declare void @fusion_mem_init()\n");
+        }
+
         let mut b = String::new();
         writeln!(b, "define i32 @main() {{").unwrap();
         writeln!(b, "entry:").unwrap();
+        if use_bdwgc {
+            writeln!(b, "  call void @fusion_mem_init()").unwrap();
+        }
         self.emit_statements(body, &mut b)?;
         writeln!(b, "  call void @fusion_tuple_cleanup()").unwrap();
         writeln!(b, "  call void @fusion_heap_cleanup()").unwrap();

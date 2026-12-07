@@ -1,0 +1,2 @@
+fusion_memory_smoke 1 0.0859893
+---

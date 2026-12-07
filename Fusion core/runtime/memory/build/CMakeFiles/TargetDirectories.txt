@@ -1,0 +1,5 @@
+C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/fusion_memory_bdwgc.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/fusion_memory_smoke.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/RUN_TESTS.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/ALL_BUILD.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/ZERO_CHECK.dir
