@@ -3,6 +3,7 @@ C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memo
 C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/fusion_memory_system_smoke.dir
 C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/fusion_memory_smoke.dir
 C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/fusion_memory_finalizer_smoke.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/fusion_heap_finalizer_smoke.dir
 C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/RUN_TESTS.dir
 C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/ALL_BUILD.dir
 C:/Users/zapla/OneDrive/Namizje/programming/rust/fusion/Fusion core/runtime/memory/build/CMakeFiles/ZERO_CHECK.dir

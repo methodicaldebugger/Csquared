@@ -82,10 +82,23 @@ target_link_libraries(fusion_memory_finalizer_smoke
     PRIVATE fusion_memory_bdwgc
 )
 
+# Exercise the exact header offsets and destructor-slot exchange used by
+# Fusion's generated aggregate/closure heap finalizer.
+add_executable(fusion_heap_finalizer_smoke
+    tests/fusion_heap_finalizer_smoke.c
+)
+target_include_directories(fusion_heap_finalizer_smoke
+    PRIVATE "${BDWGC_INCLUDE_DIR}"
+)
+target_link_libraries(fusion_heap_finalizer_smoke
+    PRIVATE fusion_memory_bdwgc
+)
+
 enable_testing()
 add_test(NAME fusion_memory_system_smoke COMMAND fusion_memory_system_smoke)
 add_test(NAME fusion_memory_smoke COMMAND fusion_memory_smoke)
 add_test(NAME fusion_memory_finalizer_smoke COMMAND fusion_memory_finalizer_smoke)
+add_test(NAME fusion_heap_finalizer_smoke COMMAND fusion_heap_finalizer_smoke)
 
 if(WIN32)
     find_file(BDWGC_RUNTIME_DLL
@@ -106,6 +119,11 @@ if(WIN32)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${BDWGC_RUNTIME_DLL}"
                 "$<TARGET_FILE_DIR:fusion_memory_finalizer_smoke>"
+        )
+        add_custom_command(TARGET fusion_heap_finalizer_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${BDWGC_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:fusion_heap_finalizer_smoke>"
         )
     else()
         message(FATAL_ERROR

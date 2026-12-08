@@ -141,7 +141,19 @@ pub struct LLVMBackend {
 
 fn configure_native_heap_runtime(runtime_ir: &str, use_bdwgc: bool) -> String {
     if !use_bdwgc {
-        return runtime_ir.to_string();
+        // Finalizer registration is a BDWGC-only operation. The shared runtime
+        // template contains these calls so the BDWGC transformation can retain
+        // them, but the system allocator must not emit references to either the
+        // adapter function or its collector callback.
+        return runtime_ir
+            .replace(
+                "  call void @fusion_mem_register_finalizer(ptr %allocation, ptr @fusion_heap_gc_finalizer)\n",
+                "",
+            )
+            .replace(
+                "  call void @fusion_mem_register_finalizer(ptr %header, ptr @fusion_heap_gc_finalizer)\n",
+                "",
+            );
     }
 
     // Both aggregate/closure allocations and tuple backing storage use
@@ -1705,6 +1717,14 @@ entry:
     }
 
     fn llvm_type_name(&self, n: &str) -> LlType {
+        // Function-type annotations use the native callable aggregate ABI.
+if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
+    let fusion_type = self.type_from_annotation(&annotation);
+
+    if matches!(fusion_type, Type::Function(_, _)) {
+        return LlType::Callable;
+    }
+}
         // The current native runtime represents Fusion integers as i64 and
         // floating-point values as double. Fixed-width source annotations are
         // recognized here; ABI-width lowering remains a separate backend step.
@@ -5962,7 +5982,7 @@ entry:
                 UnaryOperator::Not => LlType::I1,
                 _ => self.expr_type(expression),
             },
-            Expression::Closure { .. } => LlType::Ptr,
+            Expression::Closure { .. } => LlType::Callable,
             Expression::Identifier { name, span } => {
                 let key = (self.current_module.clone().unwrap_or_default(), span.start, span.end);
                 if self.function_value_references.contains_key(&key) {
@@ -6285,9 +6305,27 @@ entry:
     }
 
     #[test]
-    fn system_heap_runtime_is_left_unchanged() {
-        let runtime = "  %raw = call ptr @malloc(i64 %total)";
-        assert_eq!(configure_native_heap_runtime(runtime, false), runtime);
+    fn system_heap_runtime_does_not_reference_bdwgc_finalizers() {
+        let runtime = r#"define ptr @fusion_heap_alloc(i64 %bytes) {
+entry:
+  ret ptr null
+}
+
+define ptr @fusion_closure_env_alloc(i64 %bytes) {
+entry:
+  call void @fusion_mem_register_finalizer(ptr %allocation, ptr @fusion_heap_gc_finalizer)
+  ret ptr null
+}
+
+define ptr @fusion_aggregate_alloc(i64 %bytes, ptr %destructor) {
+entry:
+  call void @fusion_mem_register_finalizer(ptr %header, ptr @fusion_heap_gc_finalizer)
+  ret ptr null
+}"#;
+        let configured = configure_native_heap_runtime(runtime, false);
+        assert!(!configured.contains("fusion_mem_register_finalizer"));
+        assert!(!configured.contains("fusion_heap_gc_finalizer"));
+        assert!(configured.contains("define ptr @fusion_heap_alloc"));
     }
 
     #[test]

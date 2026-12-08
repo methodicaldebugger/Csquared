@@ -5364,6 +5364,22 @@ pub fn make_failure(message: string) -> model.Outcome:
         let consumer_ir =
             emit_llvm_package_with_package_roots(&entry, roots.clone(), &consumer_src).unwrap();
         let entry_ir = emit_llvm_entrypoint_with_package_roots(&entry, roots.clone()).unwrap();
+        let use_bdwgc = std::env::var("FUSION_GC_BACKEND")
+            .map(|value| value.eq_ignore_ascii_case("bdwgc"))
+            .unwrap_or(false);
+        if use_bdwgc {
+            assert!(
+                entry_ir.contains("define void @fusion_heap_gc_finalizer("),
+                "BDWGC entrypoint must include the heap finalizer definition"
+            );
+            assert!(entry_ir.contains("call void @fusion_mem_register_finalizer("));
+        } else {
+            assert!(
+                !entry_ir.contains("fusion_heap_gc_finalizer")
+                    && !entry_ir.contains("fusion_mem_register_finalizer"),
+                "system allocator entrypoint must not reference BDWGC finalizer symbols"
+            );
+        }
         let consumer_interface =
             emit_package_interface_with_package_roots(&entry, roots.clone(), &consumer_src)
                 .unwrap();

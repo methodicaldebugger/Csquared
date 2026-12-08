@@ -46,6 +46,8 @@ pub struct Parser {
     pending_statements: Vec<Statement>,
     /// Anonymous function bodies are hoisted, while closure expressions retain capture metadata.
     hoisted_functions: Vec<Statement>,
+    /// Named Fusion functions are resolved by symbol, not captured as lexical locals.
+    top_level_function_names: std::collections::HashSet<String>,
     lambda_counter: usize,
     /// Numbers the temporaries introduced by the `?` operator.
     try_counter: usize,
@@ -112,6 +114,15 @@ fn collect_expression_identifiers(expression: &Expression, output: &mut Vec<Stri
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned<Token>>) -> Self {
+         // Pre-scan named function declarations so closure capture discovery
+    // can distinguish direct function calls from local callable values.
+    let top_level_function_names = tokens
+        .windows(2)
+        .filter_map(|pair| match (&pair[0].node, &pair[1].node) {
+            (Token::Fn, Token::Identifier(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
         Self {
             tokens,
             position: 0,
@@ -124,6 +135,7 @@ impl Parser {
             loop_depth: 0,
             pending_statements: Vec::new(),
             hoisted_functions: Vec::new(),
+            top_level_function_names,
             lambda_counter: 0,
             try_counter: 0,
         }
@@ -3481,10 +3493,15 @@ impl Parser {
         let body = self.parse_expression()?;
         let span = self.span_from(start);
         let mut captures = Vec::new();
-        collect_expression_identifiers(&body, &mut captures);
-        let parameter_names: std::collections::HashSet<String> =
-            parameters.iter().map(|parameter| parameter.name.clone()).collect();
-        captures.retain(|capture| !parameter_names.contains(capture));
+collect_expression_identifiers(&body, &mut captures);
+
+// Direct calls to named Fusion functions are statically resolved.
+// They must not become hidden closure parameters.
+captures.retain(|capture| !self.top_level_function_names.contains(capture));
+
+let parameter_names: std::collections::HashSet<String> =
+    parameters.iter().map(|parameter| parameter.name.clone()).collect();
+captures.retain(|capture| !parameter_names.contains(capture));
         let mut seen = std::collections::HashSet::new();
         captures.retain(|capture| seen.insert(capture.clone()));
         let name = format!("__lambda_{}", self.lambda_counter);
