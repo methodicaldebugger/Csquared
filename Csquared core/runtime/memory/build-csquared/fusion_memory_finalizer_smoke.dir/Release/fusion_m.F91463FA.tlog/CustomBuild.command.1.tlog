@@ -1,0 +1,10 @@
+^C:\USERS\ZAPLA\ONEDRIVE\NAMIZJE\PROGRAMMING\RUST\CSQUARED\CSQUARED CORE\RUNTIME\MEMORY\CMAKELISTS.TXT
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" "-SC:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory" "-BC:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared" --check-stamp-file "C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/generate.stamp"
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

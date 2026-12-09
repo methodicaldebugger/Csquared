@@ -1,0 +1,222 @@
+!!!build bridges between communities!!!
+Fusion will turn your will into reality itself. You can build any type of software on the planet without leaving fusion. Fusion is extremely ambitious, it has many plugins, for every conceivable need possible. Every developer, chatbot, university, trillion euro corporation will benefit from it.
+
+Hello everyone, I would like to build Fusion(a brand new programming language).
+Fusion is an open-source programming language and compiler project with a long-term goal of making software ecosystems interoperate through one language, one toolchain, and one developer experience. The main idea here is knowledge interoperability. "Can a programmer's knowledge transfer across ecosystems?" "Fusion aims to do for programming ecosystems what SQL did for databases: provide a common interface across many underlying implementations." Fusion becomes the application-level language while other ecosystems become implementation-level resources. TO THE PROGRAMMER IT FEELS LIKE ONE LANGUAGE.
+With fusion a developer cann build 100% of all software on this entire planet(as it interoperates with most major ecosystems), no more installing multiple programming languages.
+
+Developers will ask: "I'll build it in Fusion. Which ecosystem is the best implementation for this specific capability?"
+When to switch to another language within Fusion? Only when you need capabilities that Fusion intentionally doesn't try to optimize for. These are almost always libraries, not entire applications. A beginner learns Fusion. An expert can access advanced ecosystems when they need them.
+Fusion source code stays Fusion. Foreign source code stays in its original files.
+No rewrite is necessary or installing foreign programming languages. Fusion's tooling handles the foreign side.
+
+Evergreen Technologies(me basically)
+Evergreen Technologies provides professional services that support organizations building software at scale:
+hosted cloud builds, enterprise collaboration features, managed package registries, commercial IDE features, long-term support subscriptions. These services are commercial, while the core Fusion language and ecosystem remain open.
+
+# plugins
+A beginner will install Fusion(the "Fusion core" folder), including foundry the package manager(foundry is similar to cargo and bazel the build system).
+This is Fusion vanilla/basic(everything else is a plugin(extra folders)). This will keep the initial install small. Users can also create third-party plugins, for which I am not responsible.
+
+The user could use the package manager(or manually) download and install plugins(folders). There are 2 types of plugins:
+The first type makes Fusion more ergonomic to use(but does not expand what could be built by Fusion): cloud builds(this one is very valuable, as cloud builds would avoid multiple local installs + without installing additional programming languages, without rewriting foreign source code into Fusion + provide appropriate environments for each foreign source file to build/execute the software of the planet, UI framework(to make it easier to build UI's across many OS. It provides reusable components for websites, desktop or mobile apps), repl + jupyter(useful for interactive development, experimentation, data analysis, and learning), AOT + JIT(They determine when code gets compiled into machine code so it can run on a processor, also AOT removes the need to install anything on the targeted device), SQLite support(useful when an application needs to store, query, and manage structured data locally without running a separate database server. It lets an application persist information between runs using a lightweight database, usually stored in a single file), actors system(when there is a need to handle many concurrent activities reliably, especially when those activities must be isolated from one another and recover from failures).
+
+The second type extends Fusions reach into existing ecosystems. Ideally Fusion would embed foreign source code(that is written in foreign files not Fusion), that way, the code does not need to be rewritten into Fusion at all. The user doesn't install foreign languages or rewrite files, just installs a plugin and let's Fusion + foundry(the package manager) do the hard work.
+
+The C plugin as an example would compile C source code, provide little overhead, this way C files do not have to be rewritten into Fusion. The same goes for other potential plugins C++, rust, nim, zig, swift, golang, dart, java, and so on. Foreign code must live inside explicit foreign-language boundaries(foreign files not Fusion files). A developer could build most software of this planet with just C, python, C#, swift, kotlin, webassembly. We must focus on these! We will also focus on the cloud builds and JIT plugin for monetization and portability with flexibility during development.
+
+Every single domain of modern computer science is completely accounted for:
+Systems, Kernels & Hardware: Handled by C.
+AI, Machine Learning & Data Science: Handled by Python.
+Enterprise Backends, Cloud Services & Gaming: Handled by C# and Kotlin.
+Apple Ecosystem (iOS, macOS, visionOS, Metal graphics): Handled by Swift.
+Web Browsers, Edge Workers & Sandbox Plugins: Handled by WebAssembly.
+The Unified Application Logic: Handled natively by Fusion.
+
+At that point, no developer would ever need to install a separate foreign toolchain manually on their machine ever again. Foundry + Fusion's cloud orchestrator would manage the underlying builds invisibly.
+
+If the user needs an ecosystem plugin, foundry(the package manager) will download and install it together with the "Shared ecosystem infrastructure" folder, that generates suggestions, when the Fusion code should be moved to another programming language. It also has 3 other folders inside of itself: the Fusion toolchain, static analyser (suggests moving Fusion code into another programming language), interop model (handles the 5 layers of integration). Plugins can be added individually, an ecosystem plugin requires an additional folder("Shared ecosystem infrastructure"). The responsibilities must not overlap with foundry. 
+
+# The Fusion Toolchain discovery and foreign-build orchestration.
+The orchestrator owns external compilers, linkers, SDKs and runtimes. It consumes the neutral `fusion-interop-model` rather than putting foreign
+toolchain details into the Fusion parser or Foundry dependency resolver. Coordinates plugin availability with builds, tests, analysis and other development tools.
+
+Strictly separate Foundry from the Toolchain Orchestrator: Foundry resolves what packages and versions are needed (foundry.toml / foundry.lock). The toolchain orchestrator decides how to build them using external SDKs and compilers. Keep the lowest layer (Native ABI / Dynamic Load) decoupled from higher layers (Managed Runtimes like JVM, or Process/WASM bridges), my compiler core won't become tightly coupled to the quirks of any single foreign ecosystem.
+
+Core responsibilities of the toolchain orchestrator include: Workflow coordination (Coordinates the compiler, static analyser, formatter, test runner, debugger and other tools, choosing the correct execution order and managing dependencies between tasks), build pipeline management (Coordinates compilation stages, conditional builds, incremental compilation, linking and artifact generation), tool and plugin integration (Discovers installed tools and plugins through Foundry, checks compatibility and invokes them through defined interfaces), resource and execution management (Manages parallel tasks, caching, resource limits, task cancellation and execution timeouts), result aggregation (Collects compiler errors, test results, static analysis findings, compatibility issues and performance reports into one unified result, Environment and compatibility coordination (Ensures tools, plugins, targets and language versions are compatible before execution, and reports unmet requirements)).
+
+# Fusion Static Analyser has:
+- `analyzer.rs` — runs registered analysis rules over a source file.
+- `config.rs` — analyser configuration.
+- `diagnostic.rs` — source locations and findings.
+- `rule.rs` — common interface for analysis rules.
+- `rules/` — individual rules.
+
+The initial rules are deliberately conservative examples. They operate on a small `SourceFile` abstraction rather than assuming Fusion's parser/AST API. Once Fusion's AST is exposed as a library, rules can be upgraded to consume typed AST nodes and symbol/type information.
+
+# Use
+use fusion_static_analyser::{Analyzer, SourceFile};
+
+let analyzer = Analyzer::default();
+let source = SourceFile::new("main.fusion", "fn main() {\n    let unused = 1;\n}\n");
+let diagnostics = analyzer.analyze(&source);
+
+for diagnostic in diagnostics {
+    println!("{diagnostic}");
+}
+
+The static analyser should identify opportunities and provide evidence, while a separate component decides whether to recommend a language transition and generates the message to the developer.
+
+Example of the message Fusion could generate:
+Performance opportunity detected
+Your image_processing() function accounts for 38% of the application's measured execution time and performs frequent memory allocations.
+Suggested option: Consider implementing this module in Rust through Fusion's interoperability system.
+Potential benefit: Lower allocation overhead and improved execution speed, subject to benchmarking.
+Memory impact: May reduce temporary allocations, depending on the implementation.
+Compatibility: Requires checking the module's data types and interoperability boundary.
+Trade-off: Additional maintenance and cross-language integration complexity.
+Recommendation only. Benchmarking and developer approval are required before migration.
+
+A compiler feature, Fusion suggests:
+Warning: Function simulate() consumes 68% of CPU.
+Suggestion: Move to Rust for estimated speedup.
+Imagine clicking:
+Convert to Rust -> The IDE generates: -> pub fn simulate(...) {    ...     }
+and creates the wrapper automatically.
+Fusion could say:
+Options:
+[Optimize Fusion]
+[Move to Rust]
+[Move to GPU] (available with a future plugin)
+[Parallelize] (available with a future plugin)
+
+The important part is that Fusion should not automatically assume another language will be faster. A language change can introduce FFI overhead, data conversion costs, memory ownership complications or additional maintenance. The analyser should distinguish between a potential performance gain and one demonstrated by benchmarks.
+
+I would make the Interoperability Advisor aware of Fusion's five layers, so it can recommend the least disruptive level that meets the requirement. The five layers are mechanisms and low/higher/deep describes how tightly a mechanism integrates:
+Low interoperability: Call an external component through a simple interface. Higher interoperability: Share richer types, data and control flow.
+Deep interoperability: Integrate more tightly with another language's runtime or memory model.
+The general principle is to recommend only as much integration as necessary. The analyser detects. The advisor evaluates. The recommendation generator explains. The developer decides. The orchestrator executes only after approval.
+
+# Fusion interoperability model.
+This crate defines the language/toolchain-neutral vocabulary for crossing the Fusion/foreign boundary. It deliberately contains no compiler process management. Foundry resolves *what* a project needs. The toolchain orchestrator decides *how/with which tools* to build it.
+
+There are 5 layers of interoperability:
+1. Native ABI: the foreign code is compiled into a static or shared library and linked into the Fusion binary. Layer 1 has two forms: dynamic load for the interpreter and static link for AOT. The foreign code is called directly from Fusion code, and vice versa, using the platform's native ABI. Excellent interoperability. Very little overhead. Used for the C and Swift languages.
+2. Managed runtime: means a GC’d VM such as the JVM or CLR, loaded in-process, with handle tables and thread attach. Is very powerful, but requires runtime integration. Used for the Kotlin and C# languages.
+3. Embedded runtime: means an interpreter such as CPython or Lua embedded in-process, with reference-count bridging and the GIL. It has more overhead, but is potentially extremely useful.
+4. Process: the foreign code is compiled into a separate executable that is launched by the Fusion process. The foreign code is called from Fusion code via inter-process communication (IPC), and vice versa. The foreign library runs independently. Used for the python language.
+5. WebAssembly: the foreign code is compiled into a WebAssembly module that is loaded into the Fusion process, and called via the WebAssembly runtime. a very portable integration mechanism.
+
+foundry.toml could eventually specify something conceptually like:
+[plugins]
+c = "..."
+sqlite = "..."
+Then Fusion's toolchain manager knows: "This project requires the C plugin." The developer shouldn't have to think: “Oh no, this is a Python library, therefore I need a completely different API.” You can't make every arbitrary library magically interoperable so Fusion needs adapters!
+You may use libraries in other languages, not mentioned above, with a wrapper, binding, ABI boundary, generated bindings, RPC bridge, WebAssembly module, etc.
+
+# Fusion the language(written in rust)
+WE WILL BUILD INTERPRETER-FIRST INTERNALLY, BUT DESIGN COMPILER-FIRST ARCHITECTURALLY!
+Fusion has a easy to learn python-inspired syntax. Fusion has static typing with type inference, variables are mutable by default(values crossing task or actor boundaries are copied or must be immutable), strong typing. Both indentation and braces are supported. GC → automatically manages memory, defer → deterministically releases resources, scopes → let programmers control when deferred cleanup happens. Fusion has a defer plus a Closeable/Drop-style trait that is called deterministically at scope exit and is independent of the GC. This makes resource management deterministic. Fusion takeaway: Even with GC, deterministic resource cleanup is extremely valuable for things like files, sockets, GPU resources, database connections, and foreign handles. The memory model: GC + deterministic resource cleanup via defer. GC manages memory. defer manages resources. Option + Result + GC. Don't make defer secretly depend on garbage collection.
+
+Similarly to rust, it has Algebraic Data Types, enums, match(It matches the structure, not just values, Exhaustiveness checking, It works with nested data, You can add conditions, Destructuring structs, Matching references safely, The compiler can optimize it, It replaces many language features), Pattern matching, loop iterators(like rust with zero cost abstractions), Option and Result is foundational: Option instead of null "Option<int>" This eliminates a huge class of null-pointer bugs. Result for errors "Result<T, E>" Instead of throwing exceptions everywhere, structs, impl + Traits (instead of interfaces). 
+
+We have many operations for growable arrays(many operations), standard library hash maps(many operations), iterators(operations)
+Fusion has rich error messages like rust and type conversion, generics, properties, modules, file I/O + defer, async/await.
+
+Fusion -> Fusion IR -> LLVM -> Machine code. LLVM is an existing compiler infrastructure used by many languages. Building my own optimizer and code generator from scratch would multiply the amount of work.
+make the IR a very deliberate boundary. foreign ecosystem becomes much easier to reason about if Fusion has a stable internal representation.
+The foreign language doesn't necessarily need to become Fusion IR. It only needs to produce something that Fusion's linker/toolchain can consume.
+
+Fusion has: no classes, no inheritance, no user-visible raw pointers, no header files or preprocessor directives (you import files, modules or packages), no borrow checker, no lifetime annotations, no ownership in Fusion code (GC). The boundary level has explicit ownership annotations (borrowed / owned / out-param).
+
+Foundry can orchestrate: Fusion packages, foreign-language toolchains, compilers and linkers, SDKs, runtimes, build environments, native libraries, generated bindings, WebAssembly modules, process dependencies, Foreign ecosystems.
+
+Just like cargo, foundry generates folders and a foundry.toml and foundry.lock, for example:
+my-project/
+├── src/
+│   └── main.fusion
+│
+└── foreign/
+    └── physics.cpp
+A project can declare the required integration tooling:
+[plugins]
+cpp = "..."
+Fusion then knows that the project requires the C++ integration plugin.
+The programmer should not have to manually manage every foreign compiler and build system just because the project uses one foreign library.
+
+# The first proof
+I would build a very small Fusion language that can call C libraries first, while deliberately designing the compiler so that self-hosting becomes easy later. The reason is strategic: my differentiator isn't "Fusion is a programming language." It's "Fusion lets you use existing software ecosystems without making the programmer learn each ecosystem's language/toolchain." If Fusion 1.0 can make C libraries feel like ordinary Fusion libraries, I've demonstrated the central idea. Fusion should be able to run/compile a separate file(like .c). Foreign languages are project-level dependencies, not syntax-level extensions. If that experience genuinely feels like “I installed Fusion, imported a C library, and never had to think about the C toolchain”, I've demonstrated the central idea behind Fusion. Fusion will initially focus on C integration. The goal is to prove that: A Fusion programmer can consume a real C library while Fusion and Foundry handle the foreign build and integration machinery. Once that boundary works well, additional ecosystems can be implemented through dedicated integration mechanisms. Long-term vision: Fusion provides a common developer experience for different ecosystems, using them together. One language for the application. One toolchain for the project. Many ecosystems underneath.
+
+Learn more on my website: https://fusion.ifree.page
+Link to repository(it truncates, because it's too large): https://github.com/methodicaldebugger/fusion.git
+
+I have started building Fusion including all of the plugins, but the main focus will be on Fusion vanilla/basic + C plugin.
+We need to make one integration so good that it proves the entire model.
+1. Milestone 1 — C plugin: Compile a real .c file, link a C library, and call it from Fusion. (build the C file into a DLL with clang, load it in the interpreter via the platform’s dynamic loader plus a libffi-style call mechanism. The AOT path comes later).
+2. Milestone 2 — Foundry toolchain management: Automatically obtain a pinned C compiler and linker, isolate the environment, and cache downloads.
+3. Milestone 3 — Reliable boundaries: Generate or maintain bindings, validate types, handle errors, and document memory and resource ownership at the ABI boundary.
+4. Milestone 4 — Second integration strategy: Add a language requiring a different mechanism, such as Python through an embedded runtime or process bridge.
+5. Milestone 5 — Integration SDK: Make it practical for the community to develop new language plugins without modifying Fusion's compiler.
+
+# Foundry - Fusion project/package/toolchain manager
+The package manager for Fusion projects. It provides commands to create, build, run, and manage Fusion packages and their dependencies.
+It is responsible managing dependency resolution, building Fusion programs, running and testing them, compatibility checks, publishing and more.
+It resolves version, dependencies and compatibility issues for plugins. Bazel, in particular, already supports multi-language build orchestration, so Foundry should not rely on multi-language builds alone as its novelty. I should rely on Bazel(a multi-language build system) and Cargo(a package manager with dependencies and builds + reproducibility with cargo.lock) for guidance, knowledge and inspiration. Foundry: Supplies dependency resolution, build tooling, test execution, compatibility management and publishing.
+
+I would divide Foundry into four responsibilities, each with a clearly defined boundary.
+1. Package manager: Download and resolve dependencies. Manage package versions and a lockfile. Support local, Git, and registry dependencies.
+Handle optional dependencies and features. Build and publish Fusion packages. Manage workspaces. This should be the foundation of Foundry, with predictable and reproducible dependency resolution.
+2. Build requests: Foundry resolves what is needed (packages, plugins, toolchain versions, lockfile). Foundry should delegate compilation to the appropriate compiler instead of implementing the build logic of every language itself.
+3. Plugin and toolchain manager: This is potentially the most distinctive part. Detect and provision compatible compilers, SDKs, and runtimes.
+Install and update integration plugins. Check plugin and toolchain compatibility. Configure environment variables and compiler flags.
+Generate or manage language bindings. Handle foreign-language integration strategies. For example, a C plugin could define how to compile C files, expose native libraries to Fusion, and link the resulting artifacts. Foundry could download or provision a C toolchain where licensing and platform constraints permit, rather than assuming the user has installed it.
+4. Project workflow: This is the developer-facing experience. foundry new my_project, foundry add serde, foundry build, foundry run, foundry test, foundry doc, foundry publish.
+Developers should not need to know which internal tool performs each operation. Foundry provides the unified interface while still allowing access to lower-level commands when needed. One important architectural decision is to separate packages, plugins, and toolchains. They are related, but they should not be the same thing.
+Use existing, mature infrastructure whenever possible: Rust's compiler and Cargo. LLVM for native code generation.
+Existing C and C++ compilers and linkers. Existing managed runtimes. Existing registries and build systems where appropriate. I already have clang installed, see: clang --version
+clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1), Target: x86_64-pc-windows-msvc, Thread model: posix
+InstalledDir: C:\llvm\bin.
+We have other files too: Get-ChildItem -Name flutter-master, skia-main, sqlite-amalgamation-3530400, bazel-master.zip, cargo-master.zip, clap-main.zip, component-model-main.zip, petgraph-master.zip, reqwest-master.zip, rust-bindgen-main.zip, semver-master.zip, serde-master.zip, toml-main.zip. If we need to use them, tell me.
+
+Last but not least, what differentiates Fusion and makes it a multi-billion dollar project:
+Fusion architecture: 1. Cloud toolchain provisioning: Automatically obtain the right compiler, SDK, linker, and plugin environment when needed. Developers shouldn't have to install every foreign toolchain on their machines. 2. Cargo/Bazel-style package manager: Dependency resolution, lockfiles, workspaces, registries, version constraints, and a consistent package workflow. 3. Bazel-style build orchestration: Dependency graphs, incremental and parallel builds, remote caching, reproducibility, and the ability to coordinate components written in different languages. 4. Static analyser: Detect potential bugs, suspicious patterns, unnecessary complexity, and opportunities to use safer or more idiomatic code. An interoperability advisor could recommend existing libraries or foreign-language integrations, with the developer retaining control. The architectural principle connecting these four components should be one project model. The package manager, build engine, analyser, and cloud workers should share dependency metadata, toolchain definitions, and configuration instead of maintaining separate systems.
+
+Fusion programming language: 1. Enums and exhaustive match: Model alternatives explicitly and make missing cases detectable at compile time. 2. Traits and generics: Enable reusable abstractions and compile-time polymorphism without relying on class inheritance. 3. Option and Result as foundational types: Represent absence and recoverable failure explicitly. Integrate them into the standard library and error-handling syntax rather than treating them as afterthoughts. 4. Indentation and braces: Support indentation-based blocks and brace-delimited blocks, with a clear, consistent parsing rule so developers can choose their preferred style. 5. Growable arrays as the primary collection: Keep the core collection model approachable. Hash maps and sets can still be available through the standard library when needed; they don't have to be separate built-in language constructs. 6. Traits for interoperability: a consistent way to describe capabilities, foreign-library wrappers, and generic APIs. The exact boundary between Fusion traits and foreign interfaces will need careful design. 7. Deterministic cleanup with defer: particularly important for a language with garbage collection. Memory reclamation and timely release of files, sockets, locks, and other resources are different problems.
+
+GC and defer are two separate mechanisms.
+- Garbage collection (GC) automatically reclaims memory that is no longer reachable.
+- defer deterministically executes cleanup operations when a scope exits, including releasing resources such as files, locks, and foreign handles.
+They complement each other, but one does not replace the other.
+
+We should evolve toward a hybrid architecture: Ordinary Fusion objects, cyclic object graphs use Tracing GC. Closures and captured environments, arrays, tuples and strings use GC-managed. Files, sockets and locks use defer. Foreign resources use Explicit ownership and cleanup. This would also eliminate one major weakness of our current reference-counting approach: strong reference cycles can leak.
+
+Suggested implementation roadmap
+1. Memory Runtime abstraction — define allocation, roots, tracing, and collection interfaces.
+2. GC backend integration — evaluate and integrate an existing collector.
+3. LLVM integration — make generated programs use the same runtime.
+4. Root tracking — ensure pointers held in stack slots, registers, globals, and closures remain visible to the collector.
+5. Destructor integration — preserve deterministic cleanup for foreign resources without making ordinary object destruction depend on GC timing.
+6. Reference-counting transition — gradually migrate ordinary aggregates and closures away from manual retain/release.
+My strongest recommendation: build Fusion's memory-management architecture, not its garbage collector. Reuse an existing collector, but own the interface, object model, runtime integration, and language semantics. We can reuse Boehm-Demers-Weiser GC rather than implementing the garbage collection algorithm ourselves. However, we still need to integrate it into Fusion's runtime and compiler. And we absolutely still need to implement defer.
+
+The Next Phase B1 — Memory architecture
+Define Fusion's memory runtime abstraction, allocation API, object-layout requirements, rooting strategy and foreign-memory boundaries. Don't migrate the compiler to GC yet.
+Phase C — Language completion
+Finish the essential language features: traits and bounds, references, slices, Option/Result, ?, async execution, and the standard-library foundations.
+Phase B2 — Runtime completion
+Integrate BDWGC into the memory abstraction, implement GC-aware allocation and rooting, establish finalization rules, and implement defer.
+Phase D — Bootstrap
+Begin porting the compiler to Fusion and work towards self-hosting.
+Phase E/F — Ecosystem and stabilization
+Foundry, Toolchain Orchestrator, plugins, interoperability, portability and release quality.
+
+Architecture first, language completion second, full GC integration third, bootstrapping fourth.
+
+Crowdfunding (Indiegogo / Kickstarter): Use this to raise early non-dilutive capital ($50K–$150K) from early adopters. Angels & High-Net-Worth Individuals (HNWIs), Revenue-Based Financing (RBF): Once Evergreen Technologies reaches commercial Monthly Recurring Revenue (MRR). Partnering with Tech Giants (Microsoft, Google, Apple, Oracle). Using AI models (like Gemini and ChatGPT) as hyper-specialized technical assistants drastically accelerates development.
+Github Sponsors and Github bounties for ergonomic plugins.
+
+I will Trademark the Name and Logo, Open Source License: You choose how others use your code (e.g., MIT, Apache 2.0, or restrictive licenses like AGPL/GPL).
+Fusion will need some backing behind it, like more developers, software written in it, tutorials, larger ecosystem, education institutions teaching it.
+
+Fusion: one project, any ecosystem.
+Use C, Python, C#, swift, Kotlin and more together, without the glue code. Fusion handles the integration. Cloud builds handle the toolchains. The plugin community extends the reach. And when you need something we don't support yet, you can still reach for the original language.

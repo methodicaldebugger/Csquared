@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\zapla\OneDrive\Namizje\programming\rust\Csquared\Csquared core\runtime\memory\build-csquared\CMakeFiles\b8688a73f18facb9868e2f612689dee8\RUN_TESTS_force.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{A384070B-7394-3F57-B024-2573BCB117AF}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

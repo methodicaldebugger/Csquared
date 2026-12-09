@@ -1,0 +1,5 @@
+fusion_memory_smoke 9 0.00204592
+fusion_memory_system_smoke 8 0.00238164
+fusion_memory_finalizer_smoke 6 0.00483577
+fusion_heap_finalizer_smoke 4 0.00804737
+---

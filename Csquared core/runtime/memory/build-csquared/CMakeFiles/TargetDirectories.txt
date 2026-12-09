@@ -1,0 +1,10 @@
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/fusion_memory_bdwgc.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/fusion_memory_system.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/fusion_memory_system_smoke.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/fusion_memory_smoke.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/fusion_memory_finalizer_smoke.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/fusion_heap_finalizer_smoke.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/fusion_tuple_finalizer_smoke.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/RUN_TESTS.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/ALL_BUILD.dir
+C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/CMakeFiles/ZERO_CHECK.dir

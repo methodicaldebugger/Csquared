@@ -1,0 +1,10 @@
+^C:\USERS\ZAPLA\ONEDRIVE\NAMIZJE\PROGRAMMING\RUST\CSQUARED\CSQUARED CORE\RUNTIME\MEMORY\BUILD-CSQUARED\CMAKEFILES\B8688A73F18FACB9868E2F612689DEE8\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" "-SC:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory" "-BC:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared" --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file "C:/Users/zapla/OneDrive/Namizje/programming/rust/Csquared/Csquared core/runtime/memory/build-csquared/fusion_memory_bdwgc.slnx"
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd
