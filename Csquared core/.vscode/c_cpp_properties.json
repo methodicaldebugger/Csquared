@@ -1,0 +1,18 @@
+{
+    "configurations": [
+        {
+            "name": "Win32",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "C:/Users/zapla/OneDrive/Namizje/programming/rust/dependencies/bdwgc/include",
+                "C:/Users/zapla/OneDrive/Namizje/programming/rust/dependencies/bdwgc/libatomic_ops/src"
+            ],
+            "defines": [],
+            "compilerPath": "C:/llvm/bin/clang.exe",
+            "cStandard": "c11",
+            "cppStandard": "c++17",
+            "intelliSenseMode": "windows-clang-x64"
+        }
+    ],
+    "version": 4
+}

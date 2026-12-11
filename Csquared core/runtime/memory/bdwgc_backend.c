@@ -1,7 +1,7 @@
 #include "fusion_memory.h"
 
 #include <gc.h>
-
+#include <stdio.h>
 #include <string.h>
 
 void fusion_mem_init(void) {
@@ -51,10 +51,21 @@ void fusion_mem_register_finalizer(void *object, fusion_mem_finalizer_fn finaliz
 
     fusion_mem_init();
     /* Fusion passes an interior pointer to its refcount/destructor header.
-     * BDWGC finalizers are registered against the owning allocation base. */
+     * BDWGC finalizers are registered against the owning allocation base.
+     *
+     * Use unordered finalization here: Fusion's generated destructors already
+     * coordinate parent/child ownership through atomic refcounts and an
+     * atomic-exchange of the destructor slot. Ordered finalization can keep a
+     * closure environment pending behind an unreachable container/callable
+     * chain, even after the container's finalizer has run. All pending
+     * callbacks are drained before the next collection, so the allocations
+     * remain available while those destructors release their children. */
     base = GC_base(object);
+    fprintf(stderr,
+        "REGISTER finalizer: object=%p base=%p callback=%p\n",
+        object, base, (void *)finalizer);
     if (base != NULL) {
-        GC_register_finalizer(base, finalizer, NULL, NULL, NULL);
+        GC_register_finalizer_no_order(base, finalizer, NULL, NULL, NULL);
     }
 }
 

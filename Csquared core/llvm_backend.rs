@@ -131,12 +131,38 @@ pub struct LLVMBackend {
     /// refcounted aggregate that the container must retain and later release.
     hir_aggregate_locals: HashSet<crate::hir::HirLocalId>,
     locals: HashMap<String, (LlType, String)>,
+    /// AST-emitted callable locals that own a reference and must be released
+    /// when reassigned or when the function exits. HIR emission tracks this
+    /// separately with per-local ownership flags.
+    ast_owned_callable_locals: HashSet<String>,
     /// Nominal HIR identities carried by local pointer values.
     nominal_types_by_local: HashMap<String, crate::hir::HirDefinitionId>,
     /// Innermost loop first; break and continue always target the nearest loop.
     loop_targets: Vec<LoopTargets>,
     current_ret: LlType,
     current_is_main: bool,
+}
+
+/// Replace one LLVM function body with an empty `void` body. The signature
+/// must be the exact text before the opening brace. Returns the original IR
+/// unchanged when the function is absent (small runtime fixtures may omit it).
+fn replace_llvm_void_function_with_noop(ir: &str, signature: &str) -> String {
+    let marker = format!("{} {{", signature);
+    let Some(start) = ir.find(&marker) else {
+        return ir.to_string();
+    };
+    let body_start = start + marker.len();
+    let Some(body_end_relative) = ir[body_start..].find("\n}") else {
+        return ir.to_string();
+    };
+    let body_end = body_start + body_end_relative;
+
+    format!(
+        "{}{}\nentry:\n  ret void\n}}{}",
+        &ir[..start],
+        marker,
+        &ir[body_end + 2..],
+    )
 }
 
 fn configure_native_heap_runtime(runtime_ir: &str, use_bdwgc: bool) -> String {
@@ -268,12 +294,25 @@ entry:
   ; Tuple/array storage and its destructor are owned by BDWGC finalization.
   ret void
 }"#;
-    let result = format!(
+    let mut result = format!(
     "{}{}{}",
     &configured[..tuple_cleanup_start],
     gc_tuple_cleanup,
     &configured[tuple_cleanup_end..],
 );
+
+// BDWGC manages object lifetime through reachability, not reference counts.
+// Destructors are invoked by the GC finalizers.
+for signature in [
+    "define void @fusion_closure_env_retain(ptr %environment)",
+    "define void @fusion_closure_env_release(ptr %environment)",
+    "define void @fusion_callable_retain(%FusionCallable %callable)",
+    "define void @fusion_callable_release(%FusionCallable %callable)",
+    "define void @fusion_aggregate_retain(ptr %aggregate)",
+    "define void @fusion_aggregate_release(ptr %aggregate)",
+] {
+    result = replace_llvm_void_function_with_noop(&result, signature);
+}
 
 assert!(
     !result.contains("@fusion_tuple_head"),
@@ -336,6 +375,7 @@ impl LLVMBackend {
             next_tuple_drop: 0,
             hir_aggregate_locals: HashSet::new(),
             locals: HashMap::new(),
+            ast_owned_callable_locals: HashSet::new(),
             nominal_types_by_local: HashMap::new(),
             loop_targets: Vec::new(),
             current_ret: LlType::Void,
@@ -1977,6 +2017,7 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
         self.next_temp = 0;
         self.next_block = 0;
         self.locals.clear();
+        self.ast_owned_callable_locals.clear();
         self.callable_signatures_by_local.clear();
         self.nominal_types_by_local.clear();
         self.tuple_types.clear();
@@ -3307,6 +3348,7 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
         }
         self.emit_statements(body, &mut b)?;
         if !Self::output_ends_in_terminator(&b) {
+            self.emit_ast_release_owned_callables(&mut b);
             match sig.ret {
                 LlType::Void => writeln!(b, "  ret void").unwrap(),
                 LlType::I64 => writeln!(b, "  ret i64 0").unwrap(),
@@ -3641,6 +3683,26 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
         }
     }
 
+    /// Release AST-emitted callable locals that currently own references.
+    /// Callable parameters are borrowed and are not added to this set unless
+    /// they are reassigned locally. Returned callable values are retained
+    /// before this helper runs, so returning a local transfers a distinct ref.
+    fn emit_ast_release_owned_callables(&mut self, out: &mut String) {
+        let mut names: Vec<_> = self.ast_owned_callable_locals.iter().cloned().collect();
+        names.sort();
+        for name in names {
+            let slot = self
+                .locals
+                .get(&name)
+                .and_then(|(ty, slot)| (*ty == LlType::Callable).then(|| slot.clone()));
+            if let Some(slot) = slot {
+                let value = self.temp();
+                writeln!(out, "  {} = load %FusionCallable, ptr {}", value, slot).unwrap();
+                writeln!(out, "  call void @fusion_callable_release(%FusionCallable {})", value).unwrap();
+            }
+        }
+    }
+
     /// HIR uses explicit local references rather than AST names. The same
     /// ownership rule applies: reading a callable from an existing local,
     /// field, or indexed container creates another owning value.
@@ -3695,6 +3757,9 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                     }
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), value, slot).unwrap();
                     self.locals.insert(d.name.clone(), (ty, slot));
+                    if ty == LlType::Callable {
+                        self.ast_owned_callable_locals.insert(d.name.clone());
+                    }
                     if let Some(value) = d.value.as_ref() {
                         if ty == LlType::Callable {
                             self.remember_callable_signature_for_local(&d.name, value);
@@ -3757,6 +3822,7 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                 writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted_value, slot).unwrap();
                 self.locals.insert(name.clone(), (ty, slot));
                 if ty == LlType::Callable {
+                    self.ast_owned_callable_locals.insert(name.clone());
                     self.remember_callable_signature_for_local(name, value);
                 } else {
                     self.callable_signatures_by_local.remove(name);
@@ -3816,6 +3882,14 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                     // Existing variable: evaluate the new value and store it.
                     let v = self.emit_expr(value, out)?;
                     self.emit_callable_retain_for_ast_copy(value, &v, out);
+                    if ty == LlType::Callable {
+                        if self.ast_owned_callable_locals.contains(name) {
+                            let previous = self.temp();
+                            writeln!(out, "  {} = load %FusionCallable, ptr {}", previous, slot).unwrap();
+                            writeln!(out, "  call void @fusion_callable_release(%FusionCallable {})", previous).unwrap();
+                        }
+                        self.ast_owned_callable_locals.insert(name.clone());
+                    }
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), v, slot).unwrap();
                     if ty == LlType::Callable {
                         self.remember_callable_signature_for_local(name, value);
@@ -3851,6 +3925,7 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
 
                     self.locals.insert(name.clone(), (ty, slot));
                     if ty == LlType::Callable {
+                        self.ast_owned_callable_locals.insert(name.clone());
                         self.remember_callable_signature_for_local(name, value);
                     } else {
                         self.callable_signatures_by_local.remove(name);
@@ -3891,8 +3966,10 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                     // back its own reference rather than a borrowed one.
                     let returned_type = self.fusion_type_of_expr(v);
                     self.emit_aggregate_retain_for_ast_copy(v, &returned_type, &x, out);
+                    self.emit_ast_release_owned_callables(out);
                     writeln!(out, "  ret {} {}", self.current_ret.text(), x).unwrap();
                 } else {
+                    self.emit_ast_release_owned_callables(out);
                     writeln!(out, "  ret void").unwrap();
                 }
             }
@@ -6388,6 +6465,107 @@ assert!(
     }
 
     #[test]
+    fn bdwgc_runtime_uses_tracing_lifetime_for_callables_and_aggregates() {
+        let runtime = r#"@fusion_heap_head = global ptr null
+@fusion_tuple_head = global ptr null
+
+define ptr @fusion_heap_alloc(i64 %bytes) {
+entry:
+  %total = add i64 %bytes, 16
+  %raw = call ptr @malloc(i64 %total)
+  %next_slot = getelementptr inbounds i64, ptr %raw, i64 1
+  %old_head = load ptr, ptr @fusion_heap_head
+  %old_int = ptrtoint ptr %old_head to i64
+  store i64 %old_int, ptr %next_slot, align 8
+  store ptr %raw, ptr @fusion_heap_head
+  %data = getelementptr inbounds i8, ptr %raw, i64 16
+  ret ptr %data
+}
+
+define void @fusion_heap_cleanup() {
+entry:
+  ret void
+}
+
+define ptr @fusion_tuple_new(i64 %count) {
+entry:
+  %slots = add i64 %count, 3
+  %bytes = mul i64 %slots, 8
+  %raw = call ptr @malloc(i64 %bytes)
+  %next_slot = getelementptr inbounds i64, ptr %raw, i64 1
+  %old_head = load ptr, ptr @fusion_tuple_head
+  %old_int = ptrtoint ptr %old_head to i64
+  store i64 %old_int, ptr %next_slot, align 8
+  store ptr %raw, ptr @fusion_tuple_head
+  %count_slot = getelementptr inbounds i64, ptr %raw, i64 0
+  store i64 %count, ptr %count_slot, align 8
+  %destructor_slot = getelementptr inbounds i64, ptr %raw, i64 2
+  store ptr null, ptr %destructor_slot, align 8
+  %data = getelementptr inbounds i64, ptr %raw, i64 3
+  ret ptr %data
+}
+
+define void @fusion_tuple_cleanup() {
+entry:
+  ret void
+}
+
+define void @fusion_closure_env_retain(ptr %environment) {
+entry:
+  %header = getelementptr inbounds i8, ptr %environment, i64 -16
+  %previous = atomicrmw add ptr %header, i64 1 acq_rel
+  ret void
+}
+
+define void @fusion_closure_env_release(ptr %environment) {
+entry:
+  %header = getelementptr inbounds i8, ptr %environment, i64 -16
+  %previous = atomicrmw sub ptr %header, i64 1 acq_rel
+  ret void
+}
+
+define void @fusion_callable_retain(%FusionCallable %callable) {
+entry:
+  ret void
+}
+
+define void @fusion_callable_release(%FusionCallable %callable) {
+entry:
+  ret void
+}
+
+define void @fusion_aggregate_retain(ptr %aggregate) {
+entry:
+  %header = getelementptr inbounds i8, ptr %aggregate, i64 -16
+  %previous = atomicrmw add ptr %header, i64 1 acq_rel
+  ret void
+}
+
+define void @fusion_aggregate_release(ptr %aggregate) {
+entry:
+  %header = getelementptr inbounds i8, ptr %aggregate, i64 -16
+  %previous = atomicrmw sub ptr %header, i64 1 acq_rel
+  ret void
+}"#;
+
+        let configured = configure_native_heap_runtime(runtime, true);
+        for signature in [
+            "define void @fusion_closure_env_retain(ptr %environment)",
+            "define void @fusion_closure_env_release(ptr %environment)",
+            "define void @fusion_callable_retain(%FusionCallable %callable)",
+            "define void @fusion_callable_release(%FusionCallable %callable)",
+            "define void @fusion_aggregate_retain(ptr %aggregate)",
+            "define void @fusion_aggregate_release(ptr %aggregate)",
+        ] {
+            let start = configured.find(signature).expect("ownership function should remain defined");
+            let body_end = configured[start..].find("\n}").expect("function should close") + start;
+            let body = &configured[start..body_end];
+            assert!(body.contains("ret void"), "{} should have a no-op body", signature);
+            assert!(!body.contains("atomicrmw"), "{} must not use refcounts in BDWGC mode", signature);
+        }
+    }
+
+    #[test]
     fn system_heap_runtime_does_not_reference_bdwgc_finalizers() {
         let runtime = r#"define ptr @fusion_heap_alloc(i64 %bytes) {
 entry:
@@ -6508,19 +6686,41 @@ entry:
     }
 
     #[test]
-    fn aggregate_release_invokes_destructor_only_for_last_reference() {
-        let source = "main:\n    print(1)\n";
-        let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
-        let tokens = lexer.tokenize().expect("source should lex");
-        let mut parser = crate::parser::Parser::new(tokens);
-        let program = parser.parse().expect("source should parse");
-        let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
-        // The runtime's decrement result is compared with one before the only
-        // destructor call site, so non-final releases cannot invoke destruction.
-        assert!(ir.contains("%previous = atomicrmw sub ptr %header, i64 1 acq_rel"));
-        assert!(ir.contains("%last_reference = icmp eq i64 %previous, 1"));
-        assert!(ir.contains("call void %destructor(ptr %aggregate)"));
-    }
+    fn closure_environments_register_gc_finalizers() {
+    let source = "main:\n    print(42)\n";
+    let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
+    let tokens = lexer.tokenize().expect("source should lex");
+    let mut parser = crate::parser::Parser::new(tokens);
+    let program = parser.parse().expect("source should parse");
+    let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
+
+    assert!(ir.contains("define ptr @fusion_closure_env_alloc(i64 %bytes)"));
+    assert!(ir.contains("store atomic i64 1, ptr %allocation release, align 8"));
+    assert!(ir.contains("%allocation_bytes = add i64 %bytes, 16"));
+
+    // The environment registers the shared heap finalizer. Its destructor
+    // slot is installed after allocation and read when collection occurs.
+    assert!(ir.contains(
+        "call void @fusion_mem_register_finalizer(ptr %allocation, ptr @fusion_heap_gc_finalizer)"
+    ));
+    assert!(ir.contains("define void @fusion_heap_gc_finalizer(ptr %base, ptr %client_data)"));
+    assert!(ir.contains(
+        "%destructor = atomicrmw xchg ptr %destructor_slot, ptr null acq_rel"
+    ));
+    assert!(ir.contains("call void %destructor(ptr %payload)"));
+
+    assert!(ir.contains("define void @fusion_closure_env_retain(ptr %environment)"));
+    assert!(ir.contains("define void @fusion_closure_env_release(ptr %environment)"));
+    assert!(ir.contains("define void @fusion_callable_retain(%FusionCallable %callable)"));
+    assert!(ir.contains("define void @fusion_callable_release(%FusionCallable %callable)"));
+
+    assert!(ir.contains("define ptr @fusion_aggregate_alloc(i64 %bytes, ptr %destructor)"));
+    assert!(ir.contains("define void @fusion_aggregate_retain(ptr %aggregate)"));
+    assert!(ir.contains("define void @fusion_aggregate_release(ptr %aggregate)"));
+
+    assert!(ir.contains("call void @fusion_tuple_cleanup()"));
+    assert!(ir.contains("call void @fusion_heap_cleanup()"));
+}
 
     #[test]
     fn emitted_module_declares_the_native_callable_pair() {
@@ -7762,34 +7962,24 @@ entry:
     }
 
     #[test]
-    fn closure_environments_use_program_arena_and_are_reclaimed_at_exit() {
-        let source = "main:\n    print(42)\n";
-        let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
-        let tokens = lexer.tokenize().expect("source should lex");
-        let mut parser = crate::parser::Parser::new(tokens);
-        let program = parser.parse().expect("source should parse");
-        let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
+    fn aggregate_release_uses_single_claim_destructor_finalization() {
+    let source = "main:\n    print(1)\n";
+    let mut lexer = crate::lexer::Lexer::new(source, crate::lexer::BlockMode::Unknown);
+    let tokens = lexer.tokenize().expect("source should lex");
+    let mut parser = crate::parser::Parser::new(tokens);
+    let program = parser.parse().expect("source should parse");
+    let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
 
-        assert!(ir.contains("define ptr @fusion_closure_env_alloc(i64 %bytes)"));
-        assert!(ir.contains("store atomic i64 1, ptr %allocation release, align 8"));
-        assert!(ir.contains("%allocation_bytes = add i64 %bytes, 16"));
-        assert!(ir.contains("call void %destructor(ptr %environment)"));
-        assert!(ir.contains("define void @fusion_closure_env_retain(ptr %environment)"));
-        assert!(ir.contains("atomicrmw add ptr %header, i64 1 acq_rel"));
-        assert!(ir.contains("define void @fusion_closure_env_release(ptr %environment)"));
-        assert!(ir.contains("atomicrmw sub ptr %header, i64 1 acq_rel"));
-        assert!(ir.contains("%last_reference = icmp eq i64 %previous, 1"));
-        assert!(ir.contains("define void @fusion_callable_retain(%FusionCallable %callable)"));
-        assert!(ir.contains("define void @fusion_callable_release(%FusionCallable %callable)"));
-        assert!(ir.contains("define ptr @fusion_aggregate_alloc(i64 %bytes, ptr %destructor)"));
-        assert!(ir.contains("define void @fusion_aggregate_retain(ptr %aggregate)"));
-        assert!(ir.contains("define void @fusion_aggregate_release(ptr %aggregate)"));
-        assert!(ir.contains("call void %destructor(ptr %aggregate)"));
-        assert!(ir.contains("call void @fusion_tuple_cleanup()"));
-        assert!(ir.contains("call void %destructor(ptr %data)"));
-        assert!(ir.contains("call void @fusion_heap_cleanup()"));
-        assert!(ir.contains("%destructor_slot = getelementptr inbounds i8, ptr %environment, i64 -8"));
-    }
+    // The finalizer atomically claims the destructor slot. Only the
+    // invocation that receives a non-null destructor can execute it.
+    assert!(ir.contains("define void @fusion_heap_gc_finalizer(ptr %base, ptr %client_data)"));
+    assert!(ir.contains(
+        "%destructor = atomicrmw xchg ptr %destructor_slot, ptr null acq_rel"
+    ));
+    assert!(ir.contains("%has_destructor = icmp ne ptr %destructor, null"));
+    assert!(ir.contains("br i1 %has_destructor, label %run_destructor, label %exit"));
+    assert!(ir.contains("call void %destructor(ptr %payload)"));
+}
 
     #[test]
     fn native_closure_environment_destructor_releases_captured_callable_pairs() {

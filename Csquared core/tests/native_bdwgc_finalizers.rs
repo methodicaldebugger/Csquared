@@ -15,6 +15,8 @@ const SOURCE: &str = r#"struct Probe:
 fn make_probe() -> num:
     probe = Probe(value: 41)
     values = [probe]
+    alias = values
+    values = [probe]
     return probe.value
 
 fn increment(value: num) -> num:
@@ -67,9 +69,10 @@ fn find_clang() -> PathBuf {
     panic!("could not find clang; set FUSION_LLVM_DIR or add clang to PATH");
 }
 
+
 fn instrument_generated_destructors(ir: &str) -> String {
     let mut output = String::with_capacity(ir.len() + 256);
-    let mut pending_hook: Option<&'static str> = None;
+    let mut pending_hook: Option<String> = None;
     let mut aggregate_count = 0usize;
     let mut closure_count = 0usize;
     let mut tuple_count = 0usize;
@@ -77,16 +80,17 @@ fn instrument_generated_destructors(ir: &str) -> String {
     for line in ir.lines() {
         if line.starts_with("define void @") {
             pending_hook = if line.contains("_Ffusion_tuple_drop_") {
+                let hook = format!("fusion_test_note_tuple_drop_{}", tuple_count);
                 tuple_count += 1;
-                Some("fusion_test_note_tuple_drop")
+                Some(hook)
             } else if line.contains("fusion_drop_struct_")
                 || line.contains("fusion_drop_enum_")
             {
                 aggregate_count += 1;
-                Some("fusion_test_note_aggregate_drop")
+                Some("fusion_test_note_aggregate_drop".to_string())
             } else if line.contains("_drop(ptr %env)") {
                 closure_count += 1;
-                Some("fusion_test_note_closure_drop")
+                Some("fusion_test_note_closure_drop".to_string())
             } else {
                 None
             };
@@ -98,7 +102,7 @@ fn instrument_generated_destructors(ir: &str) -> String {
         if line.trim() == "entry:" {
             if let Some(hook) = pending_hook.take() {
                 output.push_str("  call void @");
-                output.push_str(hook);
+                output.push_str(&hook);
                 output.push_str("()\n");
             }
         }
@@ -106,44 +110,29 @@ fn instrument_generated_destructors(ir: &str) -> String {
 
     assert_eq!(aggregate_count, 1, "fixture should emit one aggregate destructor");
     assert_eq!(closure_count, 1, "fixture should emit one closure-environment destructor");
-    eprintln!(
-    "\n=== GENERATED TUPLE DESTRUCTOR DEFINITIONS ===\n{}",
-    output
-        .lines()
-        .filter(|line| line.starts_with("define void @_Ffusion_tuple_drop_"))
-        .collect::<Vec<_>>()
-        .join("\n")
-);
+    assert_eq!(
+        tuple_count, 3,
+        "fixture should emit three tuple destructors"
+    );
 
-eprintln!(
-    "\n=== ARRAY ALLOCATION AND DESTRUCTOR REFERENCES ===\n{}",
-    output
-        .lines()
-        .filter(|line| {
-            line.contains("fusion_tuple_new")
-                || line.contains("_Ffusion_tuple_drop_")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-);
-    assert_eq!(tuple_count, 2, "fixture should emit tuple destructors for the aggregate and callable arrays");
+    let declarations = concat!(
+        "declare void @fusion_test_note_aggregate_drop()\n",
+        "declare void @fusion_test_note_closure_drop()\n",
+        "declare void @fusion_test_note_tuple_drop_0()\n",
+        "declare void @fusion_test_note_tuple_drop_1()\n",
+        "declare void @fusion_test_note_tuple_drop_2()\n",
+        "declare void @fusion_test_collect_while_rooted(ptr)\n",
+        "declare void @fusion_test_collect_and_assert()\n\n"
+    );
 
-    let declarations = "declare void @fusion_test_note_aggregate_drop()\ndeclare void @fusion_test_note_closure_drop()\ndeclare void @fusion_test_note_tuple_drop()\ndeclare void @fusion_test_collect_while_rooted(ptr)\ndeclare void @fusion_test_collect_and_assert()\n\n";
     let first_definition = output
         .find("define ")
         .expect("LLVM output should contain a function definition");
     output.insert_str(first_definition, declarations);
-output = collect_while_factory_locals_are_rooted(
-    &output,
-    "make_probe",
-    "%local__Fvalues_9",
-);
 
-output = collect_while_factory_locals_are_rooted(
-    &output,
-    "make_closure",
-    "%local__Fcallbacks_14",
-);
+    output = collect_while_factory_locals_are_rooted(&output, "make_probe", "alias");
+    output = collect_while_factory_locals_are_rooted(&output, "make_closure", "callbacks");
+
     let main_start = output
         .find("define i32 @main() {")
         .expect("LLVM output should contain main");
@@ -156,6 +145,7 @@ output = collect_while_factory_locals_are_rooted(
         .rfind("  ret i32 0")
         .map(|offset| main_start + offset)
         .expect("main should return i32 0");
+
     output.insert_str(ret, "  call void @fusion_test_collect_and_assert()\n");
     output
 }
@@ -164,7 +154,7 @@ output = collect_while_factory_locals_are_rooted(
 fn collect_while_factory_locals_are_rooted(
     ir: &str,
     function_fragment: &str,
-    root_slot: &str,
+    root_local_fragment: &str,
 ) -> String {
     // Csquared encodes source identifiers as hexadecimal in LLVM symbols.
     let encoded_fragment = function_fragment
@@ -172,6 +162,17 @@ fn collect_while_factory_locals_are_rooted(
         .iter()
         .map(|byte| format!("{:02x}", byte))
         .collect::<String>();
+
+    let root_slot = ir
+        .lines()
+        .find(|line| {
+            line.contains(" = alloca ptr")
+                && line.contains(&format!("local__F{}_", root_local_fragment))
+        })
+        .and_then(|line| line.split(" = ").next())
+        .map(str::trim)
+        .unwrap_or_else(|| panic!("LLVM output has no pointer local for {}", root_local_fragment))
+        .to_string();
 
     let mut output = String::with_capacity(ir.len() + 256);
     let mut in_target = false;
@@ -187,7 +188,7 @@ fn collect_while_factory_locals_are_rooted(
 
         if in_target && line.trim_start().starts_with("ret ") {
             output.push_str("  %fusion_test_live_root = load ptr, ptr ");
-            output.push_str(root_slot);
+            output.push_str(&root_slot);
             output.push('\n');
             output.push_str(
                 "  call void @fusion_test_collect_while_rooted(ptr %fusion_test_live_root)\n",
@@ -308,27 +309,26 @@ fn native_bdwgc_finalizers_run_generated_aggregate_and_closure_destructors() {
         fs::write(&source_path, SOURCE).expect("Fusion fixture source should be written");
         let ir = fusion::emit_llvm_project(&source_path)
             .expect("Fusion project fixture should emit LLVM IR");
-        let lines: Vec<&str> = ir.lines().collect();
 
-for (index, line) in lines.iter().enumerate() {
-    if line.contains("call ptr @fusion_tuple_new")
-        || line.contains("store ptr @_Ffusion_tuple_drop_")
-    {
-        eprintln!("\n--- LLVM context around line {} ---", index + 1);
-
-        let start = index.saturating_sub(8);
-        let end = (index + 20).min(lines.len());
-
-        for (line_number, content) in lines.iter().enumerate().take(end).skip(start) {
-            eprintln!("{:5}: {}", line_number + 1, content);
-        }
-    }
-}
         // Keep the real release functions: the container finalizers must run
         // the generated tuple destructors, which in turn release their owned
         // aggregate and callable elements. Instrumentation observes each
         // generated destructor without changing ownership behavior.
         let ir = instrument_generated_destructors(&ir);
+        for marker in [
+    "define void @_Ffusion_tuple_drop_",
+    "define void @_F",
+] {
+    for block in ir.split("define void ").skip(1) {
+        if block.contains("fusion_callable_release")
+            || block.contains("fusion_closure_env_release")
+            || block.contains("_drop(ptr %env)")
+        {
+            eprintln!("\n--- DESTRUCTOR IR ---\ndefine void {}", block);
+        }
+    }
+    let _ = marker;
+}
         fs::write(&ir_path, ir).expect("instrumented LLVM IR should be written");
 
         let clang = find_clang();
