@@ -209,6 +209,7 @@ impl HirLowerer {
         &mut self,
         name: &str,
         generic_parameters: &[String],
+        generic_metadata: &[GenericParameter],
         parameters: &[Parameter],
         return_type: &Option<TypeAnnotation>,
         body: &[Statement],
@@ -234,6 +235,11 @@ impl HirLowerer {
             identity,
             name: name.to_string(),
             generic_parameters: generic_parameters.to_vec(),
+            generic_parameter_metadata: GenericParameter::from_names(
+                generic_parameters,
+                generic_metadata,
+                span,
+            ),
             parameters: lowered_parameters,
             return_type: return_type.clone().map(HirTypeAnnotation::from),
             is_async,
@@ -353,6 +359,7 @@ impl HirLowerer {
             Statement::Function {
                 name,
                 generic_parameters,
+                generic_parameter_metadata,
                 parameters,
                 return_type,
                 body,
@@ -372,6 +379,7 @@ impl HirLowerer {
                 let function = self.lower_function(
                     name,
                     generic_parameters,
+                    generic_parameter_metadata,
                     parameters,
                     return_type,
                     body,
@@ -385,6 +393,7 @@ impl HirLowerer {
             Statement::Struct {
                 name,
                 generic_parameters,
+                generic_parameter_metadata,
                 fields,
                 derives,
                 span,
@@ -392,6 +401,11 @@ impl HirLowerer {
                 identity: self.identity(name, HirDefinitionKind::Struct),
                 name: name.clone(),
                 generic_parameters: generic_parameters.clone(),
+                generic_parameter_metadata: GenericParameter::from_names(
+                    generic_parameters,
+                    generic_parameter_metadata,
+                    *span,
+                ),
                 fields: fields
                     .iter()
                     .map(|field| HirStructField {
@@ -414,12 +428,18 @@ impl HirLowerer {
             Statement::Enum {
                 name,
                 generic_parameters,
+                generic_parameter_metadata,
                 variants,
                 span,
             } => Ok(HirStatement::Enum {
                 identity: self.identity(name, HirDefinitionKind::Enum),
                 name: name.clone(),
                 generic_parameters: generic_parameters.clone(),
+                generic_parameter_metadata: GenericParameter::from_names(
+                    generic_parameters,
+                    generic_parameter_metadata,
+                    *span,
+                ),
                 variants: variants
                     .iter()
                     .map(|variant| HirEnumVariant {
@@ -479,6 +499,7 @@ impl HirLowerer {
             Statement::Impl {
                 trait_name,
                 generic_parameters,
+                generic_parameter_metadata,
                 type_name,
                 methods,
                 span,
@@ -488,6 +509,7 @@ impl HirLowerer {
                     let Statement::Function {
                         name,
                         generic_parameters,
+                        generic_parameter_metadata: method_generic_metadata,
                         parameters,
                         return_type,
                         body,
@@ -521,6 +543,7 @@ impl HirLowerer {
                     lowered_methods.push(self.lower_function(
                         name,
                         generic_parameters,
+                        method_generic_metadata,
                         parameters,
                         return_type,
                         body,
@@ -532,6 +555,11 @@ impl HirLowerer {
                 Ok(HirStatement::Impl {
                     trait_name: trait_name.clone(),
                     generic_parameters: generic_parameters.clone(),
+                    generic_parameter_metadata: GenericParameter::from_names(
+                        generic_parameters,
+                        generic_parameter_metadata,
+                        *span,
+                    ),
                     type_name: HirTypeAnnotation::from(type_name.clone()),
                     methods: lowered_methods,
                     span: *span,
@@ -898,7 +926,7 @@ mod tests {
             // Simulate the module loader's compatibility-AST rewrite. HIR
             // must recover the original source name from ModuleUnit metadata.
             name: crate::module_system::mangle_function("crate", "value"),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![Parameter {
                 name: "x".into(),
                 name_span: span,
@@ -919,7 +947,7 @@ mod tests {
             span,
         };
         let structure = Statement::Struct {
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             name: "Point".into(),
             fields: vec![StructField {
                 name: "x".into(),
@@ -932,7 +960,7 @@ mod tests {
         };
         let method = Statement::Function {
             name: "length".into(),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![],
             return_type: Some("num".into()),
             body: vec![Statement::Return {
@@ -946,13 +974,13 @@ mod tests {
         };
         let implementation = Statement::Impl {
             trait_name: None,
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             type_name: "Point".into(),
             methods: vec![method],
             span,
         };
         let enumeration = Statement::Enum {
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             name: "Choice".into(),
             variants: vec![EnumVariant {
                 name: "Ready".into(),
@@ -1130,7 +1158,7 @@ mod tests {
         let span = Span::new(0, 0);
         let function = Statement::Function {
             name: "parse".into(),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![],
             return_type: None,
             body: vec![],
@@ -1180,7 +1208,7 @@ mod tests {
     fn project_lowering_resolves_calls_and_checks_nominal_signatures() {
         let span = Span::new(10, 20);
         let point = Statement::Struct {
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             name: "Point".into(),
             fields: vec![StructField {
                 name: "x".into(),
@@ -1193,7 +1221,7 @@ mod tests {
         };
         let consume = Statement::Function {
             name: "consume".into(),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![Parameter {
                 name: "value".into(),
                 name_span: span,
@@ -1273,7 +1301,7 @@ mod tests {
     fn project_lowering_rejects_known_nominal_argument_mismatch() {
         let span = Span::new(0, 1);
         let make_struct = |name: &str| Statement::Struct {
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             name: name.into(),
             fields: vec![],
             derives: vec![],
@@ -1281,7 +1309,7 @@ mod tests {
         };
         let consume = Statement::Function {
             name: "consume".into(),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![Parameter {
                 name: "value".into(),
                 name_span: span,
@@ -1340,7 +1368,7 @@ mod tests {
     fn project_lowering_resolves_nominal_method_calls_to_method_ids() {
         let span = Span::new(3, 8);
         let point = Statement::Struct {
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             name: "Point".into(),
             fields: vec![],
             derives: vec![],
@@ -1348,7 +1376,7 @@ mod tests {
         };
         let method = Statement::Function {
             name: "duplicate".into(),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![Parameter {
                 name: "self".into(),
                 name_span: span,
@@ -1364,7 +1392,7 @@ mod tests {
         };
         let implementation = Statement::Impl {
             trait_name: None,
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             type_name: "Point".into(),
             methods: vec![method],
             span,

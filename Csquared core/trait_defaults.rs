@@ -46,7 +46,7 @@ fn instantiate(method: &TraitMethod, body: &[Statement], type_name: &str) -> Sta
         .collect();
     Statement::Function {
         name: method.name.clone(),
-        generic_parameters: Vec::new(),
+        generic_parameters: Vec::new(), generic_parameter_metadata: Vec::new(),
         parameters,
         return_type: method
             .return_type

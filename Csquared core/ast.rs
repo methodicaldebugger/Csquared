@@ -236,6 +236,96 @@ impl StorageClass {
     }
 }
 
+/// The kind of a generic parameter. Only type parameters exist today; the enum leaves room for
+/// const generics without another change to the declaration shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenericParameterKind {
+    Type,
+}
+
+/// Where a generic parameter in a declaration's list came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenericParameterOrigin {
+    /// Written between `<` and `>` on the declaration that owns it.
+    Declared,
+    /// Introduced by the enclosing `impl` and appended to a method's list by the parser. Method
+    /// lists therefore mix a method's own parameters with the impl's; this tells them apart.
+    ImplInherited,
+    /// Inferred from bare names in an impl target (`impl Boxed<Item>`) without an explicit
+    /// `impl<Item>` parameter list.
+    ImplTargetInferred,
+}
+
+/// Structured metadata for one generic parameter of a function, struct, enum or impl.
+///
+/// The declaration's `generic_parameters: Vec<String>` remains the authoritative ordered list of
+/// names; `generic_parameter_metadata` enriches it with kind, origin and source span. Consumers
+/// that need metadata for a declaration that was synthesised or rewritten (and so may carry a
+/// stale or empty metadata list) should call `GenericParameter::from_names`, which re-derives a
+/// complete list from the names. Trait bounds and `where` clauses attach here in a later step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParameter {
+    pub name: String,
+    /// Position in the owning declaration's `generic_parameters` list.
+    pub index: usize,
+    pub kind: GenericParameterKind,
+    pub origin: GenericParameterOrigin,
+    /// Source span of the parameter name, or of the owning declaration when synthesised.
+    pub span: Span,
+}
+
+impl GenericParameter {
+    pub fn type_parameter(
+        name: impl Into<String>,
+        index: usize,
+        origin: GenericParameterOrigin,
+        span: Span,
+    ) -> Self {
+        GenericParameter {
+            name: name.into(),
+            index,
+            kind: GenericParameterKind::Type,
+            origin,
+            span,
+        }
+    }
+
+    /// Builds a complete, name-consistent metadata list. A parameter present in `recorded` (matched
+    /// by name) keeps its recorded origin and span and takes its position from `names`; any other
+    /// name becomes a `Declared` type parameter at `fallback_span`. The result always has exactly
+    /// one entry per name, in order, so it can never disagree with `names`.
+    pub fn from_names(
+        names: &[String],
+        recorded: &[GenericParameter],
+        fallback_span: Span,
+    ) -> Vec<GenericParameter> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                match recorded.iter().find(|parameter| &parameter.name == name) {
+                    Some(parameter) => {
+                        let mut parameter = parameter.clone();
+                        parameter.index = index;
+                        parameter
+                    }
+                    None => GenericParameter::type_parameter(
+                        name.clone(),
+                        index,
+                        GenericParameterOrigin::Declared,
+                        fallback_span,
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the parameter is the owning declaration's own, as opposed to one an `impl` supplied.
+    pub fn is_own(&self) -> bool {
+        self.origin == GenericParameterOrigin::Declared
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Statement {
     VariableDeclarations {
@@ -264,6 +354,8 @@ pub enum Statement {
     Function {
         name: String,
         generic_parameters: Vec<String>,
+        /// Structured metadata parallel to `generic_parameters`; see `GenericParameter`.
+        generic_parameter_metadata: Vec<GenericParameter>,
         parameters: Vec<Parameter>,
         return_type: Option<TypeAnnotation>,
         body: Vec<Statement>,
@@ -279,6 +371,7 @@ pub enum Statement {
         name: String,
         /// Declared type parameters, retained for semantic generic substitution.
         generic_parameters: Vec<String>,
+        generic_parameter_metadata: Vec<GenericParameter>,
         fields: Vec<StructField>,
         derives: Vec<String>,
         span: Span,
@@ -288,6 +381,7 @@ pub enum Statement {
         name: String,
         /// Declared type parameters, retained for semantic generic substitution.
         generic_parameters: Vec<String>,
+        generic_parameter_metadata: Vec<GenericParameter>,
         variants: Vec<EnumVariant>,
         span: Span,
     },
@@ -315,6 +409,7 @@ pub enum Statement {
         /// Type parameters introduced by this impl target, in target argument order.
         /// These are distinct from method-level generic parameters.
         generic_parameters: Vec<String>,
+        generic_parameter_metadata: Vec<GenericParameter>,
         type_name: TypeAnnotation,
         methods: Vec<Statement>,
         span: Span,

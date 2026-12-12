@@ -141,6 +141,11 @@ pub struct LLVMBackend {
     loop_targets: Vec<LoopTargets>,
     current_ret: LlType,
     current_is_main: bool,
+    /// Whether emitted IR targets the BDWGC-backed memory runtime (collector allocation and
+    /// finalizers) rather than the system allocator. Defaults from `FUSION_GC_BACKEND`; tests
+    /// and embedders can choose explicitly with `with_bdwgc` instead of mutating the process
+    /// environment.
+    use_bdwgc: bool,
 }
 
 /// Replace one LLVM function body with an empty `void` body. The signature
@@ -329,6 +334,13 @@ result
 }
 
 impl LLVMBackend {
+    /// Selects the BDWGC-backed memory runtime (`true`) or the system allocator (`false`),
+    /// overriding the `FUSION_GC_BACKEND` default read by `new`.
+    pub fn with_bdwgc(mut self, enabled: bool) -> Self {
+        self.use_bdwgc = enabled;
+        self
+    }
+
     pub fn new() -> Self {
         Self {
             module: String::new(),
@@ -365,6 +377,9 @@ impl LLVMBackend {
             constant_definition_ids: HashMap::new(),
             global_constants: HashMap::new(),
             unsupported_global_constants: HashSet::new(),
+            use_bdwgc: std::env::var("FUSION_GC_BACKEND")
+                .map(|value| value.eq_ignore_ascii_case("bdwgc"))
+                .unwrap_or(false),
             static_mut_globals: HashSet::new(),
             struct_field_definition_ids: HashMap::new(),
             enum_variant_definition_ids: HashMap::new(),
@@ -1070,9 +1085,7 @@ impl LLVMBackend {
         out.push_str("declare i32 @strcmp(ptr, ptr)\n");
         out.push_str("declare ptr @malloc(i64)\n");
         out.push_str("declare void @free(ptr)\n");
-        let use_bdwgc = std::env::var("FUSION_GC_BACKEND")
-            .map(|value| value.eq_ignore_ascii_case("bdwgc"))
-            .unwrap_or(false);
+        let use_bdwgc = self.use_bdwgc;
         if use_bdwgc {
             out.push_str("declare ptr @fusion_mem_alloc(i64)\n");
             out.push_str("declare void @fusion_mem_free(ptr)\n");
@@ -2069,9 +2082,7 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                 ret: LlType::I64,
             },
         );
-        let use_bdwgc = std::env::var("FUSION_GC_BACKEND")
-            .map(|value| value.eq_ignore_ascii_case("bdwgc"))
-            .unwrap_or(false);
+        let use_bdwgc = self.use_bdwgc;
         if use_bdwgc {
             self.module.push_str("declare void @fusion_mem_init()\n");
         }
@@ -6692,7 +6703,10 @@ entry:
     let tokens = lexer.tokenize().expect("source should lex");
     let mut parser = crate::parser::Parser::new(tokens);
     let program = parser.parse().expect("source should parse");
-    let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
+    let ir = LLVMBackend::new()
+        .with_bdwgc(true)
+        .emit_program(&program)
+        .expect("program should lower");
 
     assert!(ir.contains("define ptr @fusion_closure_env_alloc(i64 %bytes)"));
     assert!(ir.contains("store atomic i64 1, ptr %allocation release, align 8"));
@@ -7968,7 +7982,10 @@ entry:
     let tokens = lexer.tokenize().expect("source should lex");
     let mut parser = crate::parser::Parser::new(tokens);
     let program = parser.parse().expect("source should parse");
-    let ir = LLVMBackend::new().emit_program(&program).expect("program should lower");
+    let ir = LLVMBackend::new()
+        .with_bdwgc(true)
+        .emit_program(&program)
+        .expect("program should lower");
 
     // The finalizer atomically claims the destructor slot. Only the
     // invocation that receives a non-null destructor can execute it.
@@ -9855,7 +9872,7 @@ entry:
                 statements: vec![HirStatement::Struct {
                     identity: Some(owner),
                     name: "Callbacks".into(),
-                    generic_parameters: vec![],
+                    generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                     fields: vec![HirStructField {
                         identity: Some(field.clone()),
                         name: "callback".into(),
@@ -10788,7 +10805,7 @@ entry:
             statements: vec![HirStatement::Function(HirFunction {
                 identity: Some(identity),
                 name: compatibility_name,
-                generic_parameters: vec![],
+                generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                 parameters: vec![],
                 return_type: None,
                 is_async: false,
@@ -10846,7 +10863,7 @@ entry:
         let symbol = hir_function_backend_symbol(&identity);
         let statement = Statement::Function {
             name: "area".into(),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![],
             return_type: None,
             body: vec![],
@@ -10891,7 +10908,7 @@ entry:
         );
         let function = |return_type: &str| Statement::Function {
             name: "measure".into(),
-            generic_parameters: vec![],
+            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             parameters: vec![],
             return_type: Some(crate::ast::TypeAnnotation::parse(return_type).unwrap()),
             body: vec![],
@@ -10939,7 +10956,7 @@ entry:
                         crate::hir::HirFunction {
                             identity: Some(geometry_id.clone()),
                             name: "measure".into(),
-                            generic_parameters: vec![],
+                            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                             parameters: vec![],
                             return_type: None,
                             is_async: false,
@@ -10959,7 +10976,7 @@ entry:
                         crate::hir::HirFunction {
                             identity: Some(physics_id.clone()),
                             name: "measure".into(),
-                            generic_parameters: vec![],
+                            generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                             parameters: vec![],
                             return_type: None,
                             is_async: false,
@@ -11174,7 +11191,7 @@ entry:
                         HirDefinitionKind::Enum,
                     )),
                     name: "Handler".into(),
-                    generic_parameters: vec![],
+                    generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                     variants: vec![HirEnumVariant {
                         identity: Some(variant_id.clone()),
                         name: "Apply".into(),

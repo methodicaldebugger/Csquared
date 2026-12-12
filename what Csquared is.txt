@@ -200,7 +200,7 @@ Suggested implementation roadmap
 My strongest recommendation: build Fusion's memory-management architecture, not its garbage collector. Reuse an existing collector, but own the interface, object model, runtime integration, and language semantics. We can reuse Boehm-Demers-Weiser GC rather than implementing the garbage collection algorithm ourselves. However, we still need to integrate it into Fusion's runtime and compiler. And we absolutely still need to implement defer.
 
 The Next Phase B1 — Memory architecture
-Define Fusion's memory runtime abstraction, allocation API, object-layout requirements, rooting strategy and foreign-memory boundaries. Don't migrate the compiler to GC yet.
+Define Fusion's memory runtime abstraction, allocation API, object-layout requirements, rooting strategy and foreign-memory boundaries.
 Phase C — Language completion
 Finish the essential language features: traits and bounds, references, slices, Option/Result, ?, async execution, and the standard-library foundations.
 Phase B2 — Runtime completion

@@ -98,7 +98,7 @@ fn generated_impl(
     };
     let function = Statement::Function {
         name: method_name.into(),
-        generic_parameters: generic_parameters.to_vec(),
+        generic_parameters: generic_parameters.to_vec(), generic_parameter_metadata: Vec::new(),
         parameters,
         return_type: Some(return_type.into()),
         body: vec![Statement::Return {
@@ -112,7 +112,7 @@ fn generated_impl(
     };
     Statement::Impl {
         trait_name: Some(trait_name.to_string()),
-        generic_parameters: generic_parameters.to_vec(),
+        generic_parameters: generic_parameters.to_vec(), generic_parameter_metadata: Vec::new(),
         type_name: type_name.into(),
         methods: vec![function],
         span,

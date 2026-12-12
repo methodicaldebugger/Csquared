@@ -309,18 +309,29 @@ impl Parser {
     /// Parse an optional `<T, U>` list of type parameters after a struct, enum or impl type
     /// name. Returns an empty list when there is none. The current checker still treats declaration
     /// parameters as dynamically typed, but written type applications are retained in annotations.
-    fn parse_type_parameter_list(&mut self) -> Result<Vec<String>, ParseError> {
-        let mut parameters: Vec<String> = Vec::new();
+    /// Parses an optional `<T, U>` generic parameter list, recording each parameter's name span.
+    fn parse_generic_parameter_declarations(
+        &mut self,
+    ) -> Result<Vec<GenericParameter>, ParseError> {
+        let mut parameters: Vec<GenericParameter> = Vec::new();
         if !self.consume(&Token::Less) {
             return Ok(parameters);
         }
         loop {
             match self.current() {
                 Token::Identifier(name) => {
-                    if parameters.iter().any(|existing| existing == name) {
-                        return self.error("Duplicate type parameter");
+                    let name = name.clone();
+                    if parameters.iter().any(|existing| existing.name == name) {
+                        return self.error(format!("Duplicate type parameter '{}'", name));
                     }
-                    parameters.push(name.clone());
+                    let span = self.current_span();
+                    let index = parameters.len();
+                    parameters.push(GenericParameter::type_parameter(
+                        name,
+                        index,
+                        GenericParameterOrigin::Declared,
+                        span,
+                    ));
                     self.advance();
                 }
                 _ => return self.error("Expected a type parameter name"),
@@ -1583,7 +1594,11 @@ impl Parser {
             }
         };
 
-        let type_parameters = self.parse_type_parameter_list()?;
+        let type_parameter_metadata = self.parse_generic_parameter_declarations()?;
+        let type_parameters: Vec<String> = type_parameter_metadata
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
 
         let style = match self.current() {
             Token::Colon => {
@@ -1615,6 +1630,7 @@ impl Parser {
         Ok(Statement::Struct {
             name,
             generic_parameters: type_parameters,
+            generic_parameter_metadata: type_parameter_metadata,
             fields,
             derives: Vec::new(),
             span: self.span_from(start),
@@ -1747,7 +1763,11 @@ impl Parser {
             }
         };
 
-        let type_parameters = self.parse_type_parameter_list()?;
+        let type_parameter_metadata = self.parse_generic_parameter_declarations()?;
+        let type_parameters: Vec<String> = type_parameter_metadata
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
 
         let style = match self.current() {
             Token::Colon => {
@@ -1778,6 +1798,7 @@ impl Parser {
         Ok(Statement::Enum {
             name,
             generic_parameters: type_parameters,
+            generic_parameter_metadata: type_parameter_metadata,
             variants,
             span: self.span_from(start),
         })
@@ -2366,6 +2387,7 @@ impl Parser {
             Statement::Function {
                 name,
                 generic_parameters,
+                generic_parameter_metadata,
                 parameters,
                 return_type,
                 body,
@@ -2374,6 +2396,7 @@ impl Parser {
             } => Ok(Statement::Function {
                 name,
                 generic_parameters,
+                generic_parameter_metadata,
                 parameters,
                 return_type,
                 body,
@@ -2481,6 +2504,7 @@ impl Parser {
             declarations.push(Statement::Function {
                 name: name.clone(),
                 generic_parameters: Vec::new(),
+                generic_parameter_metadata: Vec::new(),
                 parameters,
                 return_type,
                 body: Vec::new(),
@@ -2523,7 +2547,8 @@ impl Parser {
             _ => return self.error("Expected function name after 'fn'"),
         };
 
-        let mut generic_parameters = Vec::new();
+        let mut generic_parameters: Vec<String> = Vec::new();
+        let mut generic_parameter_metadata: Vec<GenericParameter> = Vec::new();
 
         if self.current() == &Token::Less {
             self.advance();
@@ -2531,7 +2556,17 @@ impl Parser {
             while self.current() != &Token::Greater && self.current() != &Token::Eof {
                 match self.current() {
                     Token::Identifier(name) => {
-                        generic_parameters.push(name.clone());
+                        let name = name.clone();
+                        if generic_parameters.contains(&name) {
+                            return self.error(format!("Duplicate type parameter '{}'", name));
+                        }
+                        generic_parameter_metadata.push(GenericParameter::type_parameter(
+                            name.clone(),
+                            generic_parameters.len(),
+                            GenericParameterOrigin::Declared,
+                            self.current_span(),
+                        ));
+                        generic_parameters.push(name);
                         self.advance();
                     }
 
@@ -2682,6 +2717,7 @@ impl Parser {
         Ok(Statement::Function {
             name,
             generic_parameters,
+            generic_parameter_metadata,
             parameters,
             return_type,
             body,
@@ -2955,7 +2991,11 @@ impl Parser {
         // concrete nominal types in nested target patterns:
         // `impl<T> Container<Option<T>>:`. The legacy `impl Boxed<Item>:` form
         // remains supported and treats bare target arguments as impl parameters.
-        let explicit_parameters = self.parse_type_parameter_list()?;
+        let explicit_metadata = self.parse_generic_parameter_declarations()?;
+        let explicit_parameters: Vec<String> = explicit_metadata
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
         let first_type = self.parse_type()?;
         let (trait_name, target_type) = if self.consume(&Token::For) {
             let trait_name = match first_type.expression() {
@@ -2968,6 +3008,7 @@ impl Parser {
         };
 
         let mut impl_generic_parameters = explicit_parameters;
+        let mut impl_generic_metadata = explicit_metadata;
         if impl_generic_parameters.is_empty() {
             fn collect_legacy_parameters(expr: &TypeExpr, output: &mut Vec<String>) {
                 const BUILTINS: &[&str] = &[
@@ -3003,6 +3044,15 @@ impl Parser {
                     collect_legacy_parameters(argument, &mut impl_generic_parameters);
                 }
             }
+            let header_span = self.span_from(start);
+            for (index, name) in impl_generic_parameters.iter().enumerate() {
+                impl_generic_metadata.push(GenericParameter::type_parameter(
+                    name.clone(),
+                    index,
+                    GenericParameterOrigin::ImplTargetInferred,
+                    header_span,
+                ));
+            }
         }
 
         let method_scope_parameters = impl_generic_parameters.clone();
@@ -3022,8 +3072,13 @@ impl Parser {
         // Impl parameters are visible in every method, but remain distinct from
         // method-local parameters for call-site inference.
         for method in &mut methods {
-            if let Statement::Function { generic_parameters, .. } = method {
-                for parameter in &method_scope_parameters {
+            if let Statement::Function {
+                generic_parameters,
+                generic_parameter_metadata,
+                ..
+            } = method
+            {
+                for (impl_index, parameter) in method_scope_parameters.iter().enumerate() {
                     if generic_parameters.contains(parameter) {
                         return self.error(format!(
                             "Method generic parameter '{}' cannot shadow an impl generic parameter",
@@ -3031,6 +3086,12 @@ impl Parser {
                         ));
                     }
                     generic_parameters.push(parameter.clone());
+                    generic_parameter_metadata.push(GenericParameter::type_parameter(
+                        parameter.clone(),
+                        generic_parameters.len() - 1,
+                        GenericParameterOrigin::ImplInherited,
+                        impl_generic_metadata[impl_index].span,
+                    ));
                 }
             }
         }
@@ -3038,6 +3099,7 @@ impl Parser {
         Ok(Statement::Impl {
             trait_name,
             generic_parameters: impl_generic_parameters,
+            generic_parameter_metadata: impl_generic_metadata,
             type_name: target_type,
             methods,
             span: self.span_from(start),
@@ -3537,6 +3599,7 @@ captures.retain(|capture| !parameter_names.contains(capture));
         self.hoisted_functions.push(Statement::Function {
             name: name.clone(),
             generic_parameters: Vec::new(),
+            generic_parameter_metadata: Vec::new(),
             parameters: function_parameters,
             return_type,
             body: function_body,

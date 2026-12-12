@@ -4829,6 +4829,7 @@ impl TypeChecker {
                 generic_parameters,
                 variants,
                 span,
+                ..
             } = statement
             {
                 let mut resolved_variants = HashMap::new();
@@ -5168,6 +5169,7 @@ impl TypeChecker {
                     type_name,
                     methods,
                     span,
+                    ..
                 } => {
                     self.check_impl(
                         trait_name.as_ref(),
@@ -5388,7 +5390,7 @@ mod hir_nominal_identity_tests {
         let program = Program {
             statements: vec![Statement::Struct {
                 name: "models_Point".into(),
-                generic_parameters: vec![],
+                generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                 fields: Vec::new(),
                 derives: Vec::new(),
                 span: Span::default(),

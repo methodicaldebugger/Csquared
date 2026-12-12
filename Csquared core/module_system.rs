@@ -10271,14 +10271,14 @@ mod backend_type_identity_tests {
             statements: vec![
                 Statement::Struct {
                     name: geometry_name.clone(),
-                    generic_parameters: vec![],
+                    generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                     fields: Vec::new(),
                     derives: Vec::new(),
                     span: Span::default(),
                 },
                 Statement::Struct {
                     name: graphics_name.clone(),
-                    generic_parameters: vec![],
+                    generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
                     fields: Vec::new(),
                     derives: Vec::new(),
                     span: Span::default(),
@@ -10520,7 +10520,7 @@ mod hir_structural_type_tests {
         let span = Span::default();
         let function = S::Function {
             name: "empty_value".into(),
-            generic_parameters: vec!["Item".into()],
+            generic_parameters: vec!["Item".into()], generic_parameter_metadata: Vec::new(),
             parameters: Vec::new(),
             return_type: Some("Item".into()),
             body: Vec::new(),
@@ -10559,7 +10559,7 @@ mod hir_structural_type_tests {
         let span = Span::default();
         let function = S::Function {
             name: "identity".into(),
-            generic_parameters: vec!["Item".into()],
+            generic_parameters: vec!["Item".into()], generic_parameter_metadata: Vec::new(),
             parameters: vec![Parameter {
                 name: "value".into(),
                 name_span: span,

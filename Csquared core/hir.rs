@@ -383,6 +383,8 @@ pub struct HirFunction {
     pub identity: Option<HirDefinitionId>,
     pub name: String,
     pub generic_parameters: Vec<String>,
+    /// Structured metadata parallel to `generic_parameters`; always one entry per name, in order.
+    pub generic_parameter_metadata: Vec<crate::ast::GenericParameter>,
     pub parameters: Vec<HirParameter>,
     pub return_type: Option<HirTypeAnnotation>,
     pub is_async: bool,
@@ -445,6 +447,7 @@ pub enum HirStatement {
     Impl {
         trait_name: Option<String>,
         generic_parameters: Vec<String>,
+        generic_parameter_metadata: Vec<crate::ast::GenericParameter>,
         type_name: HirTypeAnnotation,
         methods: Vec<HirFunction>,
         span: Span,
@@ -467,6 +470,7 @@ pub enum HirStatement {
         identity: Option<HirDefinitionId>,
         name: String,
         generic_parameters: Vec<String>,
+        generic_parameter_metadata: Vec<crate::ast::GenericParameter>,
         fields: Vec<HirStructField>,
         derives: Vec<String>,
         span: Span,
@@ -476,6 +480,7 @@ pub enum HirStatement {
         identity: Option<HirDefinitionId>,
         name: String,
         generic_parameters: Vec<String>,
+        generic_parameter_metadata: Vec<crate::ast::GenericParameter>,
         variants: Vec<HirEnumVariant>,
         span: Span,
     },
