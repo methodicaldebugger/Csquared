@@ -3523,8 +3523,17 @@ impl Interpreter {
                     }
                     .unwrap_or_else(|| panic!("Unknown method '{}.{}'", name, method)),
                 };
-                let mut values = Vec::with_capacity(arguments.len() + 1);
-                values.push(object_value);
+                // A method's first declared parameter is its receiver, regardless
+                // of its name (`self`, `person`, `value`, etc.). Zero-parameter
+                // trait methods use an implicit receiver and therefore receive no
+                // runtime argument. Dispatch itself has already used object_value.
+                let has_receiver_parameter = !function.parameters.is_empty();
+                let mut values = Vec::with_capacity(
+                    arguments.len() + usize::from(has_receiver_parameter),
+                );
+                if has_receiver_parameter {
+                    values.push(object_value);
+                }
                 values.extend(arguments.iter().map(|a| self.evaluate(a)));
                 self.invoke_function(&format!("{}.{}", name, method), &function, values)
             }

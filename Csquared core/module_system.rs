@@ -845,6 +845,7 @@ pub fn lower_project_trait_constant_namespaces(
                 }
                 _ => {}
             }
+            rewrite_generic_bound_names(statement, &trait_names);
             rewrite_constant_statement(
                 statement,
                 &constant_names,
@@ -1168,6 +1169,41 @@ fn rewrite_constant_statement(
         | S::Return { value: None, .. }
         | S::Break { .. }
         | S::Continue { .. } => {}
+    }
+}
+
+
+/// Rewrite trait names recorded in generic-parameter metadata using the same
+/// module/import resolution table as trait declarations and trait impls.
+/// Bounds are semantic references too: leaving their source spelling behind
+/// makes an imported bound resolve differently from an imported `impl Trait`.
+fn rewrite_generic_bound_names(statement: &mut Statement, names: &HashMap<String, String>) {
+    use crate::ast::{GenericParameter, Statement as S};
+
+    fn metadata(parameters: &mut [GenericParameter], names: &HashMap<String, String>) {
+        for parameter in parameters {
+            for bound in &mut parameter.bounds {
+                if let Some(resolved) = names.get(&bound.trait_name) {
+                    bound.trait_name = resolved.clone();
+                }
+            }
+        }
+    }
+
+    match statement {
+        S::Function { generic_parameter_metadata, .. }
+        | S::Struct { generic_parameter_metadata, .. }
+        | S::Enum { generic_parameter_metadata, .. }
+        | S::Impl { generic_parameter_metadata, .. } => metadata(generic_parameter_metadata, names),
+        _ => {}
+    }
+
+    if let S::Impl { methods, .. } = statement {
+        for method in methods {
+            if let S::Function { generic_parameter_metadata, .. } = method {
+                metadata(generic_parameter_metadata, names);
+            }
+        }
     }
 }
 
@@ -3398,6 +3434,239 @@ pub fn backend_enum_variant_definition_id(
     None
 }
 
+/// Enforce generic trait bounds at resolved function and method call sites.
+/// Generic substitutions come from the structured HIR call signature; bounds
+/// come from C1.1/C1.2a parameter metadata rather than reconstructing parameter
+/// ownership from impl-name subtraction.
+pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
+    use crate::ast::{GenericParameter, Statement};
+    use crate::hir::{HirDefinitionKind as Kind, HirType as HType};
+
+    fn declaration_metadata<'a>(
+        project: &'a Project,
+        module_name: &str,
+        declaration: &crate::hir::HirDefinitionId,
+    ) -> Option<&'a [GenericParameter]> {
+        let module = project.modules.iter().find(|module| module.name == module_name)?;
+        for statement in &module.statements {
+            match statement {
+                Statement::Function { name, generic_parameter_metadata, .. }
+                    if declaration.kind == Kind::Function
+                        && (name == &declaration.name
+                            // The module compatibility AST stores lowered function
+                            // symbols, while HirDefinitionId deliberately retains
+                            // the source-level declaration name. Match in the
+                            // lowered direction as well; mangling an already
+                            // lowered name cannot recover the declaration.
+                            || name == &mangle_function(module_name, &declaration.name)
+                            || mangle_function(module_name, name) == declaration.name) =>
+                {
+                    return Some(generic_parameter_metadata);
+                }
+                Statement::Impl { methods, .. } if declaration.kind == Kind::Method => {
+                    for method in methods {
+                        if let Statement::Function { name, generic_parameter_metadata, .. } = method {
+                            if name == &declaration.name
+                                || name == &mangle_function(module_name, &declaration.name)
+                                || mangle_function(module_name, name) == declaration.name
+                            {
+                                return Some(generic_parameter_metadata);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn nominal_id(ty: &HType) -> Option<&crate::hir::HirDefinitionId> {
+        match ty {
+            HType::Nominal(id) => Some(id),
+            HType::Applied { constructor, .. } => nominal_id(constructor),
+            HType::Reference { inner, .. } => nominal_id(inner),
+            _ => None,
+        }
+    }
+
+    fn resolve_bound(
+        project: &Project,
+        module: &str,
+        name: &str,
+    ) -> Result<crate::hir::HirDefinitionId, String> {
+        // Generic-bound metadata is stored on the compatibility AST after module
+        // rewriting. At that point imported/local trait spellings have become
+        // injective backend symbols (the same symbols used by the flattened
+        // program). Resolve those symbols back to their owning HIR declaration
+        // before attempting source-level import lookup.
+        for owner in &project.modules {
+            for statement in &owner.statements {
+                if let Statement::Trait { name: source_name, .. } = statement {
+                    if source_name == name || mangle_trait(&owner.name, source_name) == name {
+                        return Ok(crate::hir::HirDefinitionId::new(
+                            &owner.name,
+                            source_name,
+                            Kind::Trait,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((qualifier, trait_name)) = name.split_once('.') {
+            resolve_qualified_definition(project, module, qualifier, trait_name, Kind::Trait)
+        } else {
+            resolve_unqualified_definition(project, module, name, Kind::Trait)
+        }
+    }
+
+    fn has_trait_impl(
+        project: &Project,
+        trait_id: &crate::hir::HirDefinitionId,
+        receiver_id: &crate::hir::HirDefinitionId,
+    ) -> Result<bool, String> {
+        for module in &project.modules {
+            for statement in &module.statements {
+                let Statement::Impl { trait_name: Some(name), type_name, .. } = statement else {
+                    continue;
+                };
+                let implemented_trait = if let Some(id) = project.modules.iter().find_map(|owner| {
+                    owner.statements.iter().find_map(|candidate| match candidate {
+                        Statement::Trait { name: source_name, .. }
+                            if source_name == name || mangle_trait(&owner.name, source_name).as_str() == name.as_str() =>
+                        {
+                            Some(crate::hir::HirDefinitionId::new(
+                                &owner.name,
+                                source_name,
+                                Kind::Trait,
+                            ))
+                        }
+                        _ => None,
+                    })
+                }) {
+                    id
+                } else if let Some((qualifier, local_name)) = name.split_once('.') {
+                    resolve_qualified_definition(project, &module.name, qualifier, local_name, Kind::Trait)?
+                } else {
+                    resolve_unqualified_definition(project, &module.name, name, Kind::Trait)?
+                };
+                if &implemented_trait != trait_id {
+                    continue;
+                }
+                if resolve_hir_type_name(
+                    project,
+                    &module.name,
+                    type_name.nominal_name().unwrap_or(type_name.as_str()),
+                )?.as_ref() == Some(receiver_id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    // Resolve every recorded bound even when its generic declaration is never
+    // instantiated. This makes unknown and inaccessible trait names declaration
+    // errors rather than latent call-site surprises.
+    for module in &project.modules {
+        for statement in &module.statements {
+            let mut declarations: Vec<&[GenericParameter]> = Vec::new();
+            match statement {
+                Statement::Function { generic_parameter_metadata, .. }
+                | Statement::Struct { generic_parameter_metadata, .. }
+                | Statement::Enum { generic_parameter_metadata, .. }
+                | Statement::Impl { generic_parameter_metadata, .. } => {
+                    declarations.push(generic_parameter_metadata);
+                }
+                _ => {}
+            }
+            if let Statement::Impl { methods, .. } = statement {
+                for method in methods {
+                    if let Statement::Function { generic_parameter_metadata, .. } = method {
+                        declarations.push(generic_parameter_metadata);
+                    }
+                }
+            }
+            for metadata in declarations {
+                for parameter in metadata {
+                    for bound in &parameter.bounds {
+                        resolve_bound(project, &module.name, &bound.trait_name)?;
+                    }
+                }
+            }
+        }
+    }
+
+    for call in resolve_hir_calls(project)? {
+        if call.generic_parameters.is_empty() {
+            continue;
+        }
+        let Some(recorded_metadata) = declaration_metadata(project, &call.declaration.module, &call.declaration) else {
+            continue;
+        };
+        let metadata = GenericParameter::from_names(
+            &call.generic_parameters,
+            recorded_metadata,
+            call.span,
+        );
+        let mut substitutions = HashMap::new();
+        for (parameter, explicit) in call.generic_parameters.iter().zip(&call.explicit_generic_arguments) {
+            substitutions.insert(
+                parameter.clone(),
+                resolve_hir_explicit_generic_type_expr(project, &call.module, explicit)?,
+            );
+        }
+        for (index, (expected, actual)) in call
+            .parameter_hir_types
+            .iter()
+            .zip(&call.argument_hir_types)
+            .enumerate()
+        {
+            if !unify_hir_call_type(expected, actual, &mut substitutions) {
+                continue;
+            }
+
+            // The structural inference pass can legitimately leave an expression
+            // Unknown when it cannot recover its local type. The parallel nominal
+            // HIR field is retained for compatibility and often still identifies
+            // a direct struct/enum argument. Use it as a fallback so an Unknown
+            // structural type cannot silently bypass a declared trait bound.
+            if *actual == HType::Unknown {
+                if let (HType::Generic(parameter_name), Some(argument_id)) = (
+                    expected,
+                    call.argument_types.get(index).and_then(Option::as_ref),
+                ) {
+                    substitutions
+                        .entry(parameter_name.clone())
+                        .or_insert_with(|| HType::Nominal(argument_id.clone()));
+                }
+            }
+        }
+        for parameter in &metadata {
+            if parameter.bounds.is_empty() {
+                continue;
+            }
+            let Some(actual_type) = substitutions.get(&parameter.name) else {
+                continue;
+            };
+            let Some(actual_id) = nominal_id(actual_type) else {
+                continue;
+            };
+            for bound in &parameter.bounds {
+                let trait_id = resolve_bound(project, &call.declaration.module, &bound.trait_name)?;
+                if !has_trait_impl(project, &trait_id, actual_id)? {
+                    return Err(format!(
+                        "type '{}.{}' does not implement trait '{}.{}' required by generic parameter '{}' at call site",
+                        actual_id.module, actual_id.name, trait_id.module, trait_id.name, parameter.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate every trait implementation against the module graph. Trait names
 /// resolve in the impl's owning module, and receiver types resolve to nominal
 /// HIR identities. This prevents a same-named trait in another module from
@@ -3905,6 +4174,35 @@ pub fn resolve_hir_type_name(
     let name = source_name.trim();
     if name.is_empty() || name.contains('<') || name.contains('[') || name.contains('(') {
         return Ok(None);
+    }
+
+    // Module lowering rewrites nominal declarations and constructor references
+    // to injective backend symbols. HIR consumers also operate on that lowered
+    // compatibility AST, so accept those symbols here and recover their stable
+    // source-level identities before trying ordinary import/name resolution.
+    for owner in &project.modules {
+        for statement in &owner.statements {
+            let (backend_name, kind) = match statement {
+                Statement::Struct { name: backend_name, .. } => (backend_name, Struct),
+                Statement::Enum { name: backend_name, .. } => (backend_name, Enum),
+                _ => continue,
+            };
+            if backend_name != name {
+                continue;
+            }
+            if let Some(source_name) = owner
+                .public_symbols
+                .iter()
+                .chain(owner.private_symbols.iter())
+                .find(|source_name| mangle_type(&owner.name, source_name) == name)
+            {
+                return Ok(Some(crate::hir::HirDefinitionId::new(
+                    owner.name.clone(),
+                    source_name.clone(),
+                    kind,
+                )));
+            }
+        }
     }
 
     let candidates = if let Some((qualifier, member)) = name.split_once('.') {

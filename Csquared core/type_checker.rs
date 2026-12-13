@@ -67,6 +67,8 @@ pub struct TypeEnvironment {
     /// This preserves renamed impl parameters (for example `impl Stack<Item>`) so
     /// they can be mapped to the receiver's concrete type arguments at call sites.
     pub method_impl_generic_parameters: HashMap<(String, String), Vec<String>>,
+    /// Method-owned generic names, sourced from C1.1 parameter-origin metadata.
+    pub method_own_generic_parameters: HashMap<(String, String), Vec<String>>,
     /// Structured semantic target pattern for each impl method, e.g.
     /// `Container<Option<T>>`; call sites unify this against the concrete receiver.
     pub method_impl_target_types: HashMap<(String, String), Type>,
@@ -252,6 +254,7 @@ impl TypeChecker {
                 enums_by_id: HashMap::new(),
                 methods: HashMap::new(),
                 method_impl_generic_parameters: HashMap::new(),
+                method_own_generic_parameters: HashMap::new(),
                 method_impl_target_types: HashMap::new(),
                 method_impl_candidates: HashMap::new(),
                 methods_by_id: HashMap::new(),
@@ -2370,25 +2373,30 @@ impl TypeChecker {
             return Ok(Type::HashMap(Box::new(key_type), Box::new(value_type)));
         }
 
-        if generic_arguments.len() != function.generic_parameters.len() {
-            if !function.generic_parameters.is_empty() {
-                return Err(FusionError::Syntax {
-                    message: format!(
-                        "Function '{}' requires {} generic arguments, found {}",
-                        name,
-                        function.generic_parameters.len(),
-                        generic_arguments.len()
-                    ),
-                    span,
-                });
-            }
+        // Generic arguments may be supplied explicitly, but ordinary calls should
+        // infer them from the function's parameter types. In particular, a bounded
+        // function such as `consume<T: Printable>(value: T)` must be callable as
+        // `consume(value)`; the HIR bound validator checks the inferred substitution
+        // against the trait implementation after this type-checking pass.
+        if !generic_arguments.is_empty()
+            && generic_arguments.len() != function.generic_parameters.len()
+        {
+            return Err(FusionError::Syntax {
+                message: format!(
+                    "Function '{}' expects {} explicit generic arguments, found {}",
+                    name,
+                    function.generic_parameters.len(),
+                    generic_arguments.len()
+                ),
+                span,
+            });
+        }
 
-            if !generic_arguments.is_empty() {
-                return Err(FusionError::Syntax {
-                    message: format!("Function '{}' does not accept generic arguments", name),
-                    span,
-                });
-            }
+        if function.generic_parameters.is_empty() && !generic_arguments.is_empty() {
+            return Err(FusionError::Syntax {
+                message: format!("Function '{}' does not accept generic arguments", name),
+                span,
+            });
         }
 
         let mut substitutions = HashMap::new();
@@ -2404,12 +2412,28 @@ impl TypeChecker {
             substitutions.insert(generic_name.clone(), generic_type);
         }
 
-        for (parameter_type, argument) in function.parameters.iter().zip(arguments) {
+        let mut inferred_arguments = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            inferred_arguments.push(self.infer_expression(argument)?);
+        }
+
+        if generic_arguments.is_empty() && !function.generic_parameters.is_empty() {
+            for (parameter_type, found) in function.parameters.iter().zip(&inferred_arguments) {
+                if !Self::unify_function_value_type(parameter_type, found, &mut substitutions) {
+                    let expected = self.substitute_generic_type(parameter_type, &substitutions);
+                    return Err(self.type_mismatch(expected.name(), found.name(), span));
+                }
+            }
+        }
+
+        for ((parameter_type, found), argument) in function
+            .parameters
+            .iter()
+            .zip(inferred_arguments.iter())
+            .zip(arguments.iter())
+        {
             let expected = self.substitute_generic_type(parameter_type, &substitutions);
-
-            let found = self.infer_expression(argument)?;
-
-            if !self.types_compatible(&expected, &found) {
+            if !self.types_compatible(&expected, found) {
                 return Err(self.type_mismatch(expected.name(), found.name(), argument.span()));
             }
         }
@@ -3009,7 +3033,7 @@ impl TypeChecker {
                     span,
                 }),
             },
-            Type::Struct(type_name) | Type::Enum(type_name) => {
+            Type::Struct(type_name) | Type::Enum(type_name) | Type::Generic(type_name) => {
                 // Select an implementation by unifying every candidate's complete
                 // target pattern with the applied receiver type. Disjoint candidates
                 // are safe because coherence validation has already rejected overlap.
@@ -3086,12 +3110,11 @@ impl TypeChecker {
                 // metadata; the legacy nominal-only path still derives them by name.
                 let method_parameters: Vec<String> = match own_parameters {
                     Some(own) => own,
-                    None => signature
-                        .generic_parameters
-                        .iter()
-                        .filter(|parameter| !impl_parameters.contains(parameter))
+                    None => self.environment
+                        .method_own_generic_parameters
+                        .get(&candidate_key)
                         .cloned()
-                        .collect(),
+                        .unwrap_or_else(|| signature.generic_parameters.clone()),
                 };
                 // Legacy methods without a candidate target still derive impl
                 // substitutions from the nominal receiver's declared arguments.
@@ -4163,6 +4186,7 @@ impl TypeChecker {
         &mut self,
         name: &str,
         generic_parameters: &[String],
+        generic_parameter_metadata: &[GenericParameter],
         parameters: &[Parameter],
         return_type: Option<&TypeAnnotation>,
         body: &[Statement],
@@ -4202,6 +4226,48 @@ impl TypeChecker {
         });
 
         self.push_scope();
+
+        // Expose methods from each declared trait bound on its generic receiver.
+        // These are temporary checker entries: the source remains generic and no
+        // concrete implementation is selected until a call site supplies a type.
+        let mut previous_bound_methods = Vec::new();
+        for generic in GenericParameter::from_names(
+            generic_parameters,
+            generic_parameter_metadata,
+            span,
+        ) {
+            for bound in &generic.bounds {
+                let Some(methods) = self.trait_methods(&bound.trait_name).cloned() else {
+                    continue;
+                };
+                for method in methods {
+                    let mut method_parameters = Vec::new();
+                    let has_receiver = method.parameters.first().is_some_and(|p| p.name == "self");
+                    if has_receiver {
+                        method_parameters.push(Type::Generic(generic.name.clone()));
+                    } else {
+                        method_parameters.push(Type::Generic(generic.name.clone()));
+                    }
+                    for parameter in method.parameters.iter().skip(if has_receiver { 1 } else { 0 }) {
+                        method_parameters.push(match parameter.type_name.as_ref() {
+                            Some(annotation) => self.convert_annotation_with_generics(annotation, generic_parameters, parameter.span)?,
+                            None => Type::Unknown,
+                        });
+                    }
+                    let method_return = match method.return_type.as_ref() {
+                        Some(name) => self.convert_annotation_with_generics(name, generic_parameters, method.span)?,
+                        None => Type::Void,
+                    };
+                    let key = (generic.name.clone(), method.name.clone());
+                    previous_bound_methods.push((key.clone(), self.environment.methods.get(&key).cloned()));
+                    self.environment.methods.insert(key, FunctionType {
+                        parameters: method_parameters,
+                        return_type: method_return,
+                        generic_parameters: Vec::new(),
+                    });
+                }
+            }
+        }
 
         let result = (|| {
             for parameter in parameters {
@@ -4266,6 +4332,13 @@ impl TypeChecker {
             .unwrap_or(Type::Void);
 
         self.pop_scope();
+        for (key, previous) in previous_bound_methods.into_iter().rev() {
+            if let Some(signature) = previous {
+                self.environment.methods.insert(key, signature);
+            } else {
+                self.environment.methods.remove(&key);
+            }
+        }
         self.current_function = previous_function;
         self.current_function_symbol = previous_function_symbol;
         self.current_generic_parameters = previous_generic_parameters;
@@ -4594,6 +4667,13 @@ impl TypeChecker {
                     }
                     if is_selected_for_dispatch {
                         let target_key = (type_name.to_string(), name.clone());
+                        let own_generic_parameters = GenericParameter::own_names(
+                            generic_parameters,
+                            generic_parameter_metadata,
+                            impl_generic_parameters,
+                        );
+                        self.environment.method_own_generic_parameters
+                            .insert(target_key.clone(), own_generic_parameters.clone());
                         let existing_candidates = self.environment
                             .method_impl_candidates
                             .get(&target_key)
@@ -4629,11 +4709,7 @@ impl TypeChecker {
                                 target_pattern: target_pattern.clone(),
                                 signature: signature.clone(),
                                 impl_generic_parameters: impl_generic_parameters.to_vec(),
-                                own_generic_parameters: GenericParameter::own_names(
-                                    generic_parameters,
-                                    generic_parameter_metadata,
-                                    impl_generic_parameters,
-                                ),
+                                own_generic_parameters,
                             });
                         // Preserve the first-candidate compatibility metadata for
                         // HIR and older nominal-only method lookup paths. Actual
@@ -4648,6 +4724,7 @@ impl TypeChecker {
                     self.check_function_body(
                         name,
                         generic_parameters,
+                        generic_parameter_metadata,
                         parameters,
                         return_type.as_ref(),
                         body,
@@ -5149,6 +5226,7 @@ impl TypeChecker {
                 Statement::Function {
                     name,
                     generic_parameters,
+                    generic_parameter_metadata,
                     parameters,
                     return_type,
                     body,
@@ -5161,6 +5239,7 @@ impl TypeChecker {
                         self.check_function_body(
                             name,
                             generic_parameters,
+                            generic_parameter_metadata,
                             parameters,
                             return_type.as_ref(),
                             body,

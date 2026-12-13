@@ -85,6 +85,8 @@ fn compile_project_graph_with_package_roots(
         .map_err(|e| format!("module type resolution: {}", e))?;
     module_system::validate_hir_trait_implementations(&project)
         .map_err(|e| format!("module trait resolution: {}", e))?;
+    module_system::validate_hir_generic_bounds(&project)
+        .map_err(|e| format!("generic trait bounds: {}", e))?;
     module_system::resolve_hir_type_expressions(&project)
         .map_err(|e| format!("module constructor resolution: {}", e))?;
     module_system::resolve_hir_pattern_and_field_expressions(&project)
@@ -2867,12 +2869,14 @@ main:
 
     #[test]
     fn invalid_generic_arity_is_rejected() {
+        // Generic arguments are inferred when omitted, so exercise the actual
+        // arity error with an explicit list containing too many arguments.
         type_check_should_fail(
             r#"fn identity<T>(T value) -> T:
     return value
 
 main:
-    x = identity(42)
+    x = identity<num, string>(42)
 "#,
         );
     }

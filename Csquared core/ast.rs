@@ -259,12 +259,13 @@ pub enum GenericParameterOrigin {
 /// Structured metadata for one generic parameter of a function, struct, enum or impl.
 ///
 /// The declaration's `generic_parameters: Vec<String>` remains the authoritative ordered list of
-/// names; `generic_parameter_metadata` enriches it with kind, origin and source span. Consumers
-/// that need metadata for a declaration that was synthesised or rewritten (and so may carry a
-/// stale or empty metadata list) should call `GenericParameter::from_names`, which re-derives a
-/// complete list from the names. Trait bounds and `where` clauses attach here in a later step.
+/// names; `generic_parameter_metadata` enriches it with kind, origin, source span and bounds.
+/// Consumers that need metadata for a declaration that was synthesised or rewritten (and so may
+/// carry a stale or empty metadata list) should call `GenericParameter::from_names`, which
+/// re-derives a complete list from the names.
 /// A trait bound on a generic parameter: the `Printable` in `T: Printable` or `where T: Printable`.
-/// Bounds are recorded by the parser; they are not yet resolved or enforced (see the C1.2a notes).
+/// Bounds are parsed into metadata, resolved through the module graph, and enforced at resolved
+/// call sites (C1.2b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericBound {
     pub trait_name: String,

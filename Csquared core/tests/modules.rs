@@ -897,3 +897,47 @@ fn same_leaf_module_names_in_different_packages_resolve_from_importer_ancestors(
     interpreter.execute(&program);
     assert_eq!(interpreter.output(), &["30".to_string()]);
 }
+
+#[test]
+fn imported_generic_trait_bounds_are_resolved_and_enforced_at_calls() {
+    let p = ProjectDir::new();
+    p.write(
+        "main.fusion",
+        "from model import Thing\nfrom api import consume\nmain:\n    let thing = Thing { value: 7 }\n    print(consume(thing))\n",
+    );
+    p.write(
+        "model.fusion",
+        "pub trait Printable:\n    fn show() -> num\npub struct Thing { value: num }\nimpl Printable for Thing:\n    fn show() -> num:\n        return 7\n",
+    );
+    p.write(
+        "api.fusion",
+        "from model import Printable\npub fn consume<T: Printable>(value: T) -> num:\n    return value.show()\n",
+    );
+    let program = fusion::compile_project(p.entry())
+        .expect("an imported bound should resolve, expose its method, and accept a valid impl");
+    let mut interpreter = fusion::interpreter::Interpreter::new();
+    interpreter.execute(&program);
+    assert_eq!(interpreter.output(), &["7".to_string()]);
+}
+
+#[test]
+fn generic_trait_bound_rejects_argument_without_required_impl() {
+    let p = ProjectDir::new();
+    p.write(
+        "main.fusion",
+        "from model import Plain\nfrom api import consume\nmain:\n    let value = Plain { value: 3 }\n    print(consume(value))\n",
+    );
+    p.write(
+        "model.fusion",
+        "pub trait Printable:\n    fn show() -> num\npub struct Plain { value: num }\n",
+    );
+    p.write(
+        "api.fusion",
+        "from model import Printable\npub fn consume<T: Printable>(value: T) -> num:\n    return 1\n",
+    );
+    let error = fusion::compile_project(p.entry()).unwrap_err();
+    assert!(
+        error.contains("does not implement trait") && error.contains("Printable"),
+        "unexpected diagnostic: {error}"
+    );
+}

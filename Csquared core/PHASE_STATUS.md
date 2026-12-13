@@ -610,3 +610,20 @@ Registry metadata is now explicitly versioned (format 1) with mandatory exact id
 - Corrected the fixture README, which still described provenance format v4 while the current harness requires format v5.
 - Added an explicit Phase 3 acceptance checklist and completion boundary. It distinguishes implemented assertions from evidence still pending a Rust-equipped CI run, and calls out branch-protection configuration as an administrator action.
 - This is a readiness/audit increment, not a claim that Phase 3 has passed. Rust compilation, test execution and real native integration remain unverified in this environment because `cargo`, `rustc` and `rustfmt` are unavailable. The roadmap still records HIR authority, unified type resolution/generic substitution, remaining ABI coverage and type-level namespace work as open scope decisions.
+
+
+## Phase C1.2b — Generic trait bounds (implementation added; verification pending)
+
+- Trait names in generic-bound metadata are resolved in the declaration module's
+  import context, including selected imports and module aliases.
+- Namespace lowering rewrites bound names consistently with trait declarations
+  and trait impls, including method metadata inherited from impl parameters.
+- HIR call-site validation uses generic parameter metadata and structural type
+  substitutions to require the corresponding trait implementation.
+- The legacy checker exposes declared trait methods on bounded generic receiver
+  parameters while checking function bodies.
+- Regression tests cover a bounded method call, imported bound satisfaction,
+  and a missing-implementation diagnostic.
+- Verification remains pending: this environment has no `cargo` or `rustc`.
+  Known limitation: trait-implementation matching currently uses nominal receiver
+  identity rather than full specialization matching for generic applications.

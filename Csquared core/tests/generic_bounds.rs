@@ -189,3 +189,19 @@ fn programs_without_bounds_are_unaffected() {
         .expect("source should parse");
     assert!(function_metadata(&program, "id")[0].bounds.is_empty());
 }
+
+
+#[test]
+fn bounded_generic_body_can_call_a_bound_trait_method() {
+    let program = parse(
+        "trait Printable:\n    fn show() -> num\n\n\
+         struct Thing:\n    value: num\n\n\
+         impl Printable for Thing:\n    fn show() -> num:\n        return 1\n\n\
+         fn render<T: Printable>(value: T) -> num:\n    return value.show()\n\n\
+         main:\n    let thing = Thing { value: 1 }\n    print(render<Thing>(thing))\n",
+    )
+    .expect("bounded generic source should parse");
+    fusion::type_checker::TypeChecker::new()
+        .check(&program)
+        .expect("a trait method declared by T's bound should be callable on T");
+}

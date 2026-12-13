@@ -61,7 +61,7 @@ projects, trait names inside bounds are not rewritten by the module system. Gene
 (`T: Iterator<Item>`) are rejected with a clear error. A `where` clause on a method cannot yet name
 a parameter that comes from its impl; put the bound on the impl instead.
 
-Next (C1.2b): resolve bound names (including across modules) and enforce them at call sites.
+C1.2b implementation is tracked in `phase-c1-2b-generic-bound-enforcement.md`: bound names resolve through module imports, call sites validate trait implementations, and bounded generic bodies can call methods declared by their bounds.
 
 ## C1.1 follow-up — consumers use the metadata
 
