@@ -250,3 +250,43 @@ fn from_names_repairs_missing_or_stale_metadata() {
 fn names_of(metadata: &[GenericParameter]) -> Vec<&str> {
     names(metadata)
 }
+
+#[test]
+fn own_names_use_origin_and_fall_back_to_name_subtraction() {
+    let names = vec!["U".to_string(), "T".to_string()];
+    let impl_names = vec!["T".to_string()];
+
+    // Recorded metadata decides: `T` is impl-inherited, `U` is the method's own.
+    let program = parse(CONTAINER).expect("source should parse");
+    let Some(Statement::Impl { methods, .. }) = program
+        .statements
+        .iter()
+        .find(|statement| matches!(statement, Statement::Impl { .. }))
+    else {
+        panic!("expected an impl");
+    };
+    let Statement::Function {
+        generic_parameters,
+        generic_parameter_metadata,
+        ..
+    } = &methods[0]
+    else {
+        panic!("expected a method");
+    };
+    assert_eq!(
+        GenericParameter::own_names(generic_parameters, generic_parameter_metadata, &impl_names),
+        vec!["U".to_string()]
+    );
+
+    // No metadata (synthesised declaration): subtract the impl's names, as before.
+    assert_eq!(
+        GenericParameter::own_names(&names, &[], &impl_names),
+        vec!["U".to_string()]
+    );
+
+    // A free function has no impl names, so every parameter is its own.
+    assert_eq!(
+        GenericParameter::own_names(&names, &[], &[]),
+        names
+    );
+}

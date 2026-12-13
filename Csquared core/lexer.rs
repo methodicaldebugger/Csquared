@@ -328,6 +328,22 @@ impl Lexer {
         self.input.get(self.position + 1).copied()
     }
 
+    /// Whether only whitespace or a comment follows the current character on its line. A colon
+    /// that ends its line starts an indentation-style block; a colon followed by more tokens is
+    /// a type bound or annotation (`where T: Printable {`, `struct S<T: Printable> {`).
+    fn rest_of_line_is_blank_or_comment(&self) -> bool {
+        let mut index = self.position + 1;
+        while let Some(&ch) = self.input.get(index) {
+            match ch {
+                ' ' | '\t' | '\r' => index += 1,
+                '\n' | '#' => return true,
+                '/' => return self.input.get(index + 1) == Some(&'/'),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn advance(&mut self) -> Option<char> {
         let ch = self.peek()?;
         self.position += 1;
@@ -749,6 +765,7 @@ impl Lexer {
                         && self.brace_depth == 0
                         && self.paren_depth == 0
                         && self.line_leading_keyword.is_some()
+                        && self.rest_of_line_is_blank_or_comment()
                     {
                         return self.error(
                             "Indentation-style blocks are not allowed in brace mode; use '{'",

@@ -263,6 +263,14 @@ pub enum GenericParameterOrigin {
 /// that need metadata for a declaration that was synthesised or rewritten (and so may carry a
 /// stale or empty metadata list) should call `GenericParameter::from_names`, which re-derives a
 /// complete list from the names. Trait bounds and `where` clauses attach here in a later step.
+/// A trait bound on a generic parameter: the `Printable` in `T: Printable` or `where T: Printable`.
+/// Bounds are recorded by the parser; they are not yet resolved or enforced (see the C1.2a notes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericBound {
+    pub trait_name: String,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericParameter {
     pub name: String,
@@ -272,6 +280,8 @@ pub struct GenericParameter {
     pub origin: GenericParameterOrigin,
     /// Source span of the parameter name, or of the owning declaration when synthesised.
     pub span: Span,
+    /// Trait bounds from `<T: A + B>` and `where T: C`, in source order without duplicates.
+    pub bounds: Vec<GenericBound>,
 }
 
 impl GenericParameter {
@@ -287,6 +297,14 @@ impl GenericParameter {
             kind: GenericParameterKind::Type,
             origin,
             span,
+            bounds: Vec::new(),
+        }
+    }
+
+    /// Adds a bound unless the same trait is already bound.
+    pub fn add_bound(&mut self, bound: GenericBound) {
+        if !self.bounds.iter().any(|existing| existing.trait_name == bound.trait_name) {
+            self.bounds.push(bound);
         }
     }
 
@@ -317,6 +335,25 @@ impl GenericParameter {
                     ),
                 }
             })
+            .collect()
+    }
+
+    /// Names of the parameters a method declares itself, excluding the ones its `impl` supplied
+    /// (call sites bind explicit generic arguments to these only). Recorded origin decides for
+    /// every name the metadata covers; a name the metadata does not cover (a synthesised or
+    /// rewritten declaration) falls back to "not one of the impl's names".
+    pub fn own_names(
+        names: &[String],
+        metadata: &[GenericParameter],
+        impl_names: &[String],
+    ) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| match metadata.iter().find(|parameter| &parameter.name == *name) {
+                Some(parameter) => parameter.origin == GenericParameterOrigin::Declared,
+                None => !impl_names.contains(name),
+            })
+            .cloned()
             .collect()
     }
 

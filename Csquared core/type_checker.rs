@@ -45,6 +45,9 @@ pub struct MethodImplCandidate {
     pub target_pattern: Type,
     pub signature: FunctionType,
     pub impl_generic_parameters: Vec<String>,
+    /// The method's own generic parameters (declared on the method, not supplied by the impl),
+    /// taken from the declaration's generic-parameter metadata.
+    pub own_generic_parameters: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3054,11 +3057,12 @@ impl TypeChecker {
                     None
                 };
 
-                let (signature, impl_parameters, mut substitutions) =
+                let (signature, impl_parameters, own_parameters, mut substitutions) =
                     if let Some((candidate, substitutions)) = selected_candidate {
                         (
                             candidate.signature,
                             candidate.impl_generic_parameters,
+                            Some(candidate.own_generic_parameters),
                             substitutions,
                         )
                     } else {
@@ -3072,18 +3076,23 @@ impl TypeChecker {
                             .get(&candidate_key)
                             .cloned()
                             .unwrap_or_else(|| receiver_parameters.clone());
-                        (signature, impl_parameters, HashMap::new())
+                        (signature, impl_parameters, None, HashMap::new())
                     };
                 if signature.parameters.len() != arguments.len() + 1 {
                     return Err(FusionError::Syntax { message: format!("Method '{}.{}' expects {} explicit arguments", type_name, method, signature.parameters.len().saturating_sub(1)), span });
                 }
 
-                let method_parameters: Vec<String> = signature
-                    .generic_parameters
-                    .iter()
-                    .filter(|parameter| !impl_parameters.contains(parameter))
-                    .cloned()
-                    .collect();
+                // Candidates carry the declaration's own parameters from the generic-parameter
+                // metadata; the legacy nominal-only path still derives them by name.
+                let method_parameters: Vec<String> = match own_parameters {
+                    Some(own) => own,
+                    None => signature
+                        .generic_parameters
+                        .iter()
+                        .filter(|parameter| !impl_parameters.contains(parameter))
+                        .cloned()
+                        .collect(),
+                };
                 // Legacy methods without a candidate target still derive impl
                 // substitutions from the nominal receiver's declared arguments.
                 if substitutions.is_empty() {
@@ -4525,6 +4534,7 @@ impl TypeChecker {
                 Statement::Function {
                     name,
                     generic_parameters,
+                    generic_parameter_metadata,
                     parameters,
                     return_type,
                     body,
@@ -4619,6 +4629,11 @@ impl TypeChecker {
                                 target_pattern: target_pattern.clone(),
                                 signature: signature.clone(),
                                 impl_generic_parameters: impl_generic_parameters.to_vec(),
+                                own_generic_parameters: GenericParameter::own_names(
+                                    generic_parameters,
+                                    generic_parameter_metadata,
+                                    impl_generic_parameters,
+                                ),
                             });
                         // Preserve the first-candidate compatibility metadata for
                         // HIR and older nominal-only method lookup paths. Actual

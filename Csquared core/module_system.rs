@@ -6181,6 +6181,7 @@ fn collect_resolved_calls_in_expression(
                             if let crate::ast::Statement::Function {
                                 name,
                                 generic_parameters,
+                                generic_parameter_metadata,
                                 parameters,
                                 return_type,
                                 is_async,
@@ -6190,6 +6191,7 @@ fn collect_resolved_calls_in_expression(
                                 if name == method {
                                     found = Some((
                                         generic_parameters,
+                                        generic_parameter_metadata,
                                         parameters,
                                         return_type,
                                         is_async,
@@ -6204,7 +6206,15 @@ fn collect_resolved_calls_in_expression(
                         break;
                     }
                 }
-                let Some((generic_parameters, parameters, return_type, is_async, impl_generic_parameters)) = found else {
+                let Some((
+                    generic_parameters,
+                    generic_parameter_metadata,
+                    parameters,
+                    return_type,
+                    is_async,
+                    impl_generic_parameters,
+                )) = found
+                else {
                     return Err(format!(
                         "resolved method identity '{}::{}' has no declaration",
                         declaration.module, declaration.name
@@ -6230,11 +6240,11 @@ fn collect_resolved_calls_in_expression(
                 }
                 // Explicit generic arguments bind only the method's own generics;
                 // generics introduced by the `impl` header are bound by the receiver.
-                let method_generics: Vec<String> = generic_parameters
-                    .iter()
-                    .filter(|generic| !impl_generic_parameters.contains(generic))
-                    .cloned()
-                    .collect();
+                let method_generics: Vec<String> = crate::ast::GenericParameter::own_names(
+                    generic_parameters,
+                    generic_parameter_metadata,
+                    impl_generic_parameters,
+                );
                 if !generic_arguments.is_empty()
                     && generic_arguments.len() != method_generics.len()
                 {
@@ -7554,6 +7564,7 @@ fn infer_hir_structural_type_with_locals(
                     let Statement::Function {
                         name,
                         generic_parameters,
+                        generic_parameter_metadata,
                         parameters,
                         return_type,
                         ..
@@ -7576,11 +7587,11 @@ fn infer_hir_structural_type_with_locals(
                     if user_parameters.len() != arguments.len() {
                         return Ok(T::Unknown);
                     }
-                    let method_generics: Vec<String> = generic_parameters
-                        .iter()
-                        .filter(|generic| !impl_generic_parameters.contains(generic))
-                        .cloned()
-                        .collect();
+                    let method_generics: Vec<String> = crate::ast::GenericParameter::own_names(
+                        generic_parameters,
+                        generic_parameter_metadata,
+                        impl_generic_parameters,
+                    );
                     if !generic_arguments.is_empty()
                         && generic_arguments.len() != method_generics.len()
                     {
@@ -7969,6 +7980,7 @@ fn infer_hir_method_call_return_type(
             let Statement::Function {
                 name,
                 generic_parameters,
+                generic_parameter_metadata,
                 parameters,
                 return_type,
                 ..
@@ -7991,11 +8003,11 @@ fn infer_hir_method_call_return_type(
             if user_parameters.len() != arguments.len() {
                 return Ok(crate::hir::HirType::Unknown);
             }
-            let method_generics: Vec<String> = generic_parameters
-                .iter()
-                .filter(|generic| !impl_generic_parameters.contains(generic))
-                .cloned()
-                .collect();
+            let method_generics: Vec<String> = crate::ast::GenericParameter::own_names(
+                generic_parameters,
+                generic_parameter_metadata,
+                impl_generic_parameters,
+            );
             if !generic_arguments.is_empty() && generic_arguments.len() != method_generics.len()
             {
                 return Err(format!(

@@ -309,6 +309,75 @@ impl Parser {
     /// Parse an optional `<T, U>` list of type parameters after a struct, enum or impl type
     /// name. Returns an empty list when there is none. The current checker still treats declaration
     /// parameters as dynamically typed, but written type applications are retained in annotations.
+    /// `Bound ("+" Bound)*`, where a bound is a trait name. Generic trait bounds
+    /// (`Iterator<Item>`) are not supported yet.
+    fn parse_bound_list(&mut self) -> Result<Vec<GenericBound>, ParseError> {
+        let mut bounds = Vec::new();
+        loop {
+            match self.current() {
+                Token::Identifier(name) => {
+                    let trait_name = name.clone();
+                    let span = self.current_span();
+                    self.advance();
+                    if self.current() == &Token::Less {
+                        return self.error(format!(
+                            "Generic trait bounds are not supported yet: '{}<...>'",
+                            trait_name
+                        ));
+                    }
+                    bounds.push(GenericBound { trait_name, span });
+                }
+                _ => return self.error("Expected a trait name in a bound"),
+            }
+            if self.consume(&Token::Plus) {
+                continue;
+            }
+            break;
+        }
+        Ok(bounds)
+    }
+
+    /// Optional `where T: A + B, U: C` clause. `where` is a contextual keyword. Every named
+    /// parameter must already be declared by the owning declaration.
+    fn parse_where_clause(
+        &mut self,
+        metadata: &mut Vec<GenericParameter>,
+    ) -> Result<(), ParseError> {
+        if !matches!(self.current(), Token::Identifier(word) if word == "where") {
+            return Ok(());
+        }
+        self.advance();
+        loop {
+            let name = match self.current() {
+                Token::Identifier(name) => name.clone(),
+                _ => return self.error("Expected a type parameter name after 'where'"),
+            };
+            self.advance();
+            if !self.consume(&Token::Colon) {
+                return self.error("Expected ':' after the type parameter in a where clause");
+            }
+            let bounds = self.parse_bound_list()?;
+            match metadata.iter_mut().find(|parameter| parameter.name == name) {
+                Some(parameter) => {
+                    for bound in bounds {
+                        parameter.add_bound(bound);
+                    }
+                }
+                None => {
+                    return self.error(format!(
+                        "where clause names unknown type parameter '{}'",
+                        name
+                    ));
+                }
+            }
+            if self.consume(&Token::Comma) {
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
     /// Parses an optional `<T, U>` generic parameter list, recording each parameter's name span.
     fn parse_generic_parameter_declarations(
         &mut self,
@@ -333,6 +402,19 @@ impl Parser {
                         span,
                     ));
                     self.advance();
+                    if self.consume(&Token::Colon) {
+                        if !matches!(self.current(), Token::Identifier(_)) {
+                            return self.error(
+                                "Expected '>' after type parameters (or a trait name after ':')",
+                            );
+                        }
+                        let bounds = self.parse_bound_list()?;
+                        if let Some(parameter) = parameters.last_mut() {
+                            for bound in bounds {
+                                parameter.add_bound(bound);
+                            }
+                        }
+                    }
                 }
                 _ => return self.error("Expected a type parameter name"),
             }
@@ -1594,7 +1676,8 @@ impl Parser {
             }
         };
 
-        let type_parameter_metadata = self.parse_generic_parameter_declarations()?;
+        let mut type_parameter_metadata = self.parse_generic_parameter_declarations()?;
+        self.parse_where_clause(&mut type_parameter_metadata)?;
         let type_parameters: Vec<String> = type_parameter_metadata
             .iter()
             .map(|parameter| parameter.name.clone())
@@ -1763,7 +1846,8 @@ impl Parser {
             }
         };
 
-        let type_parameter_metadata = self.parse_generic_parameter_declarations()?;
+        let mut type_parameter_metadata = self.parse_generic_parameter_declarations()?;
+        self.parse_where_clause(&mut type_parameter_metadata)?;
         let type_parameters: Vec<String> = type_parameter_metadata
             .iter()
             .map(|parameter| parameter.name.clone())
@@ -2568,6 +2652,19 @@ impl Parser {
                         ));
                         generic_parameters.push(name);
                         self.advance();
+                        if self.consume(&Token::Colon) {
+                            if !matches!(self.current(), Token::Identifier(_)) {
+                                return self.error(
+                                    "Expected '>' after generic parameters (or a trait name after ':')",
+                                );
+                            }
+                            let bounds = self.parse_bound_list()?;
+                            if let Some(parameter) = generic_parameter_metadata.last_mut() {
+                                for bound in bounds {
+                                    parameter.add_bound(bound);
+                                }
+                            }
+                        }
                     }
 
                     _ => return self.error("Expected generic parameter name"),
@@ -2678,6 +2775,8 @@ impl Parser {
         } else {
             None
         };
+
+        self.parse_where_clause(&mut generic_parameter_metadata)?;
 
         let style = match self.current() {
             Token::Colon => {
@@ -3055,6 +3154,8 @@ impl Parser {
             }
         }
 
+        self.parse_where_clause(&mut impl_generic_metadata)?;
+
         let method_scope_parameters = impl_generic_parameters.clone();
         let style = match self.current() {
             Token::Colon => { self.advance(); BlockStyle::Indentation }
@@ -3086,12 +3187,14 @@ impl Parser {
                         ));
                     }
                     generic_parameters.push(parameter.clone());
-                    generic_parameter_metadata.push(GenericParameter::type_parameter(
+                    let mut inherited = GenericParameter::type_parameter(
                         parameter.clone(),
                         generic_parameters.len() - 1,
                         GenericParameterOrigin::ImplInherited,
                         impl_generic_metadata[impl_index].span,
-                    ));
+                    );
+                    inherited.bounds = impl_generic_metadata[impl_index].bounds.clone();
+                    generic_parameter_metadata.push(inherited);
                 }
             }
         }
