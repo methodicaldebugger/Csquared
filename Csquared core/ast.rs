@@ -269,6 +269,9 @@ pub enum GenericParameterOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericBound {
     pub trait_name: String,
+    /// Type arguments supplied to a generic trait bound, e.g. `Iterator<Item>`.
+    /// Kept as syntax-level type expressions until generic trait declarations are resolved.
+    pub arguments: Vec<crate::type_expr::TypeExpr>,
     pub span: Span,
 }
 
@@ -304,7 +307,7 @@ impl GenericParameter {
 
     /// Adds a bound unless the same trait is already bound.
     pub fn add_bound(&mut self, bound: GenericBound) {
-        if !self.bounds.iter().any(|existing| existing.trait_name == bound.trait_name) {
+        if !self.bounds.iter().any(|existing| existing.trait_name == bound.trait_name && existing.arguments == bound.arguments) {
             self.bounds.push(bound);
         }
     }
