@@ -309,8 +309,8 @@ impl Parser {
     /// Parse an optional `<T, U>` list of type parameters after a struct, enum or impl type
     /// name. Returns an empty list when there is none. The current checker still treats declaration
     /// parameters as dynamically typed, but written type applications are retained in annotations.
-    /// `Bound ("+" Bound)*`, where a bound is a trait name. Generic trait bounds
-    /// (`Iterator<Item>`) are not supported yet.
+    /// `Bound ("+" Bound)*`, where a bound is a trait name optionally
+    /// followed by structured type arguments, as in `Iterator<Item>`.
     fn parse_bound_list(&mut self) -> Result<Vec<GenericBound>, ParseError> {
         let mut bounds = Vec::new();
         loop {
@@ -319,13 +319,12 @@ impl Parser {
                     let trait_name = name.clone();
                     let span = self.current_span();
                     self.advance();
-                    if self.current() == &Token::Less {
-                        return self.error(format!(
-                            "Generic trait bounds are not supported yet: '{}<...>'",
-                            trait_name
-                        ));
-                    }
-                    bounds.push(GenericBound { trait_name, span });
+                    let arguments = if self.consume(&Token::Less) {
+                        self.parse_type_list(&Token::Greater, "generic trait arguments")?
+                    } else {
+                        Vec::new()
+                    };
+                    bounds.push(GenericBound { trait_name, arguments, span });
                 }
                 _ => return self.error("Expected a trait name in a bound"),
             }

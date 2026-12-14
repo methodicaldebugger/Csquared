@@ -150,12 +150,25 @@ fn where_clause_must_name_a_declared_parameter() {
 }
 
 #[test]
-fn generic_trait_bounds_are_rejected_for_now() {
-    let error = parse("fn bad<T: Iterator<Item>>(value: T) -> T:\n    return value\n\nmain:\n    print(1)\n")
-        .expect_err("generic bounds are not supported yet");
-    assert!(
-        error.contains("Generic trait bounds are not supported yet"),
-        "unexpected diagnostic: {error}"
+fn generic_trait_bound_arguments_are_preserved_as_type_expressions() {
+    let program = parse(
+        "fn consume<T: Iterator<Option<Item>> + Convert<string>>(value: T) -> T:\n    return value\n\nmain:\n    print(1)\n",
+    )
+    .expect("generic trait bounds should parse");
+    let metadata = function_metadata(&program, "consume");
+    assert_eq!(metadata[0].bounds.len(), 2);
+    assert_eq!(metadata[0].bounds[0].trait_name, "Iterator");
+    assert_eq!(
+        metadata[0].bounds[0].arguments,
+        vec![fusion::type_expr::TypeExpr::generic(
+            "Option",
+            vec![fusion::type_expr::TypeExpr::named("Item")]
+        )]
+    );
+    assert_eq!(metadata[0].bounds[1].trait_name, "Convert");
+    assert_eq!(
+        metadata[0].bounds[1].arguments,
+        vec![fusion::type_expr::TypeExpr::named("string")]
     );
 }
 
