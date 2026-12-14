@@ -136,6 +136,8 @@ fn compile_program(program: ast::Program) -> Result<ast::Program, String> {
     resolver
         .resolve(&program)
         .map_err(|e| format!("resolver: {}", e))?;
+    module_system::validate_standalone_generic_bounds(&program)
+        .map_err(|e| format!("generic trait bounds: {}", e))?;
     let mut checker = TypeChecker::new();
     checker
         .check(&program)

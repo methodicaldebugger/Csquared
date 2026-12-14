@@ -3481,6 +3481,46 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
         None
     }
 
+    fn method_impl_target(
+        project: &Project,
+        call: &crate::hir::HirResolvedCall,
+    ) -> Result<Option<(String, Vec<String>)>, String> {
+        let Some(owner) = project.modules.iter().find(|module| module.name == call.declaration.module) else {
+            return Ok(None);
+        };
+        for statement in &owner.statements {
+            let Statement::Impl {
+                trait_name,
+                type_name,
+                methods,
+                generic_parameters,
+                ..
+            } = statement else {
+                continue;
+            };
+            let scope = if let Some(trait_name) = trait_name {
+                let trait_id = resolve_bound(project, &owner.name, trait_name)?;
+                format!("{}::{}", trait_id.module, trait_id.name)
+            } else {
+                "inherent".to_string()
+            };
+            if call.declaration.scope.first() != Some(&scope) {
+                continue;
+            }
+            let has_method = methods.iter().any(|method| match method {
+                Statement::Function { name, .. } => {
+                    name == &call.declaration.name
+                        || name == &mangle_function(&owner.name, &call.declaration.name)
+                }
+                _ => false,
+            });
+            if has_method {
+                return Ok(Some((type_name.as_str().to_string(), generic_parameters.clone())));
+            }
+        }
+        Ok(None)
+    }
+
     fn nominal_id(ty: &HType) -> Option<&crate::hir::HirDefinitionId> {
         match ty {
             HType::Nominal(id) => Some(id),
@@ -3566,6 +3606,138 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
         Ok(false)
     }
 
+    fn nominal_generic_metadata<'a>(
+        project: &'a Project,
+        id: &crate::hir::HirDefinitionId,
+    ) -> Option<&'a [GenericParameter]> {
+        let owner = project.modules.iter().find(|module| module.name == id.module)?;
+        owner.statements.iter().find_map(|statement| match statement {
+            Statement::Struct { name, generic_parameter_metadata, .. }
+            | Statement::Enum { name, generic_parameter_metadata, .. }
+                if name == &id.name
+                    || name == &mangle_type(&owner.name, &id.name)
+                    || mangle_type(&owner.name, name) == id.name =>
+            {
+                Some(generic_parameter_metadata.as_slice())
+            }
+            _ => None,
+        })
+    }
+
+    fn generic_parameter_has_bound(
+        project: &Project,
+        module_name: &str,
+        use_span: crate::span::Span,
+        parameter_name: &str,
+        required_trait: &crate::hir::HirDefinitionId,
+    ) -> Result<bool, String> {
+        let Some(module) = project.modules.iter().find(|module| module.name == module_name) else {
+            return Ok(false);
+        };
+        for statement in &module.statements {
+            let mut candidates: Vec<(&[GenericParameter], crate::span::Span)> = Vec::new();
+            match statement {
+                Statement::Function { generic_parameter_metadata, span, .. }
+                | Statement::Struct { generic_parameter_metadata, span, .. }
+                | Statement::Enum { generic_parameter_metadata, span, .. }
+                | Statement::Impl { generic_parameter_metadata, span, .. } => {
+                    candidates.push((generic_parameter_metadata, *span));
+                    if let Statement::Impl { methods, .. } = statement {
+                        for method in methods {
+                            if let Statement::Function { generic_parameter_metadata, span, .. } = method {
+                                candidates.push((generic_parameter_metadata, *span));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for (metadata, declaration_span) in candidates {
+                if declaration_span.start > use_span.start || declaration_span.end < use_span.end {
+                    continue;
+                }
+                let Some(parameter) = metadata.iter().find(|item| item.name == parameter_name) else {
+                    continue;
+                };
+                for bound in &parameter.bounds {
+                    if resolve_bound(project, module_name, &bound.trait_name)? == *required_trait {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn validate_type_application_bounds(
+        project: &Project,
+        ty: &HType,
+        module_name: &str,
+        use_span: crate::span::Span,
+    ) -> Result<(), String> {
+        match ty {
+            HType::Applied { constructor, arguments } => {
+                if let Some(type_id) = nominal_id(constructor) {
+                    if let Some(metadata) = nominal_generic_metadata(project, type_id) {
+                        for (parameter, actual) in metadata.iter().zip(arguments) {
+                            for bound in &parameter.bounds {
+                                let trait_id = resolve_bound(project, &type_id.module, &bound.trait_name)?;
+                                let satisfied = if let Some(actual_id) = nominal_id(actual) {
+                                    has_trait_impl(project, &trait_id, actual_id)?
+                                } else if let HType::Generic(generic_name) = actual {
+                                    generic_parameter_has_bound(
+                                        project,
+                                        module_name,
+                                        use_span,
+                                        generic_name,
+                                        &trait_id,
+                                    )?
+                                } else {
+                                    false
+                                };
+                                if !satisfied {
+                                    return Err(format!(
+                                        "type argument {:?} does not satisfy trait '{}.{}' required by '{}.{}<{}>'",
+                                        actual, trait_id.module, trait_id.name,
+                                        type_id.module, type_id.name, parameter.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                for argument in arguments {
+                    validate_type_application_bounds(project, argument, module_name, use_span)?;
+                }
+                Ok(())
+            }
+            HType::Array(inner)
+            | HType::Iterator(inner)
+            | HType::Option(inner)
+            | HType::Task(inner)
+            | HType::Reference { inner, .. } => {
+                validate_type_application_bounds(project, inner, module_name, use_span)
+            }
+            HType::HashMap(key, value) | HType::Result(key, value) => {
+                validate_type_application_bounds(project, key, module_name, use_span)?;
+                validate_type_application_bounds(project, value, module_name, use_span)
+            }
+            HType::Tuple(items) => {
+                for item in items {
+                    validate_type_application_bounds(project, item, module_name, use_span)?;
+                }
+                Ok(())
+            }
+            HType::Function { parameters, return_type } => {
+                for parameter in parameters {
+                    validate_type_application_bounds(project, parameter, module_name, use_span)?;
+                }
+                validate_type_application_bounds(project, return_type, module_name, use_span)
+            }
+            _ => Ok(()),
+        }
+    }
+
     // Resolve every recorded bound even when its generic declaration is never
     // instantiated. This makes unknown and inaccessible trait names declaration
     // errors rather than latent call-site surprises.
@@ -3598,7 +3770,88 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
         }
     }
 
+    // Validate type applications written in declarations as well as inferred
+    // locals. Generic parameters in an enclosing struct/enum/impl/function may
+    // satisfy a nested nominal type's bound when their own metadata proves it.
+    for module in &project.modules {
+        for statement in &module.statements {
+            match statement {
+                Statement::Struct { generic_parameters, fields, .. } => {
+                    for field in fields {
+                        let ty = resolve_hir_type_spelling(
+                            project, &module.name, Some(field.type_name.as_str()), generic_parameters,
+                        )?;
+                        validate_type_application_bounds(project, &ty, &module.name, field.span)?;
+                    }
+                }
+                Statement::Enum { generic_parameters, variants, .. } => {
+                    for variant in variants {
+                        for field_type in &variant.fields {
+                            let ty = resolve_hir_type_spelling(
+                                project, &module.name, Some(field_type.as_str()), generic_parameters,
+                            )?;
+                            validate_type_application_bounds(project, &ty, &module.name, variant.span)?;
+                        }
+                    }
+                }
+                Statement::Function { generic_parameters, parameters, return_type, span, .. } => {
+                    for parameter in parameters {
+                        if let Some(type_name) = parameter.type_name.as_deref() {
+                            let ty = resolve_hir_type_spelling(
+                                project, &module.name, Some(type_name), generic_parameters,
+                            )?;
+                            validate_type_application_bounds(project, &ty, &module.name, parameter.span)?;
+                        }
+                    }
+                    if let Some(type_name) = return_type.as_deref() {
+                        let ty = resolve_hir_type_spelling(
+                            project, &module.name, Some(type_name), generic_parameters,
+                        )?;
+                        validate_type_application_bounds(project, &ty, &module.name, *span)?;
+                    }
+                }
+                Statement::Impl { generic_parameters, type_name, methods, span, .. } => {
+                    let target = resolve_hir_type_spelling(
+                        project, &module.name, Some(type_name.as_str()), generic_parameters,
+                    )?;
+                    validate_type_application_bounds(project, &target, &module.name, *span)?;
+                    for method in methods {
+                        if let Statement::Function {
+                            generic_parameters, parameters, return_type, span, ..
+                        } = method {
+                            for parameter in parameters {
+                                if let Some(type_name) = parameter.type_name.as_deref() {
+                                    let ty = resolve_hir_type_spelling(
+                                        project, &module.name, Some(type_name), generic_parameters,
+                                    )?;
+                                    validate_type_application_bounds(project, &ty, &module.name, parameter.span)?;
+                                }
+                            }
+                            if let Some(type_name) = return_type.as_deref() {
+                                let ty = resolve_hir_type_spelling(
+                                    project, &module.name, Some(type_name), generic_parameters,
+                                )?;
+                                validate_type_application_bounds(project, &ty, &module.name, *span)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Validate bounds on generic nominal applications after structural local
+    // inference. This covers explicit type annotations and inferred struct/enum
+    // constructor applications, including nested applications in containers.
+    for local in resolve_hir_local_types(project)? {
+        validate_type_application_bounds(project, &local.ty, &local.module, local.span)?;
+    }
+
     for call in resolve_hir_calls(project)? {
+        for ty in &call.argument_hir_types {
+            validate_type_application_bounds(project, ty, &call.module, call.span)?;
+        }
         if call.generic_parameters.is_empty() {
             continue;
         }
@@ -3611,11 +3864,51 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
             call.span,
         );
         let mut substitutions = HashMap::new();
-        for (parameter, explicit) in call.generic_parameters.iter().zip(&call.explicit_generic_arguments) {
-            substitutions.insert(
-                parameter.clone(),
-                resolve_hir_explicit_generic_type_expr(project, &call.module, explicit)?,
-            );
+        let mut impl_generic_parameters = Vec::new();
+        if call.kind == crate::hir::HirCallKind::Method {
+            if let (Some(receiver_type), Some((target_spelling, impl_generics))) = (
+                call.receiver_hir_type.as_ref(),
+                method_impl_target(project, &call)?,
+            ) {
+                let target_pattern = resolve_hir_type_spelling(
+                    project,
+                    &call.declaration.module,
+                    Some(&target_spelling),
+                    &impl_generics,
+                )?;
+                if !unify_hir_call_type(&target_pattern, receiver_type, &mut substitutions) {
+                    return Err(format!(
+                        "Type mismatch: receiver type {:?} does not match implementation target '{}'",
+                        receiver_type, target_spelling
+                    ));
+                }
+                impl_generic_parameters = impl_generics;
+            }
+        }
+        if call.kind == crate::hir::HirCallKind::Method
+            && recorded_metadata.iter().any(|parameter| {
+                parameter.origin == crate::ast::GenericParameterOrigin::ImplInherited
+            })
+            && impl_generic_parameters.is_empty()
+        {
+            return Err(format!(
+                "method '{}::{}' is missing its generic impl target metadata",
+                call.declaration.module, call.declaration.name
+            ));
+        }
+        let explicit_generic_names = if call.kind == crate::hir::HirCallKind::Method {
+            GenericParameter::own_names(
+                &call.generic_parameters,
+                recorded_metadata,
+                &impl_generic_parameters,
+            )
+        } else {
+            call.generic_parameters.clone()
+        };
+        for (parameter, explicit) in explicit_generic_names.iter().zip(&call.explicit_generic_arguments) {
+            let explicit_type = resolve_hir_explicit_generic_type_expr(project, &call.module, explicit)?;
+            validate_type_application_bounds(project, &explicit_type, &call.module, call.span)?;
+            substitutions.insert(parameter.clone(), explicit_type);
         }
         for (index, (expected, actual)) in call
             .parameter_hir_types
@@ -3665,6 +3958,38 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Apply project-level generic-bound validation to a standalone source program.
+/// Standalone compilation has no loader-produced module graph, so provide the
+/// same semantic passes with a synthetic single-module owner.
+pub fn validate_standalone_generic_bounds(program: &Program) -> Result<(), String> {
+    let function_symbols = program
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Function { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let module = ModuleUnit {
+        name: "crate".to_string(),
+        path: PathBuf::new(),
+        imports: Vec::new(),
+        public_symbols: HashSet::new(),
+        local_public_symbols: HashSet::new(),
+        function_symbols,
+        private_symbols: HashSet::new(),
+        statements: program.statements.clone(),
+        statement_start: 0,
+        statement_end: program.statements.len(),
+    };
+    let project = Project {
+        entry_module: "crate".to_string(),
+        modules: vec![module],
+        program: program.clone(),
+    };
+    validate_hir_generic_bounds(&project)
 }
 
 /// Validate every trait implementation against the module graph. Trait names
@@ -5853,6 +6178,7 @@ pub fn resolve_hir_calls(project: &Project) -> Result<Vec<crate::hir::HirResolve
             &module.name,
             &module.statements,
             &mut HashMap::new(),
+            &mut HashMap::new(),
             &mut resolved,
         )?;
     }
@@ -5872,6 +6198,7 @@ fn collect_resolved_calls_in_statements(
     module: &str,
     statements: &[Statement],
     environment: &mut HashMap<String, crate::hir::HirDefinitionId>,
+    structural_environment: &mut HashMap<String, crate::hir::HirType>,
     output: &mut Vec<crate::hir::HirResolvedCall>,
 ) -> Result<(), String> {
     use crate::ast::Statement as S;
@@ -5885,6 +6212,7 @@ fn collect_resolved_calls_in_statements(
                             module,
                             value,
                             environment,
+                            structural_environment,
                             output,
                         )?;
                     }
@@ -5905,6 +6233,33 @@ fn collect_resolved_calls_in_statements(
                     } else {
                         environment.remove(&declaration.name);
                     }
+                    let inferred_structural = declaration
+                        .value
+                        .as_ref()
+                        .map(|value| infer_hir_structural_type_with_locals(project, module, value, structural_environment))
+                        .transpose()?;
+                    let declared_structural = declaration
+                        .declared_type
+                        .as_deref()
+                        .map(|name| {
+                            let expression = crate::type_expr::TypeExpr::parse(name)
+                                .map_err(|error| format!("invalid type '{}': {}", name, error))?;
+                            resolve_hir_explicit_generic_type_expr(project, module, &expression)
+                        })
+                        .transpose()?;
+                    let structural = match (declared_structural, inferred_structural) {
+                        (Some(expected), Some(actual)) if actual != crate::hir::HirType::Unknown => {
+                            let mut bindings = HashMap::new();
+                            if !unify_hir_call_type(&expected, &actual, &mut bindings) {
+                                return Err(format!("local '{}' has structural type {:?}, expected {:?}", declaration.name, actual, expected));
+                            }
+                            substitute_hir_generics(expected, &bindings)
+                        }
+                        (Some(expected), _) => expected,
+                        (None, Some(actual)) => actual,
+                        (None, None) => crate::hir::HirType::Unknown,
+                    };
+                    structural_environment.insert(declaration.name.clone(), structural);
                 }
             }
             S::ConstDeclaration {
@@ -5913,7 +6268,7 @@ fn collect_resolved_calls_in_statements(
                 value,
                 ..
             } => {
-                collect_resolved_calls_in_expression(project, module, value, environment, output)?;
+                collect_resolved_calls_in_expression(project, module, value, environment, structural_environment, output)?;
                 let inferred = infer_hir_expression_type(project, module, value, environment)?;
                 let declared = declared_type
                     .as_deref()
@@ -5923,21 +6278,37 @@ fn collect_resolved_calls_in_statements(
                 if let Some(identity) = declared.or(inferred) {
                     environment.insert(name.clone(), identity);
                 }
+                let inferred_structural = infer_hir_structural_type_with_locals(
+                    project, module, value, structural_environment,
+                )?;
+                let structural = if let Some(type_name) = declared_type.as_deref() {
+                    let expression = crate::type_expr::TypeExpr::parse(type_name)
+                        .map_err(|error| format!("invalid type '{}': {}", type_name, error))?;
+                    resolve_hir_explicit_generic_type_expr(project, module, &expression)?
+                } else {
+                    inferred_structural
+                };
+                structural_environment.insert(name.clone(), structural);
             }
             S::Assignment { target, value, .. } => {
-                collect_resolved_calls_in_expression(project, module, target, environment, output)?;
-                collect_resolved_calls_in_expression(project, module, value, environment, output)?;
+                collect_resolved_calls_in_expression(project, module, target, environment, structural_environment, output)?;
+                collect_resolved_calls_in_expression(project, module, value, environment, structural_environment, output)?;
                 if let crate::ast::Expression::Identifier { name, .. } = target {
                     let inferred = infer_hir_expression_type(project, module, value, environment)?;
                     if let Some(identity) = inferred {
                         environment.insert(name.clone(), identity);
                     }
+                    let structural = infer_hir_structural_type_with_locals(
+                        project, module, value, structural_environment,
+                    )?;
+                    structural_environment.insert(name.clone(), structural);
                 }
             }
             S::Function {
-                parameters, body, ..
+                generic_parameters, parameters, body, ..
             } => {
                 let mut nested = HashMap::new();
+                let mut nested_structural = HashMap::new();
                 for parameter in parameters {
                     if let Some(type_name) = &parameter.type_name {
                         if let Some(identity) =
@@ -5945,30 +6316,42 @@ fn collect_resolved_calls_in_statements(
                         {
                             nested.insert(parameter.name.clone(), identity);
                         }
+                        nested_structural.insert(
+                            parameter.name.clone(),
+                            resolve_hir_type_spelling(project, module, Some(type_name.as_str()), generic_parameters)?,
+                        );
+                    } else {
+                        nested_structural.insert(parameter.name.clone(), crate::hir::HirType::Unknown);
                     }
                 }
-                collect_resolved_calls_in_statements(project, module, body, &mut nested, output)?;
+                collect_resolved_calls_in_statements(project, module, body, &mut nested, &mut nested_structural, output)?;
             }
             S::Main { body, .. } => {
-                collect_resolved_calls_in_statements(project, module, body, environment, output)?;
+                collect_resolved_calls_in_statements(project, module, body, environment, structural_environment, output)?;
             }
             S::Impl {
-                type_name, methods, ..
+                generic_parameters: impl_generics, type_name, methods, ..
             } => {
                 let receiver_identity = resolve_hir_type_name(project, module, type_name.nominal_name().unwrap_or(type_name.as_str()))?;
+                let receiver_structural = resolve_hir_type_spelling(
+                    project, module, Some(type_name.as_str()), impl_generics,
+                )?;
                 for method in methods {
                     if let S::Function {
-                        parameters, body, ..
+                        generic_parameters, parameters, body, ..
                     } = method
                     {
                         let mut nested = environment.clone();
+                        let mut nested_structural = structural_environment.clone();
                         for parameter in parameters {
                             if parameter.name == "self" {
                                 if let Some(identity) = receiver_identity.clone() {
                                     nested.insert(parameter.name.clone(), identity);
                                 }
+                                nested_structural.insert(parameter.name.clone(), receiver_structural.clone());
                             } else if let Some(type_name) = &parameter.type_name {
                                 if type_name.as_str() == "Self" {
+                                    nested_structural.insert(parameter.name.clone(), receiver_structural.clone());
                                     continue;
                                 }
                                 if let Some(identity) =
@@ -5976,6 +6359,10 @@ fn collect_resolved_calls_in_statements(
                                 {
                                     nested.insert(parameter.name.clone(), identity);
                                 }
+                                nested_structural.insert(
+                                    parameter.name.clone(),
+                                    resolve_hir_type_spelling(project, module, Some(type_name.as_str()), generic_parameters)?,
+                                );
                             }
                         }
                         collect_resolved_calls_in_statements(
@@ -5983,6 +6370,7 @@ fn collect_resolved_calls_in_statements(
                             module,
                             body,
                             &mut nested,
+                            &mut nested_structural,
                             output,
                         )?;
                     }
@@ -5996,13 +6384,14 @@ fn collect_resolved_calls_in_statements(
                     module,
                     expression,
                     environment,
+                    structural_environment,
                     output,
                 )?;
             }
             S::Return {
                 value: Some(value), ..
             } => {
-                collect_resolved_calls_in_expression(project, module, value, environment, output)?;
+                collect_resolved_calls_in_expression(project, module, value, environment, structural_environment, output)?;
             }
             S::Return { value: None, .. }
             | S::Import { .. }
@@ -6022,17 +6411,21 @@ fn collect_resolved_calls_in_statements(
                     module,
                     condition,
                     environment,
+                    structural_environment,
                     output,
                 )?;
                 let mut then_env = environment.clone();
-                collect_resolved_calls_in_statements(project, module, body, &mut then_env, output)?;
+                let mut then_structural = structural_environment.clone();
+                collect_resolved_calls_in_statements(project, module, body, &mut then_env, &mut then_structural, output)?;
                 if let Some(other) = else_body {
                     let mut else_env = environment.clone();
+                    let mut else_structural = structural_environment.clone();
                     collect_resolved_calls_in_statements(
                         project,
                         module,
                         other,
                         &mut else_env,
+                        &mut else_structural,
                         output,
                     )?;
                 }
@@ -6045,10 +6438,12 @@ fn collect_resolved_calls_in_statements(
                     module,
                     condition,
                     environment,
+                    structural_environment,
                     output,
                 )?;
                 let mut nested = environment.clone();
-                collect_resolved_calls_in_statements(project, module, body, &mut nested, output)?;
+                let mut nested_structural = structural_environment.clone();
+                collect_resolved_calls_in_statements(project, module, body, &mut nested, &mut nested_structural, output)?;
             }
             S::For {
                 variable,
@@ -6057,11 +6452,13 @@ fn collect_resolved_calls_in_statements(
                 body,
                 ..
             } => {
-                collect_resolved_calls_in_expression(project, module, start, environment, output)?;
-                collect_resolved_calls_in_expression(project, module, end, environment, output)?;
+                collect_resolved_calls_in_expression(project, module, start, environment, structural_environment, output)?;
+                collect_resolved_calls_in_expression(project, module, end, environment, structural_environment, output)?;
                 let mut nested = environment.clone();
+                let mut nested_structural = structural_environment.clone();
                 nested.remove(variable);
-                collect_resolved_calls_in_statements(project, module, body, &mut nested, output)?;
+                nested_structural.remove(variable);
+                collect_resolved_calls_in_statements(project, module, body, &mut nested, &mut nested_structural, output)?;
             }
             S::ForEach {
                 variable,
@@ -6074,11 +6471,14 @@ fn collect_resolved_calls_in_statements(
                     module,
                     iterable,
                     environment,
+                    structural_environment,
                     output,
                 )?;
                 let mut nested = environment.clone();
+                let mut nested_structural = structural_environment.clone();
                 nested.remove(variable);
-                collect_resolved_calls_in_statements(project, module, body, &mut nested, output)?;
+                nested_structural.remove(variable);
+                collect_resolved_calls_in_statements(project, module, body, &mut nested, &mut nested_structural, output)?;
             }
             S::Match {
                 expression, arms, ..
@@ -6088,13 +6488,15 @@ fn collect_resolved_calls_in_statements(
                     module,
                     expression,
                     environment,
+                    structural_environment,
                     output,
                 )?;
                 for arm in arms {
                     let mut nested = environment.clone();
+                    let mut nested_structural = structural_environment.clone();
                     if let Some(guard) = &arm.guard {
                         collect_resolved_calls_in_expression(
-                            project, module, guard, &nested, output,
+                            project, module, guard, &nested, &nested_structural, output,
                         )?;
                     }
                     collect_resolved_calls_in_statements(
@@ -6102,6 +6504,7 @@ fn collect_resolved_calls_in_statements(
                         module,
                         &arm.body,
                         &mut nested,
+                        &mut nested_structural,
                         output,
                     )?;
                 }
@@ -6116,6 +6519,7 @@ fn collect_resolved_calls_in_expression(
     module: &str,
     expression: &crate::ast::Expression,
     environment: &HashMap<String, crate::hir::HirDefinitionId>,
+    structural_environment: &HashMap<String, crate::hir::HirType>,
     output: &mut Vec<crate::hir::HirResolvedCall>,
 ) -> Result<(), String> {
     use crate::ast::Expression as E;
@@ -6127,13 +6531,14 @@ fn collect_resolved_calls_in_expression(
                     module,
                     element,
                     environment,
+                    structural_environment,
                     output,
                 )?;
             }
         }
         E::Index { array, index, .. } => {
-            collect_resolved_calls_in_expression(project, module, array, environment, output)?;
-            collect_resolved_calls_in_expression(project, module, index, environment, output)?;
+            collect_resolved_calls_in_expression(project, module, array, environment, structural_environment, output)?;
+            collect_resolved_calls_in_expression(project, module, index, environment, structural_environment, output)?;
         }
         E::Property { object, .. }
         | E::Await {
@@ -6145,15 +6550,15 @@ fn collect_resolved_calls_in_expression(
         | E::Conversion {
             expression: object, ..
         } => {
-            collect_resolved_calls_in_expression(project, module, object, environment, output)?;
+            collect_resolved_calls_in_expression(project, module, object, environment, structural_environment, output)?;
         }
         E::Binary { left, right, .. } => {
-            collect_resolved_calls_in_expression(project, module, left, environment, output)?;
-            collect_resolved_calls_in_expression(project, module, right, environment, output)?;
+            collect_resolved_calls_in_expression(project, module, left, environment, structural_environment, output)?;
+            collect_resolved_calls_in_expression(project, module, right, environment, structural_environment, output)?;
         }
         E::StructConstructor { fields, .. } => {
             for (_, value) in fields {
-                collect_resolved_calls_in_expression(project, module, value, environment, output)?;
+                collect_resolved_calls_in_expression(project, module, value, environment, structural_environment, output)?;
             }
         }
         E::EnumConstructor { arguments, .. } | E::Call { arguments, .. } => {
@@ -6163,6 +6568,7 @@ fn collect_resolved_calls_in_expression(
                     module,
                     argument,
                     environment,
+                    structural_environment,
                     output,
                 )?;
             }
@@ -6170,13 +6576,14 @@ fn collect_resolved_calls_in_expression(
         E::MethodCall {
             object, arguments, ..
         } => {
-            collect_resolved_calls_in_expression(project, module, object, environment, output)?;
+            collect_resolved_calls_in_expression(project, module, object, environment, structural_environment, output)?;
             for argument in arguments {
                 collect_resolved_calls_in_expression(
                     project,
                     module,
                     argument,
                     environment,
+                    structural_environment,
                     output,
                 )?;
             }
@@ -6254,7 +6661,7 @@ fn collect_resolved_calls_in_expression(
                         ],
                         argument_hir_types: arguments
                             .iter()
-                            .map(|arg| infer_hir_structural_type(project, module, arg, environment))
+                            .map(|arg| infer_hir_structural_type_with_locals(project, module, arg, structural_environment))
                             .collect::<Result<Vec<_>, _>>()?,
                         return_hir_type: crate::hir::HirType::Unknown,
                     });
@@ -6362,7 +6769,7 @@ fn collect_resolved_calls_in_expression(
                 .collect::<Result<Vec<_>, _>>()?;
             let argument_hir_types = arguments
                 .iter()
-                .map(|arg| infer_hir_structural_type(project, module, arg, environment))
+                .map(|arg| infer_hir_structural_type_with_locals(project, module, arg, structural_environment))
                 .collect::<Result<Vec<_>, _>>()?;
             for (index, (expected, actual)) in parameter_hir_types
                 .iter()
@@ -6426,6 +6833,8 @@ fn collect_resolved_calls_in_expression(
             if let Some(receiver_type) =
                 infer_hir_expression_type(project, module, object, environment)?
             {
+                let receiver_structural_type =
+                    infer_hir_structural_type_with_locals(project, module, object, structural_environment)?;
                 let declaration =
                     resolve_hir_method_by_id(project, module, &receiver_type, method)?;
                 let owner = project
@@ -6448,6 +6857,23 @@ fn collect_resolved_calls_in_expression(
                         if resolve_hir_type_name(project, &owner.name, type_name.nominal_name().unwrap_or(type_name.as_str()))?.as_ref()
                             != Some(&receiver_type)
                         {
+                            continue;
+                        }
+                        // A nominal receiver may have several disjoint specialized impls.
+                        // Select the candidate by matching its complete target pattern
+                        // against the applied structural receiver, not by declaration order.
+                        let candidate_target = resolve_hir_type_spelling(
+                            project,
+                            &owner.name,
+                            Some(type_name.as_str()),
+                            impl_generic_parameters,
+                        )?;
+                        let mut candidate_bindings = HashMap::new();
+                        if !unify_hir_call_type(
+                            &candidate_target,
+                            &receiver_structural_type,
+                            &mut candidate_bindings,
+                        ) {
                             continue;
                         }
                         let trait_scope = if let Some(trait_name) = trait_name {
@@ -6494,6 +6920,8 @@ fn collect_resolved_calls_in_expression(
                                         return_type,
                                         is_async,
                                         impl_generic_parameters,
+                                        type_name,
+                                        candidate_bindings,
                                     ));
                                     break;
                                 }
@@ -6511,11 +6939,13 @@ fn collect_resolved_calls_in_expression(
                     return_type,
                     is_async,
                     impl_generic_parameters,
+                    _impl_target_annotation,
+                    mut generic_bindings,
                 )) = found
                 else {
                     return Err(format!(
-                        "resolved method identity '{}::{}' has no declaration",
-                        declaration.module, declaration.name
+                        "Method '{}::{}' is not available for receiver type {:?}",
+                        declaration.module, declaration.name, receiver_structural_type
                     ));
                 };
                 let explicit_self = parameters
@@ -6580,7 +7010,8 @@ fn collect_resolved_calls_in_expression(
                         }
                     }
                 }
-                let mut generic_bindings = HashMap::new();
+                // `generic_bindings` was populated by matching the selected impl
+                // target against the complete applied receiver type above.
                 for (generic, explicit) in method_generics.iter().zip(generic_arguments.iter()) {
                     generic_bindings.insert(
                         generic.clone(),
@@ -6600,7 +7031,7 @@ fn collect_resolved_calls_in_expression(
                     .collect::<Result<Vec<_>, _>>()?;
                 let argument_hir_types = arguments
                     .iter()
-                    .map(|arg| infer_hir_structural_type(project, module, arg, environment))
+                    .map(|arg| infer_hir_structural_type_with_locals(project, module, arg, structural_environment))
                     .collect::<Result<Vec<_>, _>>()?;
                 for (index, (expected, actual)) in parameter_hir_types
                     .iter()
@@ -6609,7 +7040,7 @@ fn collect_resolved_calls_in_expression(
                 {
                     if !unify_hir_call_type(expected, actual, &mut generic_bindings) {
                         return Err(format!(
-                            "argument {} to method '{}::{}' has type {:?}, expected {:?}",
+                            "Type mismatch: argument {} to method '{}::{}' has type {:?}, expected {:?}",
                             index + 1,
                             declaration.module,
                             declaration.name,
@@ -6628,7 +7059,7 @@ fn collect_resolved_calls_in_expression(
                     None
                 };
                 let structural_return = if return_type.as_deref() == Some("Self") {
-                    crate::hir::HirType::Nominal(receiver_type.clone())
+                    receiver_structural_type.clone()
                 } else {
                     substitute_hir_generics(
                         resolve_hir_type_spelling(
@@ -6652,7 +7083,7 @@ fn collect_resolved_calls_in_expression(
                     generic_parameters: generic_parameters.clone(),
                     explicit_generic_arguments: generic_arguments.iter().map(|ty| ty.expression().clone()).collect(),
                     is_async: *is_async,
-                    receiver_hir_type: Some(crate::hir::HirType::Nominal(receiver_type.clone())),
+                    receiver_hir_type: Some(receiver_structural_type),
                     parameter_hir_types,
                     argument_hir_types,
                     return_hir_type: structural_return,
@@ -6840,6 +7271,32 @@ fn resolve_hir_type_expr(
 }
 
 
+fn format_hir_type_diagnostic(ty: &crate::hir::HirType) -> String {
+    use crate::hir::HirType as T;
+    match ty {
+        T::Num => "num".to_string(),
+        T::Float => "float".to_string(),
+        T::Bool => "bool".to_string(),
+        T::String => "string".to_string(),
+        T::Void => "void".to_string(),
+        T::File => "File".to_string(),
+        T::TcpStream => "TcpStream".to_string(),
+        T::Array(inner) => format!("[{}]", format_hir_type_diagnostic(inner)),
+        T::Iterator(inner) => format!("Iterator<{}>", format_hir_type_diagnostic(inner)),
+        T::Option(inner) => format!("Option<{}>", format_hir_type_diagnostic(inner)),
+        T::Task(inner) => format!("Task<{}>", format_hir_type_diagnostic(inner)),
+        T::HashMap(key, value) => format!("HashMap<{}, {}>", format_hir_type_diagnostic(key), format_hir_type_diagnostic(value)),
+        T::Result(ok, err) => format!("Result<{}, {}>", format_hir_type_diagnostic(ok), format_hir_type_diagnostic(err)),
+        T::Tuple(items) => format!("({})", items.iter().map(format_hir_type_diagnostic).collect::<Vec<_>>().join(", ")),
+        T::Function { parameters, return_type } => format!("fn({}) -> {}", parameters.iter().map(format_hir_type_diagnostic).collect::<Vec<_>>().join(", "), format_hir_type_diagnostic(return_type)),
+        T::Reference { mutable, inner } => format!("&{}{}", if *mutable { "mut " } else { "" }, format_hir_type_diagnostic(inner)),
+        T::Nominal(id) => id.name.clone(),
+        T::Applied { constructor, arguments } => format!("{}<{}>", format_hir_type_diagnostic(constructor), arguments.iter().map(format_hir_type_diagnostic).collect::<Vec<_>>().join(", ")),
+        T::Generic(name) => name.clone(),
+        T::Unknown => "unknown".to_string(),
+    }
+}
+
 fn unify_hir_call_type(
     expected: &crate::hir::HirType,
     actual: &crate::hir::HirType,
@@ -6849,6 +7306,19 @@ fn unify_hir_call_type(
     match (expected, actual) {
         (T::Unknown, _) | (_, T::Unknown) => true,
         (T::Generic(name), value) => match bindings.get(name) {
+            Some(existing) => existing == value,
+            None => {
+                bindings.insert(name.clone(), value.clone());
+                true
+            }
+        },
+        // A generic function value is polymorphic and may be instantiated to
+        // the concrete function type required by its receiving context. This
+        // is the reverse direction of the generic-parameter matching above:
+        // the actual type carries the generic variable, while the expected
+        // type supplies the concrete argument (e.g. `double: fn(T) -> T`
+        // assigned to `fn(num) -> num`).
+        (value, T::Generic(name)) => match bindings.get(name) {
             Some(existing) => existing == value,
             None => {
                 bindings.insert(name.clone(), value.clone());
@@ -6964,7 +7434,7 @@ fn substitute_hir_generics(
 /// Build a structural local-type table for the complete project. Unlike the
 /// older nominal-only propagation pass, this retains primitive/container types
 /// through local bindings, assignments and nested lexical scopes.
-pub fn resolve_hir_local_types(
+pub fn resolve_hir_structural_environment(
     project: &Project,
 ) -> Result<Vec<crate::hir::HirResolvedLocalType>, String> {
     let mut output = Vec::new();
@@ -6983,6 +7453,15 @@ pub fn resolve_hir_local_types(
         (&a.module, a.span.start, &a.name).cmp(&(&b.module, b.span.start, &b.name))
     });
     Ok(output)
+}
+
+/// Backwards-compatible entry point used by HIR lowering and existing tests.
+/// The structural environment pass now owns this resolution, so keep the
+/// established API as a thin forwarding wrapper.
+pub fn resolve_hir_local_types(
+    project: &Project,
+) -> Result<Vec<crate::hir::HirResolvedLocalType>, String> {
+    resolve_hir_structural_environment(project)
 }
 
 fn merge_hir_local_scopes(
@@ -7492,7 +7971,7 @@ fn infer_hir_structural_type_with_locals(
                 let expected = resolve_hir_type_expr(project, &id.module, field.type_name.as_type_expr(), &generics)?;
                 let actual = infer_hir_structural_type_with_locals(project, module, value, environment)?;
                 if !unify_hir_call_type(&expected, &actual, &mut bindings) {
-                    return Err(format!("field '{}' of '{}.{}' has type {:?}, expected {:?}", field_name, id.module, id.name, actual, expected));
+                    return Err(format!("Type mismatch: field '{}' of '{}.{}' has type {:?}, expected {:?}", field_name, id.module, id.name, actual, expected));
                 }
             }
             if generics.is_empty() { Ok(T::Nominal(id)) }
@@ -7510,7 +7989,7 @@ fn infer_hir_structural_type_with_locals(
                 let expected = resolve_hir_type_expr(project, &id.module, expected_annotation.as_type_expr(), &generics)?;
                 let actual = infer_hir_structural_type_with_locals(project, module, argument, environment)?;
                 if !unify_hir_call_type(&expected, &actual, &mut bindings) {
-                    return Err(format!("payload of '{}.{}::{}' has type {:?}, expected {:?}", id.module, id.name, variant, actual, expected));
+                    return Err(format!("Type mismatch: payload of '{}.{}::{}' has type {:?}, expected {:?}", id.module, id.name, variant, actual, expected));
                 }
             }
             if generics.is_empty() { Ok(T::Nominal(id)) }
@@ -7529,7 +8008,7 @@ fn infer_hir_structural_type_with_locals(
                 } else if actual != T::Unknown
                     && !unify_hir_call_type(&element, &actual, &mut HashMap::new())
                 {
-                    return Err(format!("array elements must have a consistent type; element {} has type {:?}, conflicting with {:?}", index + 1, actual, element));
+                    return Err(format!("array elements must have a consistent type; element {} has type {}, conflicting with {}", index + 1, format_hir_type_diagnostic(&actual), format_hir_type_diagnostic(&element)));
                 }
             }
             Ok(T::Array(Box::new(element)))
@@ -7799,7 +8278,7 @@ fn infer_hir_structural_type_with_locals(
                     _ => Err(format!("unknown HashMap method '{}'", method)),
                 };
             }
-            let (receiver, receiver_arguments) = match receiver_type {
+            let (receiver, _receiver_arguments) = match receiver_type.clone() {
                 T::Nominal(id) => (id, Vec::new()),
                 T::Applied { constructor, arguments } => match *constructor {
                     T::Nominal(id) => (id, arguments),
@@ -7900,9 +8379,17 @@ fn infer_hir_structural_type_with_locals(
                             generic_arguments.len()
                         ));
                     }
+                    let target_pattern = resolve_hir_type_spelling(
+                        project,
+                        &owner.name,
+                        Some(type_name.as_str()),
+                        impl_generic_parameters,
+                    )?;
                     let mut bindings = HashMap::new();
-                    for (generic, argument) in impl_generic_parameters.iter().zip(receiver_arguments.iter()) {
-                        bindings.insert(generic.clone(), argument.clone());
+                    if !unify_hir_call_type(&target_pattern, &receiver_type, &mut bindings) {
+                        // Another impl for this nominal receiver may have a
+                        // matching specialized target; keep searching.
+                        continue;
                     }
                     for (generic, explicit) in method_generics.iter().zip(generic_arguments) {
                         bindings.insert(
@@ -7929,7 +8416,7 @@ fn infer_hir_structural_type_with_locals(
                         )?;
                         if !unify_hir_call_type(&expected, &actual, &mut bindings) {
                             return Err(format!(
-                                "argument to method '{}' has type {:?}, expected {:?}",
+                                "Type mismatch: argument to method '{}' has type {:?}, expected {:?}",
                                 method, actual, expected
                             ));
                         }
@@ -7947,7 +8434,10 @@ fn infer_hir_structural_type_with_locals(
                     return Ok(substitute_hir_generics(result, &bindings));
                 }
             }
-            Ok(T::Unknown)
+            Err(format!(
+                "Method '{}' is not available for receiver type {:?}",
+                method, receiver_type
+            ))
         }
         _ => infer_hir_structural_type(project, module, expression, &HashMap::new()),
     }

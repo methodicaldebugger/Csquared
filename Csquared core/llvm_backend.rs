@@ -6334,6 +6334,7 @@ fn hir_scalar_llvm_type(ty: &crate::hir::HirType) -> Option<LlType> {
         | crate::hir::HirType::Nominal(_)
         | crate::hir::HirType::Array(_)
         | crate::hir::HirType::Tuple(_) => Some(LlType::Ptr),
+        crate::hir::HirType::Applied { constructor, .. } => hir_scalar_llvm_type(constructor),
         crate::hir::HirType::Function { .. } => Some(LlType::Callable),
         crate::hir::HirType::Void => Some(LlType::Void),
         _ => None,

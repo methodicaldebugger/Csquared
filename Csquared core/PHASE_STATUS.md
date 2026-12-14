@@ -624,6 +624,26 @@ Registry metadata is now explicitly versioned (format 1) with mandatory exact id
   parameters while checking function bodies.
 - Regression tests cover a bounded method call, imported bound satisfaction,
   and a missing-implementation diagnostic.
-- Verification remains pending: this environment has no `cargo` or `rustc`.
-  Known limitation: trait-implementation matching currently uses nominal receiver
-  identity rather than full specialization matching for generic applications.
+- The project owner subsequently confirmed that the C1.2b test suite passes with
+  `C1.2b-fix7` applied.
+- Known limitation carried into C1.2c: trait-implementation matching for generic
+  trait impl targets still needs full specialization matching for generic applications.
+
+## Phase C1.2c — Bounds on generic structs, enums, and impls (implementation in progress)
+
+- The parser already records inline and `where` bounds on struct, enum, and impl
+  declarations; this milestone adds enforcement rather than new syntax.
+- Project and standalone validation now check bounded generic nominal applications
+  in declaration annotations and inferred locals/constructors, including nested
+  applications and imported type declarations.
+- Generic type parameters used as nested type arguments are accepted only when the
+  enclosing declaration metadata proves the required trait bound.
+- Method-call HIR resolution now retains the structural receiver application and
+  unifies it against the generic impl target, allowing impl-inherited bounds to be
+  checked using receiver substitutions.
+- Regression cases were added for positive/negative generic struct and enum bounds,
+  imported generic structs, and positive/negative bounded generic impl receivers.
+- Generic trait-impl matching remains nominal rather than fully specialized for
+  applications such as `impl<T> Printable for Wrapper<T>`.
+- Not yet verified: Cargo/rustc/rustfmt are unavailable in the editing environment.
+  Run the complete test suite before treating C1.2c as complete.
