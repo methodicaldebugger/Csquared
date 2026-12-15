@@ -460,6 +460,8 @@ impl HirLowerer {
             }),
             Statement::Trait {
                 name,
+                generic_parameters,
+                generic_parameter_metadata,
                 methods,
                 span,
             } => {
@@ -492,12 +494,15 @@ impl HirLowerer {
                 Ok(HirStatement::Trait {
                     identity: trait_identity,
                     name: name.clone(),
+                    generic_parameters: generic_parameters.clone(),
+                    generic_parameter_metadata: generic_parameter_metadata.clone(),
                     methods: lowered_methods,
                     span: *span,
                 })
             }
             Statement::Impl {
                 trait_name,
+                trait_arguments,
                 generic_parameters,
                 generic_parameter_metadata,
                 type_name,
@@ -554,6 +559,7 @@ impl HirLowerer {
                 }
                 Ok(HirStatement::Impl {
                     trait_name: trait_name.clone(),
+                    trait_arguments: trait_arguments.iter().cloned().map(Into::into).collect(),
                     generic_parameters: generic_parameters.clone(),
                     generic_parameter_metadata: GenericParameter::from_names(
                         generic_parameters,
@@ -974,6 +980,7 @@ mod tests {
         };
         let implementation = Statement::Impl {
             trait_name: None,
+            trait_arguments: Vec::new(),
             generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             type_name: "Point".into(),
             methods: vec![method],
@@ -992,6 +999,8 @@ mod tests {
         };
         let trait_decl = Statement::Trait {
             name: "Measure".into(),
+            generic_parameters: Vec::new(),
+            generic_parameter_metadata: Vec::new(),
             methods: vec![TraitMethod {
                 name: "measure".into(),
                 parameters: vec![],
@@ -1392,6 +1401,7 @@ mod tests {
         };
         let implementation = Statement::Impl {
             trait_name: None,
+            trait_arguments: Vec::new(),
             generic_parameters: vec![], generic_parameter_metadata: Vec::new(),
             type_name: "Point".into(),
             methods: vec![method],

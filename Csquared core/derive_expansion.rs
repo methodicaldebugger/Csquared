@@ -43,6 +43,8 @@ fn builtin_trait(name: &str, span: Span) -> Statement {
     };
     Statement::Trait {
         name: name.to_string(),
+        generic_parameters: Vec::new(),
+        generic_parameter_metadata: Vec::new(),
         methods,
         span,
     }
@@ -112,6 +114,7 @@ fn generated_impl(
     };
     Statement::Impl {
         trait_name: Some(trait_name.to_string()),
+        trait_arguments: Vec::new(),
         generic_parameters: generic_parameters.to_vec(), generic_parameter_metadata: Vec::new(),
         type_name: type_name.into(),
         methods: vec![function],

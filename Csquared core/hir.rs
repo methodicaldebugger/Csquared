@@ -440,12 +440,15 @@ pub enum HirStatement {
     Trait {
         identity: Option<HirDefinitionId>,
         name: String,
+        generic_parameters: Vec<String>,
+        generic_parameter_metadata: Vec<crate::ast::GenericParameter>,
         methods: Vec<HirTraitMethod>,
         span: Span,
     },
 
     Impl {
         trait_name: Option<String>,
+        trait_arguments: Vec<HirTypeAnnotation>,
         generic_parameters: Vec<String>,
         generic_parameter_metadata: Vec<crate::ast::GenericParameter>,
         type_name: HirTypeAnnotation,

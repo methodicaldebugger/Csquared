@@ -441,12 +441,19 @@ pub enum Statement {
 
     Trait {
         name: String,
+        /// Type parameters declared by a generic trait, in declaration order.
+        generic_parameters: Vec<String>,
+        /// Structured metadata parallel to `generic_parameters`.
+        generic_parameter_metadata: Vec<GenericParameter>,
         methods: Vec<TraitMethod>,
         span: Span,
     },
 
     Impl {
         trait_name: Option<String>,
+        /// Generic arguments applied to the implemented trait, in source order.
+        /// Empty for inherent impls and non-generic trait implementations.
+        trait_arguments: Vec<crate::type_expr::TypeExpr>,
         /// Type parameters introduced by this impl target, in target argument order.
         /// These are distinct from method-level generic parameters.
         generic_parameters: Vec<String>,

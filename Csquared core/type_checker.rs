@@ -50,6 +50,16 @@ pub struct MethodImplCandidate {
     pub own_generic_parameters: Vec<String>,
 }
 
+/// A trait implementation indexed by both its target type and its applied trait arguments.
+/// The combined pattern is used for coherence checks, so `Convert<string>` and
+/// `Convert<number>` are distinct implementations while overlapping generic patterns conflict.
+#[derive(Debug, Clone)]
+pub struct TraitImplCandidate {
+    pub target_pattern: Type,
+    pub trait_argument_patterns: Vec<Type>,
+    pub impl_generic_parameters: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeEnvironment {
     pub scopes: Vec<HashMap<String, VariableInfo>>,
@@ -81,6 +91,10 @@ pub struct TypeEnvironment {
     /// Inherent methods win over trait-provided methods, matching HIR resolution.
     pub method_definition_ids: HashMap<(String, String), crate::hir::HirDefinitionId>,
     pub traits: HashMap<String, Vec<TraitMethod>>,
+    /// Generic parameters declared by each trait, in declaration order.
+    pub trait_generic_parameters: HashMap<String, Vec<String>>,
+    /// Trait impl coherence candidates, keyed by trait symbol.
+    pub trait_impl_candidates: HashMap<String, Vec<TraitImplCandidate>>,
     /// Project trait declarations keyed by stable HIR identity.
     pub traits_by_id: HashMap<crate::hir::HirDefinitionId, Vec<TraitMethod>>,
     pub trait_definition_ids: HashMap<String, crate::hir::HirDefinitionId>,
@@ -260,6 +274,8 @@ impl TypeChecker {
                 methods_by_id: HashMap::new(),
                 method_definition_ids: HashMap::new(),
                 traits: HashMap::new(),
+                trait_generic_parameters: HashMap::new(),
+                trait_impl_candidates: HashMap::new(),
                 traits_by_id: HashMap::new(),
                 trait_definition_ids: HashMap::new(),
                 derived_traits: HashMap::new(),
@@ -4227,6 +4243,49 @@ impl TypeChecker {
 
         self.push_scope();
 
+        // Validate generic trait-bound applications before exposing their methods.
+        // A bound such as `T: Convert<string>` must carry exactly the number of
+        // arguments declared by Convert, and each argument must be a valid type
+        // expression in the enclosing generic scope.
+        for generic in GenericParameter::from_names(
+            generic_parameters,
+            generic_parameter_metadata,
+            span,
+        ) {
+            for bound in &generic.bounds {
+                let Some(declared_parameters) = self
+                    .environment
+                    .trait_generic_parameters
+                    .get(&bound.trait_name)
+                else {
+                    return Err(FusionError::Syntax {
+                        message: format!("Unknown trait '{}' in generic bound", bound.trait_name),
+                        span,
+                    });
+                };
+
+                if bound.arguments.len() != declared_parameters.len() {
+                    return Err(FusionError::Syntax {
+                        message: format!(
+                            "Trait '{}' expects {} generic argument(s) in this bound, found {}",
+                            bound.trait_name,
+                            declared_parameters.len(),
+                            bound.arguments.len()
+                        ),
+                        span,
+                    });
+                }
+
+                for argument in &bound.arguments {
+                    self.convert_annotation_with_generics(
+                        &TypeAnnotation::new(argument.clone()),
+                        generic_parameters,
+                        span,
+                    )?;
+                }
+            }
+        }
+
         // Expose methods from each declared trait bound on its generic receiver.
         // These are temporary checker entries: the source remains generic and no
         // concrete implementation is selected until a call site supplies a type.
@@ -4240,6 +4299,31 @@ impl TypeChecker {
                 let Some(methods) = self.trait_methods(&bound.trait_name).cloned() else {
                     continue;
                 };
+                // A generic trait's method signatures are written in terms of the trait's own
+                // parameters (`Convert<T>`: `fn convert(value: T) -> T`). Put those parameters
+                // in scope and substitute the bound's arguments, so `U: Convert<string>`
+                // exposes `convert(value: string) -> string` on `U`.
+                let trait_parameters = self
+                    .environment
+                    .trait_generic_parameters
+                    .get(&bound.trait_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut trait_scope: Vec<String> = generic_parameters.to_vec();
+                for trait_parameter in &trait_parameters {
+                    if !trait_scope.contains(trait_parameter) {
+                        trait_scope.push(trait_parameter.clone());
+                    }
+                }
+                let mut trait_substitutions: HashMap<String, Type> = HashMap::new();
+                for (trait_parameter, argument) in trait_parameters.iter().zip(&bound.arguments) {
+                    let argument_type = self.convert_annotation_with_generics(
+                        &TypeAnnotation::new(argument.clone()),
+                        generic_parameters,
+                        span,
+                    )?;
+                    trait_substitutions.insert(trait_parameter.clone(), argument_type);
+                }
                 for method in methods {
                     let mut method_parameters = Vec::new();
                     let has_receiver = method.parameters.first().is_some_and(|p| p.name == "self");
@@ -4250,12 +4334,26 @@ impl TypeChecker {
                     }
                     for parameter in method.parameters.iter().skip(if has_receiver { 1 } else { 0 }) {
                         method_parameters.push(match parameter.type_name.as_ref() {
-                            Some(annotation) => self.convert_annotation_with_generics(annotation, generic_parameters, parameter.span)?,
+                            Some(annotation) => {
+                                let converted = self.convert_annotation_with_generics(
+                                    annotation,
+                                    &trait_scope,
+                                    parameter.span,
+                                )?;
+                                self.substitute_generic_type(&converted, &trait_substitutions)
+                            }
                             None => Type::Unknown,
                         });
                     }
                     let method_return = match method.return_type.as_ref() {
-                        Some(name) => self.convert_annotation_with_generics(name, generic_parameters, method.span)?,
+                        Some(name) => {
+                            let converted = self.convert_annotation_with_generics(
+                                name,
+                                &trait_scope,
+                                method.span,
+                            )?;
+                            self.substitute_generic_type(&converted, &trait_substitutions)
+                        }
                         None => Type::Void,
                     };
                     let key = (generic.name.clone(), method.name.clone());
@@ -4528,6 +4626,7 @@ impl TypeChecker {
     fn check_impl(
         &mut self,
         trait_name: Option<&String>,
+        trait_arguments: &[TypeExpr],
         impl_generic_parameters: &[String],
         target_annotation: &TypeAnnotation,
         methods: &[Statement],
@@ -4558,11 +4657,43 @@ impl TypeChecker {
                 span,
             });
         }
-        // Ensure every declared impl parameter participates in the target pattern.
-        for parameter in impl_generic_parameters {
-            if !target_annotation.expression().mentions(parameter) {
+        let trait_argument_patterns = if let Some(trait_symbol) = trait_name {
+            let declared_parameters = self.environment.trait_generic_parameters
+                .get(trait_symbol)
+                .cloned()
+                .unwrap_or_default();
+            if trait_arguments.len() != declared_parameters.len() {
                 return Err(FusionError::Syntax {
-                    message: format!("Impl generic parameter '{}' is not used in target '{}'", parameter, target_annotation),
+                    message: format!(
+                        "Trait '{}' expects {} type argument(s), but implementation supplies {}",
+                        trait_symbol, declared_parameters.len(), trait_arguments.len()
+                    ),
+                    span,
+                });
+            }
+            trait_arguments.iter()
+                .map(|argument| self.convert_type_expr(argument, impl_generic_parameters, true, span))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            if !trait_arguments.is_empty() {
+                return Err(FusionError::Syntax {
+                    message: "Inherent implementations cannot specify trait arguments".into(),
+                    span,
+                });
+            }
+            Vec::new()
+        };
+
+        // An impl parameter may occur in either the target or the trait arguments.
+        for parameter in impl_generic_parameters {
+            let used_in_target = target_annotation.expression().mentions(parameter);
+            let used_in_trait_arguments = trait_arguments.iter().any(|arg| arg.mentions(parameter));
+            if !used_in_target && !used_in_trait_arguments {
+                return Err(FusionError::Syntax {
+                    message: format!(
+                        "Impl generic parameter '{}' is not used in the target or trait arguments",
+                        parameter
+                    ),
                     span,
                 });
             }
@@ -4583,19 +4714,153 @@ impl TypeChecker {
                     span,
                 });
             }
+
+            // Compare the target and trait arguments together. This permits distinct
+            // concrete applications of one generic trait, while rejecting duplicate
+            // or overlapping generic implementations.
+            let combined_pattern = Type::Tuple(
+                std::iter::once(target_pattern.clone())
+                    .chain(trait_argument_patterns.iter().cloned())
+                    .collect(),
+            );
+            if let Some(existing) = self.environment.trait_impl_candidates.get(trait_name) {
+                for candidate in existing {
+                    let existing_combined = Type::Tuple(
+                        std::iter::once(candidate.target_pattern.clone())
+                            .chain(candidate.trait_argument_patterns.iter().cloned())
+                            .collect(),
+                    );
+                    if Self::check_impl_target_overlap(&existing_combined, &combined_pattern) {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Overlapping implementations of trait '{}' for target '{}' with the supplied trait arguments",
+                                trait_name, target_annotation
+                            ),
+                            span,
+                        });
+                    }
+                }
+            }
+            self.environment.trait_impl_candidates
+                .entry(trait_name.clone())
+                .or_default()
+                .push(TraitImplCandidate {
+                    target_pattern: target_pattern.clone(),
+                    trait_argument_patterns: trait_argument_patterns.clone(),
+                    impl_generic_parameters: impl_generic_parameters.to_vec(),
+                });
         }
 
         if let Some(trait_name) = trait_name {
             if let Some(required) = self.trait_methods(trait_name).cloned() {
+                let trait_parameters = self.environment.trait_generic_parameters
+                    .get(trait_name).cloned().unwrap_or_default();
+                let trait_substitutions: HashMap<String, Type> = trait_parameters
+                    .iter()
+                    .cloned()
+                    .zip(trait_argument_patterns.iter().cloned())
+                    .collect();
+
                 for required_method in required {
                     let found = methods.iter().find(|m| matches!(m, Statement::Function { name, .. } if name == &required_method.name));
-                    if found.is_none() {
+                    let Some(Statement::Function {
+                        generic_parameters: found_generics,
+                        parameters: found_parameters,
+                        return_type: found_return,
+                        span: found_span,
+                        ..
+                    }) = found else {
                         return Err(FusionError::Syntax {
                             message: format!(
                                 "Impl of trait '{}' for '{}' is missing method '{}'",
                                 trait_name, type_name, required_method.name
                             ),
                             span,
+                        });
+                    };
+
+                    // Trait declarations omit the concrete receiver type: `fn read()`
+                    // is implemented as `fn read(self: ConcreteType)`. Exclude that
+                    // implementation-only receiver when comparing the declared method
+                    // parameters, but retain it in the stored implementation signature
+                    // used by method dispatch.
+                    let impl_signature_parameters = if found_parameters
+                        .first()
+                        .map(|parameter| parameter.name == "self")
+                        .unwrap_or(false)
+                        && !required_method.parameters
+                            .first()
+                            .map(|parameter| parameter.name == "self")
+                            .unwrap_or(false)
+                    {
+                        &found_parameters[1..]
+                    } else {
+                        found_parameters.as_slice()
+                    };
+
+                    if impl_signature_parameters.len() != required_method.parameters.len() {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Method '{}' in implementation of trait '{}' has {} parameter(s), but the trait requires {}",
+                                required_method.name, trait_name, impl_signature_parameters.len(), required_method.parameters.len()
+                            ),
+                            span: *found_span,
+                        });
+                    }
+
+                    let mut impl_method_generics = impl_generic_parameters.to_vec();
+                    impl_method_generics.extend(found_generics.iter().cloned());
+                    let trait_method_generics = trait_parameters.clone();
+
+                    for (trait_parameter, impl_parameter) in required_method.parameters.iter().zip(impl_signature_parameters.iter()) {
+                        let expected = match &trait_parameter.type_name {
+                            Some(annotation) => self.convert_annotation_with_generics(
+                                annotation, &trait_method_generics, trait_parameter.span
+                            )?,
+                            None => Type::Unknown,
+                        };
+                        let expected = self.substitute_generic_type(&expected, &trait_substitutions);
+                        let actual = match &impl_parameter.type_name {
+                            Some(annotation) => self.convert_annotation_with_generics(
+                                annotation, &impl_method_generics, impl_parameter.span
+                            )?,
+                            None => Type::Unknown,
+                        };
+                        if expected != Type::Unknown && actual != Type::Unknown
+                            && !self.types_compatible(&expected, &actual)
+                        {
+                            return Err(FusionError::Syntax {
+                                message: format!(
+                                    "Method '{}' parameter '{}' has type '{}', but trait '{}' requires '{}' after generic substitution",
+                                    required_method.name, impl_parameter.name, actual.name(), trait_name, expected.name()
+                                ),
+                                span: impl_parameter.span,
+                            });
+                        }
+                    }
+
+                    let expected_return = match &required_method.return_type {
+                        Some(annotation) => self.convert_annotation_with_generics(
+                            annotation, &trait_method_generics, required_method.span
+                        )?,
+                        None => Type::Void,
+                    };
+                    let expected_return = self.substitute_generic_type(&expected_return, &trait_substitutions);
+                    let actual_return = match found_return {
+                        Some(annotation) => self.convert_annotation_with_generics(
+                            annotation, &impl_method_generics, *found_span
+                        )?,
+                        None => Type::Void,
+                    };
+                    if expected_return != Type::Unknown && actual_return != Type::Unknown
+                        && !self.types_compatible(&expected_return, &actual_return)
+                    {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "Method '{}' returns '{}', but trait '{}' requires '{}' after generic substitution",
+                                required_method.name, actual_return.name(), trait_name, expected_return.name()
+                            ),
+                            span: *found_span,
                         });
                     }
                 }
@@ -5035,8 +5300,10 @@ impl TypeChecker {
         for statement in &program.statements {
             if let Statement::Trait {
                 name,
+                generic_parameters,
                 methods,
                 span,
+                ..
             } = statement
             {
                 if self.environment.traits.contains_key(name) {
@@ -5045,9 +5312,20 @@ impl TypeChecker {
                         span: *span,
                     });
                 }
-                for method in methods {
-                    self.validate_trait_method(method, &[])?;
+                let mut seen_trait_parameters = HashSet::new();
+                for parameter in generic_parameters {
+                    if !seen_trait_parameters.insert(parameter) {
+                        return Err(FusionError::Syntax {
+                            message: format!("Duplicate generic parameter '{}' in trait '{}'", parameter, name),
+                            span: *span,
+                        });
+                    }
                 }
+                for method in methods {
+                    self.validate_trait_method(method, generic_parameters)?;
+                }
+                self.environment.trait_generic_parameters
+                    .insert(name.clone(), generic_parameters.clone());
                 self.environment
                     .traits
                     .insert(name.clone(), methods.clone());
@@ -5249,9 +5527,17 @@ impl TypeChecker {
                     }
                 }
 
-                Statement::Trait { methods, span, .. } => {
+                Statement::Trait {
+                    generic_parameters,
+                    methods,
+                    span,
+                    ..
+                } => {
+                    // Trait methods are validated during trait registration as well;
+                    // retain the declaration's generic scope here so parameters such
+                    // as `T` are not mistaken for unknown nominal types.
                     for method in methods {
-                        self.validate_trait_method(method, &[])?;
+                        self.validate_trait_method(method, generic_parameters)?;
                     }
 
                     let _ = span;
@@ -5259,6 +5545,7 @@ impl TypeChecker {
 
                 Statement::Impl {
                     trait_name,
+                    trait_arguments,
                     generic_parameters,
                     type_name,
                     methods,
@@ -5267,6 +5554,7 @@ impl TypeChecker {
                 } => {
                     self.check_impl(
                         trait_name.as_ref(),
+                        trait_arguments,
                         generic_parameters,
                         type_name,
                         methods,

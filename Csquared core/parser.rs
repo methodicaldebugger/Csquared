@@ -2846,6 +2846,12 @@ impl Parser {
             }
         };
 
+        let generic_parameter_metadata = self.parse_generic_parameter_declarations()?;
+        let generic_parameters = generic_parameter_metadata
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
+
         let style = match self.current() {
             Token::Colon => {
                 self.advance();
@@ -2917,6 +2923,8 @@ impl Parser {
 
         Ok(Statement::Trait {
             name,
+            generic_parameters,
+            generic_parameter_metadata,
             methods,
             span: self.span_from(start),
         })
@@ -3095,14 +3103,14 @@ impl Parser {
             .map(|parameter| parameter.name.clone())
             .collect();
         let first_type = self.parse_type()?;
-        let (trait_name, target_type) = if self.consume(&Token::For) {
-            let trait_name = match first_type.expression() {
-                TypeExpr::Named { name, args } if args.is_empty() => name.clone(),
-                _ => return self.error("Trait implementation names must be unparameterized until generic traits are supported"),
+        let (trait_name, trait_arguments, target_type) = if self.consume(&Token::For) {
+            let (trait_name, trait_arguments) = match first_type.expression() {
+                TypeExpr::Named { name, args } => (name.clone(), args.clone()),
+                _ => return self.error("Trait implementation names must be named types"),
             };
-            (Some(trait_name), self.parse_type()?)
+            (Some(trait_name), trait_arguments, self.parse_type()?)
         } else {
-            (None, first_type)
+            (None, Vec::new(), first_type)
         };
 
         let mut impl_generic_parameters = explicit_parameters;
@@ -3200,6 +3208,7 @@ impl Parser {
 
         Ok(Statement::Impl {
             trait_name,
+            trait_arguments,
             generic_parameters: impl_generic_parameters,
             generic_parameter_metadata: impl_generic_metadata,
             type_name: target_type,
