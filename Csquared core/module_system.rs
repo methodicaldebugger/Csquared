@@ -3438,6 +3438,89 @@ pub fn backend_enum_variant_definition_id(
 /// Generic substitutions come from the structured HIR call signature; bounds
 /// come from C1.1/C1.2a parameter metadata rather than reconstructing parameter
 /// ownership from impl-name subtraction.
+/// Matches an impl-header type pattern against a concrete type. Only the impl's own generic
+/// parameters bind (consistently across the target and the trait arguments); a type variable on
+/// the `actual` side is rigid and matches only itself. A nominal type whose applied arguments
+/// were lost during inference matches an applied pattern with the same constructor.
+fn match_impl_pattern(
+    pattern: &crate::hir::HirType,
+    actual: &crate::hir::HirType,
+    impl_generics: &[String],
+    bindings: &mut HashMap<String, crate::hir::HirType>,
+) -> bool {
+    use crate::hir::HirType as T;
+    match (pattern, actual) {
+        (T::Unknown, _) | (_, T::Unknown) => true,
+        (T::Generic(name), value) if impl_generics.contains(name) => match bindings.get(name) {
+            Some(existing) => existing == value,
+            None => {
+                bindings.insert(name.clone(), value.clone());
+                true
+            }
+        },
+        (T::Array(a), T::Array(b))
+        | (T::Iterator(a), T::Iterator(b))
+        | (T::Option(a), T::Option(b))
+        | (T::Task(a), T::Task(b)) => match_impl_pattern(a, b, impl_generics, bindings),
+        (T::HashMap(ak, av), T::HashMap(bk, bv)) | (T::Result(ak, av), T::Result(bk, bv)) => {
+            match_impl_pattern(ak, bk, impl_generics, bindings)
+                && match_impl_pattern(av, bv, impl_generics, bindings)
+        }
+        (T::Tuple(a), T::Tuple(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| match_impl_pattern(x, y, impl_generics, bindings))
+        }
+        (
+            T::Function { parameters: ap, return_type: ar },
+            T::Function { parameters: bp, return_type: br },
+        ) => {
+            ap.len() == bp.len()
+                && ap
+                    .iter()
+                    .zip(bp)
+                    .all(|(x, y)| match_impl_pattern(x, y, impl_generics, bindings))
+                && match_impl_pattern(ar, br, impl_generics, bindings)
+        }
+        (
+            T::Reference { mutable: am, inner: ai },
+            T::Reference { mutable: bm, inner: bi },
+        ) => am == bm && match_impl_pattern(ai, bi, impl_generics, bindings),
+        (
+            T::Applied { constructor: ac, arguments: aa },
+            T::Applied { constructor: bc, arguments: ba },
+        ) => {
+            aa.len() == ba.len()
+                && match_impl_pattern(ac, bc, impl_generics, bindings)
+                && aa
+                    .iter()
+                    .zip(ba)
+                    .all(|(x, y)| match_impl_pattern(x, y, impl_generics, bindings))
+        }
+        (T::Applied { constructor, .. }, T::Nominal(_)) => {
+            match_impl_pattern(constructor, actual, impl_generics, bindings)
+        }
+        (T::Nominal(_), T::Applied { constructor, .. }) => {
+            match_impl_pattern(pattern, constructor, impl_generics, bindings)
+        }
+        _ => pattern == actual,
+    }
+}
+
+/// Replaces the named generic variables that are still unresolved after substitution with
+/// `Unknown`, so a callee parameter that could not be inferred never causes a false rejection.
+fn erase_unresolved_generics(
+    ty: crate::hir::HirType,
+    names: &[String],
+) -> crate::hir::HirType {
+    let wildcard: HashMap<String, crate::hir::HirType> = names
+        .iter()
+        .map(|name| (name.clone(), crate::hir::HirType::Unknown))
+        .collect();
+    substitute_hir_generics(ty, &wildcard)
+}
+
 pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
     use crate::ast::{GenericParameter, Statement};
     use crate::hir::{HirDefinitionKind as Kind, HirType as HType};
@@ -3561,14 +3644,29 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
         }
     }
 
-    fn has_trait_impl(
+    /// Whether some `impl Trait<Args...> for Target` proves `Trait<required_arguments>` for
+    /// `actual`. The impl's target pattern and its trait-argument patterns are matched together,
+    /// so an impl's own generic parameters bind consistently across both:
+    ///
+    /// * `impl Convert<string> for StringBox` proves `Convert<string>` for `StringBox` only;
+    /// * `impl<T> Convert<T> for Wrapper` proves `Convert<X>` for every `X`;
+    /// * an implementation of `Convert<num>` never proves `Convert<string>`.
+    fn has_generic_trait_impl(
         project: &Project,
         trait_id: &crate::hir::HirDefinitionId,
-        receiver_id: &crate::hir::HirDefinitionId,
+        required_arguments: &[HType],
+        actual: &HType,
     ) -> Result<bool, String> {
         for module in &project.modules {
             for statement in &module.statements {
-                let Statement::Impl { trait_name: Some(name), type_name, .. } = statement else {
+                let Statement::Impl {
+                    trait_name: Some(name),
+                    trait_arguments,
+                    generic_parameters,
+                    type_name,
+                    ..
+                } = statement
+                else {
                     continue;
                 };
                 let implemented_trait = if let Some(id) = project.modules.iter().find_map(|owner| {
@@ -3594,16 +3692,75 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
                 if &implemented_trait != trait_id {
                     continue;
                 }
-                if resolve_hir_type_name(
+                if trait_arguments.len() != required_arguments.len() {
+                    continue;
+                }
+                let target = match resolve_hir_type_spelling(
                     project,
                     &module.name,
-                    type_name.nominal_name().unwrap_or(type_name.as_str()),
-                )?.as_ref() == Some(receiver_id) {
+                    Some(type_name.as_str()),
+                    generic_parameters,
+                ) {
+                    Ok(target) => target,
+                    Err(_) => match resolve_hir_type_name(
+                        project,
+                        &module.name,
+                        type_name.nominal_name().unwrap_or(type_name.as_str()),
+                    )? {
+                        Some(id) => HType::Nominal(id),
+                        None => continue,
+                    },
+                };
+                let mut bindings = HashMap::new();
+                if !match_impl_pattern(&target, actual, generic_parameters, &mut bindings) {
+                    continue;
+                }
+                let mut matches = true;
+                for (argument, required) in trait_arguments.iter().zip(required_arguments) {
+                    let pattern =
+                        resolve_hir_type_expr(project, &module.name, argument, generic_parameters)?;
+                    if !match_impl_pattern(&pattern, required, generic_parameters, &mut bindings) {
+                        matches = false;
+                        break;
+                    }
+                }
+                if matches {
                     return Ok(true);
                 }
             }
         }
         Ok(false)
+    }
+
+    /// The trait arguments a bound requires, resolved in the declaring module's scope and then
+    /// substituted with the bindings known at this use. Parameters that stay unresolved become
+    /// `Unknown`, which matches anything.
+    fn required_bound_arguments(
+        project: &Project,
+        module_name: &str,
+        bound: &crate::ast::GenericBound,
+        scope: &[String],
+        bindings: &HashMap<String, HType>,
+    ) -> Result<Vec<HType>, String> {
+        bound
+            .arguments
+            .iter()
+            .map(|argument| {
+                let resolved = resolve_hir_type_expr(project, module_name, argument, scope)?;
+                Ok(erase_unresolved_generics(
+                    substitute_hir_generics(resolved, bindings),
+                    scope,
+                ))
+            })
+            .collect()
+    }
+
+    fn display_bound(trait_id: &crate::hir::HirDefinitionId, required: &[HType]) -> String {
+        if required.is_empty() {
+            format!("{}.{}", trait_id.module, trait_id.name)
+        } else {
+            format!("{}.{}<{:?}>", trait_id.module, trait_id.name, required)
+        }
     }
 
     fn nominal_generic_metadata<'a>(
@@ -3630,6 +3787,7 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
         use_span: crate::span::Span,
         parameter_name: &str,
         required_trait: &crate::hir::HirDefinitionId,
+        required_arguments: &[HType],
     ) -> Result<bool, String> {
         let Some(module) = project.modules.iter().find(|module| module.name == module_name) else {
             return Ok(false);
@@ -3660,7 +3818,25 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
                     continue;
                 };
                 for bound in &parameter.bounds {
-                    if resolve_bound(project, module_name, &bound.trait_name)? == *required_trait {
+                    if resolve_bound(project, module_name, &bound.trait_name)? != *required_trait {
+                        continue;
+                    }
+                    if bound.arguments.len() != required_arguments.len() {
+                        continue;
+                    }
+                    let scope: Vec<String> = metadata.iter().map(|item| item.name.clone()).collect();
+                    let mut proves = true;
+                    for (argument, required) in bound.arguments.iter().zip(required_arguments) {
+                        let resolved = resolve_hir_type_expr(project, module_name, argument, &scope)?;
+                        let same = resolved == *required
+                            || matches!(required, HType::Unknown)
+                            || matches!(resolved, HType::Unknown);
+                        if !same {
+                            proves = false;
+                            break;
+                        }
+                    }
+                    if proves {
                         return Ok(true);
                     }
                 }
@@ -3679,11 +3855,25 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
             HType::Applied { constructor, arguments } => {
                 if let Some(type_id) = nominal_id(constructor) {
                     if let Some(metadata) = nominal_generic_metadata(project, type_id) {
+                        let scope: Vec<String> =
+                            metadata.iter().map(|item| item.name.clone()).collect();
+                        let bindings: HashMap<String, HType> = metadata
+                            .iter()
+                            .zip(arguments)
+                            .map(|(parameter, actual)| (parameter.name.clone(), actual.clone()))
+                            .collect();
                         for (parameter, actual) in metadata.iter().zip(arguments) {
                             for bound in &parameter.bounds {
                                 let trait_id = resolve_bound(project, &type_id.module, &bound.trait_name)?;
-                                let satisfied = if let Some(actual_id) = nominal_id(actual) {
-                                    has_trait_impl(project, &trait_id, actual_id)?
+                                let required = required_bound_arguments(
+                                    project,
+                                    &type_id.module,
+                                    bound,
+                                    &scope,
+                                    &bindings,
+                                )?;
+                                let satisfied = if nominal_id(actual).is_some() {
+                                    has_generic_trait_impl(project, &trait_id, &required, actual)?
                                 } else if let HType::Generic(generic_name) = actual {
                                     generic_parameter_has_bound(
                                         project,
@@ -3691,14 +3881,16 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
                                         use_span,
                                         generic_name,
                                         &trait_id,
+                                        &required,
                                     )?
                                 } else {
                                     false
                                 };
                                 if !satisfied {
                                     return Err(format!(
-                                        "type argument {:?} does not satisfy trait '{}.{}' required by '{}.{}<{}>'",
-                                        actual, trait_id.module, trait_id.name,
+                                        "type argument {:?} does not satisfy trait '{}' required by '{}.{}<{}>'",
+                                        actual,
+                                        display_bound(&trait_id, &required),
                                         type_id.module, type_id.name, parameter.name
                                     ));
                                 }
@@ -3948,10 +4140,20 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
             };
             for bound in &parameter.bounds {
                 let trait_id = resolve_bound(project, &call.declaration.module, &bound.trait_name)?;
-                if !has_trait_impl(project, &trait_id, actual_id)? {
+                let required = required_bound_arguments(
+                    project,
+                    &call.declaration.module,
+                    bound,
+                    &call.generic_parameters,
+                    &substitutions,
+                )?;
+                if !has_generic_trait_impl(project, &trait_id, &required, actual_type)? {
                     return Err(format!(
-                        "type '{}.{}' does not implement trait '{}.{}' required by generic parameter '{}' at call site",
-                        actual_id.module, actual_id.name, trait_id.module, trait_id.name, parameter.name
+                        "type '{}.{}' does not implement trait '{}' required by generic parameter '{}' at call site",
+                        actual_id.module,
+                        actual_id.name,
+                        display_bound(&trait_id, &required),
+                        parameter.name
                     ));
                 }
             }
@@ -4078,6 +4280,8 @@ pub fn validate_hir_trait_implementations(
         for statement in &module.statements {
             if let Statement::Impl {
                 trait_name: Some(trait_name),
+                trait_arguments,
+                generic_parameters: impl_generic_parameters,
                 type_name,
                 methods,
                 ..
@@ -4101,7 +4305,14 @@ pub fn validate_hir_trait_implementations(
                             type_name, module.name
                         )
                     })?;
-                if !implemented_pairs.insert((trait_id.clone(), receiver_id.clone())) {
+                // `impl Convert<string> for X` and `impl Convert<num> for X` are distinct
+                // implementations; only the same trait *with the same arguments* is a duplicate.
+                // Overlap between generic argument patterns is checked by the type checker.
+                if !implemented_pairs.insert((
+                    trait_id.clone(),
+                    receiver_id.clone(),
+                    format!("{:?}", trait_arguments),
+                )) {
                     return Err(format!(
                         "duplicate implementation of trait '{}.{}' for '{}.{}'",
                         trait_id.module, trait_id.name, receiver_id.module, receiver_id.name
@@ -4130,6 +4341,73 @@ pub fn validate_hir_trait_implementations(
                             trait_id.module, trait_id.name
                         )
                     })?;
+                // A generic trait's method signatures are written in terms of its own parameters
+                // (`trait Convert<T>`: `fn convert(value: T) -> T`). Bind each parameter to the
+                // impl's trait argument (resolved in the impl's scope) before comparing, so
+                // `impl Convert<string> for X` is checked against `fn convert(value: string) -> string`.
+                let trait_generic_names: Vec<String> = project
+                    .modules
+                    .iter()
+                    .find(|candidate| candidate.name == trait_id.module)
+                    .and_then(|owner| {
+                        owner.statements.iter().find_map(|candidate| match candidate {
+                            Statement::Trait { name, generic_parameters, .. }
+                                if name == &trait_id.name =>
+                            {
+                                Some(generic_parameters.clone())
+                            }
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                let mut trait_bindings: HashMap<String, crate::hir::HirType> = HashMap::new();
+                for (parameter, argument) in trait_generic_names.iter().zip(trait_arguments) {
+                    trait_bindings.insert(
+                        parameter.clone(),
+                        resolve_hir_type_expr(project, &module.name, argument, impl_generic_parameters)?,
+                    );
+                }
+                let signature_matches = |expected_type: &str, actual_type: &str| -> bool {
+                    if trait_generic_names.is_empty()
+                        || expected_type == "Self"
+                        || actual_type == "Self"
+                    {
+                        return nominal_or_spelling_type_matches(
+                            project,
+                            &trait_id.module,
+                            expected_type,
+                            &module.name,
+                            actual_type,
+                            &receiver_id,
+                        );
+                    }
+                    let expected = resolve_hir_type_spelling(
+                        project,
+                        &trait_id.module,
+                        Some(expected_type),
+                        &trait_generic_names,
+                    );
+                    let actual = resolve_hir_type_spelling(
+                        project,
+                        &module.name,
+                        Some(actual_type),
+                        impl_generic_parameters,
+                    );
+                    match (expected, actual) {
+                        (Ok(expected), Ok(actual)) => {
+                            let expected = substitute_hir_generics(expected, &trait_bindings);
+                            match_impl_pattern(&expected, &actual, &[], &mut HashMap::new())
+                        }
+                        _ => nominal_or_spelling_type_matches(
+                            project,
+                            &trait_id.module,
+                            expected_type,
+                            &module.name,
+                            actual_type,
+                            &receiver_id,
+                        ),
+                    }
+                };
                 for required in trait_decl {
                     // `self` is an ABI receiver, not a user-visible trait argument.
                     // Accept both implicit receivers (`fn read()`) and explicit
@@ -4202,14 +4480,7 @@ pub fn validate_hir_trait_implementations(
                                 actual.type_name.as_deref(),
                             ) {
                                 (Some(expected_type), Some(actual_type)) => {
-                                    nominal_or_spelling_type_matches(
-                                        project,
-                                        &trait_id.module,
-                                        expected_type,
-                                        &module.name,
-                                        actual_type,
-                                        &receiver_id,
-                                    )
+                                    signature_matches(expected_type, actual_type)
                                 }
                                 (None, None) => true,
                                 _ => false,
@@ -4217,14 +4488,9 @@ pub fn validate_hir_trait_implementations(
                         );
                         let returns_match =
                             match (required.return_type.as_deref(), return_type.as_deref()) {
-                                (Some(expected), Some(actual)) => nominal_or_spelling_type_matches(
-                                    project,
-                                    &trait_id.module,
-                                    expected,
-                                    &module.name,
-                                    actual,
-                                    &receiver_id,
-                                ),
+                                (Some(expected), Some(actual)) => {
+                                    signature_matches(expected, actual)
+                                }
                                 (None, None) => true,
                                 _ => false,
                             };
