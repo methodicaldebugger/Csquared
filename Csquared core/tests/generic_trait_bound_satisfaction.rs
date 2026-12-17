@@ -166,7 +166,7 @@ main:
 "
     ));
     assert!(
-        error.contains("does not satisfy trait") && error.contains("Convert"),
+        error.contains("does not implement trait") && error.contains("Convert"),
         "unexpected diagnostic: {error}"
     );
 }
@@ -195,7 +195,7 @@ main:
 "
     ));
     assert!(
-        error.contains("does not satisfy trait") && error.contains("Convert"),
+        error.contains("does not implement trait") && error.contains("Convert"),
         "unexpected diagnostic: {error}"
     );
 }

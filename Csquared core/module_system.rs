@@ -3438,6 +3438,50 @@ pub fn backend_enum_variant_definition_id(
 /// Generic substitutions come from the structured HIR call signature; bounds
 /// come from C1.1/C1.2a parameter metadata rather than reconstructing parameter
 /// ownership from impl-name subtraction.
+/// Source-like rendering of a HIR type for diagnostics (`Option<string>`, `num[]`, `m.Box<num>`).
+fn display_hir_type(ty: &crate::hir::HirType) -> String {
+    use crate::hir::HirType as T;
+    let list = |items: &[T]| {
+        items
+            .iter()
+            .map(display_hir_type)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match ty {
+        T::Num => "num".to_string(),
+        T::Float => "float".to_string(),
+        T::Bool => "bool".to_string(),
+        T::String => "string".to_string(),
+        T::Void => "void".to_string(),
+        T::File => "File".to_string(),
+        T::TcpStream => "TcpStream".to_string(),
+        T::Array(inner) => format!("{}[]", display_hir_type(inner)),
+        T::Tuple(items) => format!("({})", list(items)),
+        T::Function { parameters, return_type } => {
+            format!("fn({}) -> {}", list(parameters), display_hir_type(return_type))
+        }
+        T::Reference { mutable, inner } => {
+            format!("&{}{}", if *mutable { "mut " } else { "" }, display_hir_type(inner))
+        }
+        T::Iterator(inner) => format!("Iterator<{}>", display_hir_type(inner)),
+        T::HashMap(key, value) => {
+            format!("HashMap<{}, {}>", display_hir_type(key), display_hir_type(value))
+        }
+        T::Option(inner) => format!("Option<{}>", display_hir_type(inner)),
+        T::Result(ok, error) => {
+            format!("Result<{}, {}>", display_hir_type(ok), display_hir_type(error))
+        }
+        T::Task(inner) => format!("Task<{}>", display_hir_type(inner)),
+        T::Nominal(id) => format!("{}.{}", id.module, id.name),
+        T::Applied { constructor, arguments } => {
+            format!("{}<{}>", display_hir_type(constructor), list(arguments))
+        }
+        T::Generic(name) => name.clone(),
+        T::Unknown => "_".to_string(),
+    }
+}
+
 /// Matches an impl-header type pattern against a concrete type. Only the impl's own generic
 /// parameters bind (consistently across the target and the trait arguments); a type variable on
 /// the `actual` side is rigid and matches only itself. A nominal type whose applied arguments
@@ -3755,11 +3799,126 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
             .collect()
     }
 
+    /// The trait-argument lists of every `impl Trait<..> for Target` whose target matches `actual`,
+    /// rendered as `Trait<args>`. Used to explain a rejection: a type can implement a generic
+    /// trait for other arguments without satisfying the one that is required.
+    fn matching_impl_arguments(
+        project: &Project,
+        trait_id: &crate::hir::HirDefinitionId,
+        actual: &HType,
+    ) -> Result<Vec<String>, String> {
+        let mut found = Vec::new();
+        for module in &project.modules {
+            for statement in &module.statements {
+                let Statement::Impl {
+                    trait_name: Some(name),
+                    trait_arguments,
+                    generic_parameters,
+                    type_name,
+                    ..
+                } = statement
+                else {
+                    continue;
+                };
+                let implemented = if let Some(id) = project.modules.iter().find_map(|owner| {
+                    owner.statements.iter().find_map(|candidate| match candidate {
+                        Statement::Trait { name: source_name, .. }
+                            if source_name == name || mangle_trait(&owner.name, source_name).as_str() == name.as_str() =>
+                        {
+                            Some(crate::hir::HirDefinitionId::new(
+                                &owner.name,
+                                source_name,
+                                Kind::Trait,
+                            ))
+                        }
+                        _ => None,
+                    })
+                }) {
+                    id
+                } else if let Some((qualifier, local_name)) = name.split_once('.') {
+                    resolve_qualified_definition(project, &module.name, qualifier, local_name, Kind::Trait)?
+                } else {
+                    resolve_unqualified_definition(project, &module.name, name, Kind::Trait)?
+                };
+                if &implemented != trait_id {
+                    continue;
+                }
+                let target = match resolve_hir_type_spelling(
+                    project,
+                    &module.name,
+                    Some(type_name.as_str()),
+                    generic_parameters,
+                ) {
+                    Ok(target) => target,
+                    Err(_) => continue,
+                };
+                if !match_impl_pattern(&target, actual, generic_parameters, &mut HashMap::new()) {
+                    continue;
+                }
+                let arguments = trait_arguments
+                    .iter()
+                    .map(|argument| {
+                        resolve_hir_type_expr(project, &module.name, argument, generic_parameters)
+                            .map(|resolved| display_hir_type(&resolved))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                found.push(if arguments.is_empty() {
+                    trait_id.name.clone()
+                } else {
+                    format!("{}<{}>", trait_id.name, arguments.join(", "))
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// The one diagnostic for an unsatisfied bound, shared by call sites and generic type
+    /// applications: which type, which trait (with arguments), which parameter of which
+    /// declaration requires it, and why the type does not qualify.
+    fn unsatisfied_bound_message(
+        project: &Project,
+        actual: &HType,
+        trait_id: &crate::hir::HirDefinitionId,
+        required: &[HType],
+        parameter: &str,
+        owner: &str,
+        site: &str,
+    ) -> Result<String, String> {
+        let implemented = matching_impl_arguments(project, trait_id, actual)?;
+        let reason = if implemented.is_empty() {
+            format!(
+                "no implementation of '{}.{}' exists for this type",
+                trait_id.module, trait_id.name
+            )
+        } else {
+            format!(
+                "it implements '{}.{}' only as {}",
+                trait_id.module,
+                trait_id.name,
+                implemented.join(", ")
+            )
+        };
+        Ok(format!(
+            "type '{}' does not implement trait '{}' required by generic parameter '{}' of '{}'{} ({})",
+            display_hir_type(actual),
+            display_bound(trait_id, required),
+            parameter,
+            owner,
+            site,
+            reason
+        ))
+    }
+
     fn display_bound(trait_id: &crate::hir::HirDefinitionId, required: &[HType]) -> String {
         if required.is_empty() {
             format!("{}.{}", trait_id.module, trait_id.name)
         } else {
-            format!("{}.{}<{:?}>", trait_id.module, trait_id.name, required)
+            format!(
+                "{}.{}<{}>",
+                trait_id.module,
+                trait_id.name,
+                required.iter().map(display_hir_type).collect::<Vec<_>>().join(", ")
+            )
         }
     }
 
@@ -3887,12 +4046,15 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
                                     false
                                 };
                                 if !satisfied {
-                                    return Err(format!(
-                                        "type argument {:?} does not satisfy trait '{}' required by '{}.{}<{}>'",
+                                    return Err(unsatisfied_bound_message(
+                                        project,
                                         actual,
-                                        display_bound(&trait_id, &required),
-                                        type_id.module, type_id.name, parameter.name
-                                    ));
+                                        &trait_id,
+                                        &required,
+                                        &parameter.name,
+                                        &format!("{}.{}", type_id.module, type_id.name),
+                                        "",
+                                    )?);
                                 }
                             }
                         }
@@ -4135,9 +4297,9 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
             let Some(actual_type) = substitutions.get(&parameter.name) else {
                 continue;
             };
-            let Some(actual_id) = nominal_id(actual_type) else {
+            if nominal_id(actual_type).is_none() {
                 continue;
-            };
+            }
             for bound in &parameter.bounds {
                 let trait_id = resolve_bound(project, &call.declaration.module, &bound.trait_name)?;
                 let required = required_bound_arguments(
@@ -4148,13 +4310,15 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
                     &substitutions,
                 )?;
                 if !has_generic_trait_impl(project, &trait_id, &required, actual_type)? {
-                    return Err(format!(
-                        "type '{}.{}' does not implement trait '{}' required by generic parameter '{}' at call site",
-                        actual_id.module,
-                        actual_id.name,
-                        display_bound(&trait_id, &required),
-                        parameter.name
-                    ));
+                    return Err(unsatisfied_bound_message(
+                        project,
+                        actual_type,
+                        &trait_id,
+                        &required,
+                        &parameter.name,
+                        &format!("{}.{}", call.declaration.module, call.declaration.name),
+                        " at call site",
+                    )?);
                 }
             }
         }
