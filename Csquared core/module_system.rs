@@ -3171,7 +3171,18 @@ pub fn resolve_hir_method_by_id(
             receiver_id.name, method_name
         ));
     }
-    match trait_methods.as_slice() {
+    // Multiple implementations of the same generic trait may differ only
+    // in trait arguments (for example `Convert<string>` and `Convert<num>`).
+    // They share the trait declaration's HIR method identity; concrete
+    // implementation selection is performed by the type checker using the
+    // receiver and method argument types. Collapse those repeated identities.
+    let mut unique_trait_methods = Vec::new();
+    for method in trait_methods {
+        if !unique_trait_methods.contains(&method) {
+            unique_trait_methods.push(method);
+        }
+    }
+    match unique_trait_methods.as_slice() {
         [method] => Ok(method.clone()),
         [] => Err(format!(
             "type '{}.{}' has no method '{}' in the visible impl set",
@@ -4297,9 +4308,6 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
             let Some(actual_type) = substitutions.get(&parameter.name) else {
                 continue;
             };
-            if nominal_id(actual_type).is_none() {
-                continue;
-            }
             for bound in &parameter.bounds {
                 let trait_id = resolve_bound(project, &call.declaration.module, &bound.trait_name)?;
                 let required = required_bound_arguments(
@@ -4309,7 +4317,43 @@ pub fn validate_hir_generic_bounds(project: &Project) -> Result<(), String> {
                     &call.generic_parameters,
                     &substitutions,
                 )?;
-                if !has_generic_trait_impl(project, &trait_id, &required, actual_type)? {
+
+                // A generic caller cannot be treated like a concrete nominal type here.
+                // Its own declaration must prove the callee's requirement. This is the
+                // crucial transitive step for code such as:
+                //
+                //   fn inner<U: Convert<string>>(value: U) { ... }
+                //   fn outer<T: Convert<string>>(value: T) { inner(value) }
+                //
+                // The caller's bound is checked in the caller's lexical declaration,
+                // using the call span to locate that declaration's generic metadata.
+                let satisfied = match actual_type {
+                    HType::Generic(caller_parameter) => generic_parameter_has_bound(
+                        project,
+                        &call.module,
+                        call.span,
+                        caller_parameter,
+                        &trait_id,
+                        &required,
+                    )?,
+                    _ if nominal_id(actual_type).is_some() => {
+                        has_generic_trait_impl(project, &trait_id, &required, actual_type)?
+                    }
+                    // Unknown types are intentionally not rejected here: inference may
+                    // not have enough information to prove or disprove the requirement.
+                    _ => true,
+                };
+
+                if !satisfied {
+                    if let HType::Generic(caller_parameter) = actual_type {
+                        return Err(format!(
+                            "generic parameter '{}' does not prove trait '{}' required by generic parameter '{}' of '{}' at call site (the caller's declaration does not include a matching bound)",
+                            caller_parameter,
+                            display_bound(&trait_id, &required),
+                            parameter.name,
+                            format!("{}.{}", call.declaration.module, call.declaration.name),
+                        ));
+                    }
                     return Err(unsatisfied_bound_message(
                         project,
                         actual_type,
@@ -7275,6 +7319,31 @@ fn collect_resolved_calls_in_expression(
                         format!("method owner module '{}' is missing", declaration.module)
                     })?;
                 let mut found = None;
+                // Keep the first receiver-compatible candidate as a fallback.
+                // If every candidate's method arguments fail to unify, the
+                // normal validation below must report the concrete argument
+                // type mismatch (for example, inconsistent uses of one method
+                // generic parameter), rather than incorrectly saying the
+                // method is unavailable. A later candidate with matching
+                // arguments still takes precedence.
+                let mut receiver_match_fallback = None;
+                // A generic trait may be implemented more than once for the
+                // same nominal receiver, with disjoint trait arguments. The HIR
+                // method declaration identity is shared by those impls, so use
+                // the call's actual argument types to select the implementation
+                // before validating its signature (rather than taking the first
+                // impl encountered in module order).
+                let actual_argument_hir_types = arguments
+                    .iter()
+                    .map(|argument| {
+                        infer_hir_structural_type_with_locals(
+                            project,
+                            module,
+                            argument,
+                            structural_environment,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 for statement in &owner.statements {
                     if let crate::ast::Statement::Impl {
                         trait_name,
@@ -7343,6 +7412,54 @@ fn collect_resolved_calls_in_expression(
                             } = method_statement
                             {
                                 if name == method {
+                                    let has_explicit_self = parameters
+                                        .first()
+                                        .is_some_and(|parameter| parameter.name == "self");
+                                    let user_parameters = if has_explicit_self {
+                                        &parameters[1..]
+                                    } else {
+                                        parameters.as_slice()
+                                    };
+                                    if user_parameters.len() != arguments.len() {
+                                        continue;
+                                    }
+                                    let candidate_parameter_types = user_parameters
+                                        .iter()
+                                        .map(|parameter| {
+                                            resolve_hir_type_spelling(
+                                                project,
+                                                &owner.name,
+                                                parameter.type_name.as_deref(),
+                                                generic_parameters,
+                                            )
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    let mut method_bindings = candidate_bindings.clone();
+                                    let arguments_match = candidate_parameter_types
+                                        .iter()
+                                        .zip(&actual_argument_hir_types)
+                                        .all(|(expected, actual)| {
+                                            unify_hir_call_type(
+                                                expected,
+                                                actual,
+                                                &mut method_bindings,
+                                            )
+                                        });
+                                    if !arguments_match {
+                                        if receiver_match_fallback.is_none() {
+                                            receiver_match_fallback = Some((
+                                                generic_parameters,
+                                                generic_parameter_metadata,
+                                                parameters,
+                                                return_type,
+                                                is_async,
+                                                impl_generic_parameters,
+                                                type_name,
+                                                method_bindings,
+                                            ));
+                                        }
+                                        continue;
+                                    }
                                     found = Some((
                                         generic_parameters,
                                         generic_parameter_metadata,
@@ -7351,7 +7468,7 @@ fn collect_resolved_calls_in_expression(
                                         is_async,
                                         impl_generic_parameters,
                                         type_name,
-                                        candidate_bindings,
+                                        method_bindings,
                                     ));
                                     break;
                                 }
@@ -7371,7 +7488,7 @@ fn collect_resolved_calls_in_expression(
                     impl_generic_parameters,
                     _impl_target_annotation,
                     mut generic_bindings,
-                )) = found
+                )) = found.or(receiver_match_fallback)
                 else {
                     return Err(format!(
                         "Method '{}::{}' is not available for receiver type {:?}",
@@ -8717,6 +8834,7 @@ fn infer_hir_structural_type_with_locals(
                 _ => return Ok(T::Unknown),
             };
             let identity = resolve_hir_method_by_id(project, module, &receiver, method)?;
+            let mut argument_mismatch: Option<String> = None;
             let Some(owner) = project
                 .modules
                 .iter()
@@ -8724,7 +8842,7 @@ fn infer_hir_structural_type_with_locals(
             else {
                 return Ok(T::Unknown);
             };
-            for statement in &owner.statements {
+            'impl_candidates: for statement in &owner.statements {
                 let impl_data = match statement {
                     Statement::Impl {
                         trait_name,
@@ -8844,12 +8962,21 @@ fn infer_hir_structural_type_with_locals(
                             argument,
                             environment,
                         )?;
-                        if !unify_hir_call_type(&expected, &actual, &mut bindings) {
-                            return Err(format!(
+                        let mut next_bindings = bindings.clone();
+                        if !unify_hir_call_type(&expected, &actual, &mut next_bindings) {
+                            // Keep searching other trait-argument instantiations, but
+                            // retain a useful type error if none of them accepts the call.
+                            // Use the bindings established by earlier parameters so a
+                            // repeated method generic (U, U) reports the concrete type.
+                            let expected_for_error =
+                                substitute_hir_generics(expected.clone(), &bindings);
+                            argument_mismatch.get_or_insert_with(|| format!(
                                 "Type mismatch: argument to method '{}' has type {:?}, expected {:?}",
-                                method, actual, expected
+                                method, actual, expected_for_error
                             ));
+                            continue 'impl_candidates;
                         }
+                        bindings = next_bindings;
                     }
                     let result = if return_type.as_deref() == Some("Self") {
                         T::Nominal(receiver.clone())
@@ -8864,10 +8991,10 @@ fn infer_hir_structural_type_with_locals(
                     return Ok(substitute_hir_generics(result, &bindings));
                 }
             }
-            Err(format!(
+            Err(argument_mismatch.unwrap_or_else(|| format!(
                 "Method '{}' is not available for receiver type {:?}",
                 method, receiver_type
-            ))
+            )))
         }
         _ => infer_hir_structural_type(project, module, expression, &HashMap::new()),
     }

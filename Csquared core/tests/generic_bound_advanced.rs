@@ -286,6 +286,77 @@ fn a_bound_may_nest_another_generic_parameter() {
     assert_unsatisfied(&error, "Convert<Option<string>>");
 }
 
+// ------------------------------------------------ caller-side generic bound propagation
+
+#[test]
+fn caller_generic_parameter_must_prove_the_callees_bound() {
+    accepted(
+        "fn inner<U: Convert<string>>(item: U) -> num:
+    return 1
+
+fn outer<T: Convert<string>>(item: T) -> num:
+    return inner(item)
+
+main:
+    print(1)
+",
+    );
+
+    let error = rejected(
+        "fn inner<U: Convert<string>>(item: U) -> num:
+    return 1
+
+fn outer<T>(item: T) -> num:
+    return inner(item)
+
+main:
+    print(1)
+",
+    );
+    assert!(
+        error.contains("generic parameter 'T' does not prove trait")
+            && error.contains("Convert<string>")
+            && error.contains("inner")
+            && error.contains("at call site"),
+        "unexpected caller-bound diagnostic: {error}"
+    );
+}
+
+#[test]
+fn caller_generic_parameter_must_prove_the_exact_trait_arguments() {
+    let error = rejected(
+        "fn inner<U: Convert<string>>(item: U) -> num:
+    return 1
+
+fn outer<T: Convert<num>>(item: T) -> num:
+    return inner(item)
+
+main:
+    print(1)
+",
+    );
+    assert!(
+        error.contains("generic parameter 'T' does not prove trait")
+            && error.contains("Convert<string>"),
+        "a different trait argument must not satisfy the callee: {error}"
+    );
+}
+
+#[test]
+fn caller_where_clause_can_prove_the_callees_bound() {
+    accepted(
+        "fn inner<U: Convert<Option<string>>>(item: U) -> num:
+    return 1
+
+fn outer<T>(item: T) -> num where T: Convert<Option<string>>:
+    return inner(item)
+
+main:
+    print(1)
+",
+    );
+}
+
 // ------------------------------------------------------------- consistent diagnostics
 
 #[test]

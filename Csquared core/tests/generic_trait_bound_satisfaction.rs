@@ -280,3 +280,29 @@ fn generic_trait_bounds_reject_the_wrong_argument_across_modules() {
     let error = fusion::compile_project(p.entry()).unwrap_err();
     assert_unsatisfied(&error);
 }
+
+#[test]
+fn one_type_can_implement_the_same_generic_trait_for_multiple_arguments() {
+    let program = compile(
+        "struct Dual:\n    marker: num\n\nimpl Convert<string> for Dual:\n    fn convert(self: Dual, value: string) -> string:\n        return value\n\nimpl Convert<num> for Dual:\n    fn convert(self: Dual, value: num) -> num:\n        return value\n\nfn require_both<T: Convert<string> + Convert<num>>(item: T) -> num:\n    return 7\n\nmain:\n    let item = Dual { marker: 0 }\n    print(require_both(item))\n    print(item.convert(\"text\"))\n    print(item.convert(42))\n",
+    )
+    .expect("one receiver can implement Convert<string> and Convert<num>");
+
+    let mut interpreter = fusion::interpreter::Interpreter::new();
+    interpreter.execute(&program);
+    assert_eq!(
+        interpreter.output(),
+        &["7".to_string(), "text".to_string(), "42".to_string()]
+    );
+}
+
+#[test]
+fn overlapping_instantiations_of_the_same_generic_trait_remain_rejected() {
+    let error = rejected(
+        "struct Dual:\n    marker: num\n\nimpl Convert<T> for Dual:\n    fn convert(self: Dual, value: T) -> T:\n        return value\n\nimpl Convert<string> for Dual:\n    fn convert(self: Dual, value: string) -> string:\n        return value\n\nmain:\n    print(1)\n",
+    );
+    assert!(
+        error.contains("Overlapping") || error.contains("overlapping"),
+        "overlapping trait instantiations must still be rejected: {error}"
+    );
+}

@@ -149,6 +149,9 @@ pub struct Function {
 #[derive(Debug, Clone)]
 struct SpecializedMethod {
     target_pattern: Type,
+    /// Explicit method-argument patterns distinguish different instantiations
+    /// of the same generic trait for one receiver type.
+    parameter_patterns: Vec<Type>,
     function: Function,
 }
 
@@ -512,6 +515,7 @@ impl Interpreter {
         receiver_name: &str,
         method: &str,
         receiver: &Value,
+        arguments: &[Value],
     ) -> Option<Result<Function, String>> {
         let candidates = if let Some(type_id) = self.type_definition_ids.get(receiver_name) {
             self.specialized_methods_by_type_id
@@ -524,12 +528,21 @@ impl Interpreter {
         let matching: Vec<&SpecializedMethod> = candidates
             .iter()
             .filter(|candidate| {
+                if candidate.parameter_patterns.len() != arguments.len() {
+                    return false;
+                }
                 let mut substitutions = HashMap::new();
-                Self::unify_runtime_generic_pattern(
+                if !Self::unify_runtime_generic_pattern(
                     &candidate.target_pattern,
                     &actual,
                     &mut substitutions,
-                )
+                ) {
+                    return false;
+                }
+                candidate.parameter_patterns.iter().zip(arguments).all(|(pattern, value)| {
+                    let argument_type = self.runtime_type_of_value(value);
+                    Self::unify_runtime_generic_pattern(pattern, &argument_type, &mut substitutions)
+                })
             })
             .collect();
         match matching.as_slice() {
@@ -1878,6 +1891,15 @@ impl Interpreter {
                             generic_parameters: generic_parameters.clone(),
                             is_async: *is_async,
                         };
+                        let parameter_patterns: Vec<Type> = parameters
+                            .iter()
+                            .skip(1)
+                            .map(|parameter| {
+                                parameter.type_name.as_deref()
+                                    .map(|name| self.type_from_name_with_generics(name, generic_parameters))
+                                    .unwrap_or(Type::Unknown)
+                            })
+                            .collect();
                         let is_inherent = trait_name.is_none();
                         let mut register_candidate = true;
                         if let Some(type_id) = self.type_definition_ids.get(receiver_name).cloned() {
@@ -1899,6 +1921,7 @@ impl Interpreter {
                                     .or_default()
                                     .push(SpecializedMethod {
                                         target_pattern: target_pattern.clone(),
+                                        parameter_patterns: parameter_patterns.clone(),
                                         function: function.clone(),
                                     });
                                 // Compatibility fallback for code paths which still use
@@ -1911,6 +1934,7 @@ impl Interpreter {
                                 .or_default()
                                 .push(SpecializedMethod {
                                     target_pattern: target_pattern.clone(),
+                                    parameter_patterns: parameter_patterns.clone(),
                                     function: function.clone(),
                                 });
                         }
@@ -3507,7 +3531,14 @@ impl Interpreter {
             | Value::Enum {
                 enum_name: name, ..
             } => {
-                let specialized = self.resolve_specialized_method(&name, method, &object_value);
+                let evaluated_arguments: Vec<Value> =
+                    arguments.iter().map(|argument| self.evaluate(argument)).collect();
+                let specialized = self.resolve_specialized_method(
+                    &name,
+                    method,
+                    &object_value,
+                    &evaluated_arguments,
+                );
                 let function = match specialized {
                     Some(Ok(function)) => function,
                     Some(Err(message)) => panic!("{}", message),
@@ -3534,7 +3565,7 @@ impl Interpreter {
                 if has_receiver_parameter {
                     values.push(object_value);
                 }
-                values.extend(arguments.iter().map(|a| self.evaluate(a)));
+                values.extend(evaluated_arguments);
                 self.invoke_function(&format!("{}.{}", name, method), &function, values)
             }
             _ => panic!("Type has no method '{}'", method),

@@ -43,6 +43,10 @@ pub struct FunctionType {
 #[derive(Debug, Clone)]
 pub struct MethodImplCandidate {
     pub target_pattern: Type,
+    /// Trait arguments distinguish implementations of the same generic trait
+    /// for the same receiver. Inherent methods have no trait arguments.
+    pub trait_argument_patterns: Vec<Type>,
+    pub is_trait_impl: bool,
     pub signature: FunctionType,
     pub impl_generic_parameters: Vec<String>,
     /// The method's own generic parameters (declared on the method, not supplied by the impl),
@@ -3059,16 +3063,47 @@ impl TypeChecker {
                     .map(|definition| definition.generic_parameters.clone())
                     .or_else(|| self.enum_definition(&type_name).map(|definition| definition.generic_parameters.clone()))
                     .unwrap_or_default();
+                // Infer the explicit arguments once. When a type implements the
+                // same generic trait for multiple argument lists, the receiver
+                // alone no longer identifies the implementation; the method
+                // signature (which contains the trait parameters) participates
+                // in candidate selection as well.
+                let inferred_argument_types = arguments
+                    .iter()
+                    .map(|argument| self.infer_expression(argument))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let selected_candidate = if let Some(candidates) =
                     self.environment.method_impl_candidates.get(&candidate_key)
                 {
                     let matching: Vec<_> = candidates.iter().filter_map(|candidate| {
+                        if candidate.signature.parameters.len() != arguments.len() + 1 {
+                            return None;
+                        }
                         let mut substitutions = HashMap::new();
-                        Self::match_impl_target_pattern(
+                        if !Self::match_impl_target_pattern(
                             &candidate.target_pattern,
                             &inferred_object_type,
                             &mut substitutions,
-                        ).then_some((candidate.clone(), substitutions))
+                        ) {
+                            return None;
+                        }
+                        for (parameter, found) in candidate
+                            .signature
+                            .parameters
+                            .iter()
+                            .skip(1)
+                            .zip(&inferred_argument_types)
+                        {
+                            let expected = self.substitute_generic_type(parameter, &substitutions);
+                            if !Self::unify_function_value_type(&expected, found, &mut substitutions) {
+                                return None;
+                            }
+                            let specialized = self.substitute_generic_type(parameter, &substitutions);
+                            if !self.types_compatible(&specialized, found) {
+                                return None;
+                            }
+                        }
+                        Some((candidate.clone(), substitutions))
                     }).collect();
                     match matching.as_slice() {
                         [(candidate, substitutions)] => {
@@ -3077,7 +3112,7 @@ impl TypeChecker {
                         [] => {
                             return Err(FusionError::Syntax {
                                 message: format!(
-                                    "Method '{}.{}' is not available for receiver type '{}'",
+                                    "No implementation of '{}.{}' accepts the receiver '{}' and supplied argument types",
                                     type_name, method, inferred_object_type.name()
                                 ),
                                 span,
@@ -3086,7 +3121,7 @@ impl TypeChecker {
                         _ => {
                             return Err(FusionError::Syntax {
                                 message: format!(
-                                    "Ambiguous implementations of '{}.{}' for receiver type '{}'",
+                                    "Ambiguous implementations of '{}.{}' for receiver type '{}' and supplied argument types",
                                     type_name, method, inferred_object_type.name()
                                 ),
                                 span,
@@ -3175,9 +3210,15 @@ impl TypeChecker {
                     }
                 }
 
-                for (parameter, argument) in signature.parameters.iter().skip(1).zip(arguments) {
+                for ((parameter, argument), found) in signature
+                    .parameters
+                    .iter()
+                    .skip(1)
+                    .zip(arguments)
+                    .zip(&inferred_argument_types)
+                {
                     let expected = self.substitute_generic_type(parameter, &substitutions);
-                    let found = self.infer_expression(argument)?;
+                    let found = found.clone();
                     // Infer method-level generic parameters recursively through
                     // arrays, tuples, functions and applied nominal types. Impl
                     // parameters are already bound by the receiver and therefore
@@ -4945,7 +4986,13 @@ impl TypeChecker {
                             .cloned()
                             .unwrap_or_default();
                         for existing in &existing_candidates {
-                            if existing.target_pattern == target_pattern {
+                            let duplicate = if existing.is_trait_impl && trait_name.is_some() {
+                                existing.target_pattern == target_pattern
+                                    && existing.trait_argument_patterns == trait_argument_patterns
+                            } else {
+                                existing.target_pattern == target_pattern
+                            };
+                            if duplicate {
                                 return Err(FusionError::Syntax {
                                     message: format!(
                                         "Duplicate implementation of method '{}.{}' for target '{}'",
@@ -4954,15 +5001,42 @@ impl TypeChecker {
                                     span: *span,
                                 });
                             }
-                            if Self::check_impl_target_overlap(
-                                &existing.target_pattern,
-                                &target_pattern,
-                            ) {
-                                return Err(FusionError::Syntax {
-                                    message: format!(
+                            // Generic trait implementations are distinct when
+                            // their combined (receiver, trait arguments) patterns
+                            // are disjoint. Inherent methods retain receiver-only
+                            // coherence because they have no trait selection key.
+                            let overlaps = if existing.is_trait_impl && trait_name.is_some() {
+                                let existing_pattern = Type::Tuple(
+                                    std::iter::once(existing.target_pattern.clone())
+                                        .chain(existing.trait_argument_patterns.iter().cloned())
+                                        .collect(),
+                                );
+                                let current_pattern = Type::Tuple(
+                                    std::iter::once(target_pattern.clone())
+                                        .chain(trait_argument_patterns.iter().cloned())
+                                        .collect(),
+                                );
+                                Self::check_impl_target_overlap(&existing_pattern, &current_pattern)
+                            } else {
+                                Self::check_impl_target_overlap(
+                                    &existing.target_pattern,
+                                    &target_pattern,
+                                )
+                            };
+                            if overlaps {
+                                let message = if existing.is_trait_impl && trait_name.is_some() {
+                                    format!(
+                                        "Overlapping implementations of method '{}.{}' for target '{}' and the supplied trait arguments",
+                                        type_name, name, target_pattern.name()
+                                    )
+                                } else {
+                                    format!(
                                         "Overlapping generic impl targets for method '{}.{}': '{}' overlaps '{}'",
                                         type_name, name, existing.target_pattern.name(), target_pattern.name()
-                                    ),
+                                    )
+                                };
+                                return Err(FusionError::Syntax {
+                                    message,
                                     span: *span,
                                 });
                             }
@@ -4972,6 +5046,8 @@ impl TypeChecker {
                             .or_default()
                             .push(MethodImplCandidate {
                                 target_pattern: target_pattern.clone(),
+                                trait_argument_patterns: trait_argument_patterns.clone(),
+                                is_trait_impl: trait_name.is_some(),
                                 signature: signature.clone(),
                                 impl_generic_parameters: impl_generic_parameters.to_vec(),
                                 own_generic_parameters,

@@ -3145,6 +3145,14 @@ impl Parser {
                     TypeExpr::OpaquePointer => {}
                 }
             }
+            // Legacy impl syntax infers impl parameters from both sides of the
+            // implementation header. In particular, `impl Convert<T> for Dual`
+            // must treat `T` as an impl parameter even though the receiver is
+            // non-generic. Otherwise later HIR bound validation tries to resolve
+            // `T` as a nominal type and reports it as unresolved.
+            for argument in &trait_arguments {
+                collect_legacy_parameters(argument, &mut impl_generic_parameters);
+            }
             if let TypeExpr::Named { args, .. } = target_type.expression() {
                 for argument in args {
                     collect_legacy_parameters(argument, &mut impl_generic_parameters);
