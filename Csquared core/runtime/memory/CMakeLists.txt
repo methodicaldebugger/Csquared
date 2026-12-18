@@ -113,6 +113,29 @@ add_test(NAME fusion_memory_finalizer_smoke COMMAND fusion_memory_finalizer_smok
 add_test(NAME fusion_heap_finalizer_smoke COMMAND fusion_heap_finalizer_smoke)
 add_test(NAME fusion_tuple_finalizer_smoke COMMAND fusion_tuple_finalizer_smoke)
 
+add_executable(fusion_memory_root_frame_smoke
+    tests/root_frame_smoke.c
+)
+target_link_libraries(fusion_memory_root_frame_smoke
+    PRIVATE fusion_memory_system
+)
+add_test(NAME fusion_memory_root_frame_smoke COMMAND fusion_memory_root_frame_smoke)
+
+# This test is deliberately linked to BDWGC, not the system allocator, so it
+# exercises conservative stack-root visibility with the collector enabled.
+add_executable(fusion_memory_bdwgc_root_frame_smoke
+    tests/bdwgc_root_frame_smoke.c
+)
+target_include_directories(fusion_memory_bdwgc_root_frame_smoke
+    PRIVATE "${BDWGC_INCLUDE_DIR}"
+)
+target_link_libraries(fusion_memory_bdwgc_root_frame_smoke
+    PRIVATE fusion_memory_bdwgc
+)
+add_test(NAME fusion_memory_bdwgc_root_frame_smoke
+    COMMAND fusion_memory_bdwgc_root_frame_smoke
+)
+
 if(WIN32)
     find_file(BDWGC_RUNTIME_DLL
         NAMES gc.dll
@@ -142,6 +165,11 @@ if(WIN32)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${BDWGC_RUNTIME_DLL}"
                 "$<TARGET_FILE_DIR:fusion_tuple_finalizer_smoke>"
+        )
+        add_custom_command(TARGET fusion_memory_bdwgc_root_frame_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${BDWGC_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:fusion_memory_bdwgc_root_frame_smoke>"
         )
     else()
         message(FATAL_ERROR

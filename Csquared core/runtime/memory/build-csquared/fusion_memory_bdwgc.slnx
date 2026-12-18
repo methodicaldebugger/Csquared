@@ -11,7 +11,9 @@
 		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
 		<BuildDependency Project="fusion_heap_finalizer_smoke.vcxproj"/>
 		<BuildDependency Project="fusion_memory_bdwgc.vcxproj"/>
+		<BuildDependency Project="fusion_memory_bdwgc_root_frame_smoke.vcxproj"/>
 		<BuildDependency Project="fusion_memory_finalizer_smoke.vcxproj"/>
+		<BuildDependency Project="fusion_memory_root_frame_smoke.vcxproj"/>
 		<BuildDependency Project="fusion_memory_smoke.vcxproj"/>
 		<BuildDependency Project="fusion_memory_system.vcxproj"/>
 		<BuildDependency Project="fusion_memory_system_smoke.vcxproj"/>
@@ -36,9 +38,17 @@
 	<Project Path="fusion_memory_bdwgc.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="04010df2-912a-3cff-aa53-8710339084e1">
 		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
 	</Project>
+	<Project Path="fusion_memory_bdwgc_root_frame_smoke.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="dc4bf889-2c99-3e85-8c7b-08940115c6c9">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="fusion_memory_bdwgc.vcxproj"/>
+	</Project>
 	<Project Path="fusion_memory_finalizer_smoke.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="f91463fa-19ef-3bf0-9dd4-c04643eb80b8">
 		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
 		<BuildDependency Project="fusion_memory_bdwgc.vcxproj"/>
+	</Project>
+	<Project Path="fusion_memory_root_frame_smoke.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="2236df20-1f86-331b-858c-975e259149b3">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="fusion_memory_system.vcxproj"/>
 	</Project>
 	<Project Path="fusion_memory_smoke.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="801a37f3-26ab-3188-a7a9-ed47856f0293">
 		<BuildDependency Project="ZERO_CHECK.vcxproj"/>

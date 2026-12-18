@@ -2,6 +2,7 @@
 #define FUSION_MEMORY_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,13 +35,48 @@ void *fusion_mem_alloc(size_t bytes);
 void *fusion_mem_alloc_atomic(size_t bytes);
 
 /*
- * Release storage allocated by this runtime.
- *
- * The system backend returns storage to the C allocator. The BDWGC backend
- * intentionally treats this as a no-op; reclamation is collector-driven.
- * The pointer must be NULL or originate from fusion_mem_alloc[_atomic].
+ * Legacy compatibility release for allocations owned by the system backend.
+ * New managed-object code must not call this function. BDWGC-managed storage
+ * is reclaimed by the collector and this compatibility entry point is a no-op.
  */
 void fusion_mem_free(void *memory);
+
+/*
+ * A root frame lists addresses of pointer-valued slots that must remain
+ * visible to the collector. Each entry in slots is the address of one slot
+ * (a void **), not the managed pointer value itself.
+ *
+ * Frames are strictly nested and must be pushed/popped on the same thread.
+ * Initialize each frame to zero before its first push (for example,
+ * FUSION_ROOT_FRAME_INIT). The slots array and every referenced slot must
+ * remain alive until pop.
+ *
+ * With BDWGC, this frame is bookkeeping only; it does not register arbitrary
+ * heap or foreign-memory locations as roots. Each pointer-valued slot must
+ * reside in memory covered by BDWGC's normal stack/register scanning (normally
+ * compiler-generated stack slots).
+ *
+ * Call fusion_mem_init() on the designated main/runtime thread before
+ * starting native threads. The initial runtime supports only that thread;
+ * calls from other threads are rejected.
+ */
+typedef struct FusionRootFrame {
+    struct FusionRootFrame *previous;
+    void ***slots;
+    size_t slot_count;
+    uintptr_t owner_thread;
+    unsigned int active;
+} FusionRootFrame;
+
+#define FUSION_ROOT_FRAME_INIT { NULL, NULL, 0, 0, 0 }
+
+void fusion_mem_root_push(FusionRootFrame *frame,
+                          void ***slots,
+                          size_t slot_count);
+void fusion_mem_root_pop(FusionRootFrame *frame);
+
+/* True only on the thread that initialized the managed runtime. */
+int fusion_mem_is_managed_thread(void);
 
 /*
  * Register a collector finalizer for the allocation containing object.

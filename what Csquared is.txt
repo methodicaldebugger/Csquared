@@ -199,6 +199,20 @@ Suggested implementation roadmap
 6. Reference-counting transition — gradually migrate ordinary aggregates and closures away from manual retain/release.
 My strongest recommendation: build Csquared's memory-management architecture, not its garbage collector. Reuse an existing collector, but own the interface, object model, runtime integration, and language semantics. We can reuse Boehm-Demers-Weiser GC rather than implementing the garbage collection algorithm ourselves. However, we still need to integrate it into Csquared's runtime and compiler. And we absolutely still need to implement defer.
 
+Proposed sequence
+1. B1.1 — Close the memory architecture contract
+   Resolve and record the open design decisions.
+2. B1.2 — Finish the native allocation and layout inventory
+   Audit the actual source and close the documented gaps.
+3. B1.3 — Define and verify roots and foreign boundaries
+   Make the collector visibility requirements concrete for supported targets.
+4. B1.4 — Finalize defer semantics and conformance requirements
+   Establish the behavior both backends must implement.
+5. Phase C — Language completion
+   Then continue with references, slices, and the remaining language features.
+6. Phase B2 — BDWGC integration
+   Implement the runtime against the completed B1 contract.
+
 The Next Phase B1 — Memory architecture
 Define Csquared's memory runtime abstraction, allocation API, object-layout requirements, rooting strategy and foreign-memory boundaries.
 Phase C — Language completion
