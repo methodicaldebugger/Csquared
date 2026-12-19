@@ -3588,6 +3588,19 @@ impl Parser {
                 })
             }
 
+            // `&x` is a read-only borrow. Values are immutable through a borrow, so it evaluates
+            // exactly like `x`; `&T` parameters accept it. Mutable borrows need aliasing
+            // semantics, which do not exist yet.
+            Token::Ampersand => {
+                self.advance();
+                if matches!(self.current(), Token::Identifier(word) if word == "mut") {
+                    return self.error(
+                        "Mutable borrow expressions (`&mut x`) are not supported yet: a borrow is read-only until aliasing is implemented",
+                    );
+                }
+                self.parse_unary()
+            }
+
             Token::Bang | Token::Not => {
                 let start = self.current_span().start;
                 self.advance();
@@ -4073,19 +4086,57 @@ captures.retain(|capture| !parameter_names.contains(capture));
                     let start = expression.span().start;
                     self.advance();
 
-                    let index = self.parse_expression()?;
-
-                    if !self.consume(&Token::RightBracket) {
-                        return self.error("Expected ']' after index");
-                    }
-
-                    let end = self.previous_span().end;
-
-                    expression = Expression::Index {
-                        array: Box::new(expression),
-                        index: Box::new(index),
-                        span: Span::new(start, end),
+                    // Slices: `xs[a..b]`, `xs[a..]` and `xs[..b]` copy a range of an array or
+                    // string. They desugar to the `slice`, `slice_from` and `slice_to` methods.
+                    let first = if self.current() == &Token::DotDot {
+                        None
+                    } else {
+                        Some(self.parse_expression()?)
                     };
+
+                    if self.current() == &Token::DotDot {
+                        self.advance();
+                        let last = if self.current() == &Token::RightBracket {
+                            None
+                        } else {
+                            Some(self.parse_expression()?)
+                        };
+                        if !self.consume(&Token::RightBracket) {
+                            return self.error("Expected ']' after slice");
+                        }
+                        let end = self.previous_span().end;
+                        let (method, arguments) = match (first, last) {
+                            (Some(from), Some(to)) => ("slice", vec![from, to]),
+                            (Some(from), None) => ("slice_from", vec![from]),
+                            (None, Some(to)) => ("slice_to", vec![to]),
+                            (None, None) => {
+                                return self.error(
+                                    "A slice needs a bound: use `xs[a..b]`, `xs[a..]` or `xs[..b]`",
+                                );
+                            }
+                        };
+                        expression = Expression::MethodCall {
+                            object: Box::new(expression),
+                            method: method.to_string(),
+                            arguments,
+                            generic_arguments: Vec::new(),
+                            span: Span::new(start, end),
+                        };
+                    } else {
+                        let index = first.expect("an index expression");
+
+                        if !self.consume(&Token::RightBracket) {
+                            return self.error("Expected ']' after index");
+                        }
+
+                        let end = self.previous_span().end;
+
+                        expression = Expression::Index {
+                            array: Box::new(expression),
+                            index: Box::new(index),
+                            span: Span::new(start, end),
+                        };
+                    }
                 }
 
                 // Postfix `?`: the marker call `__try(expr)`, desugared by `parse_statement`.

@@ -216,7 +216,16 @@ Proposed sequence
 The Next Phase B1 — Memory architecture
 Define Csquared's memory runtime abstraction, allocation API, object-layout requirements, rooting strategy and foreign-memory boundaries.
 Phase C — Language completion
-Finish the essential language features: traits and bounds, references, slices, Option/Result, ?, async execution, and the standard-library foundations.
+Finish the essential language features: traits and bounds(finished), references, 
+Milestone   Scope
+R1  Reference expressions: &value, &mut value, dereferencing, reference assignment rules
+R2  Reference type checking: immutable/mutable borrow conflicts, aliasing rules, lifetime and escape checks
+R3  Slice types: T[] remains an owned array; introduce &[T] and &mut [T] as borrowed views
+R4  Slice operations: array[start..end], indexing, length, iteration, mutable element access
+R5  HIR and LLVM lowering, interpreter parity, and cross-backend tests
+
+
+slices, Option/Result, ?, async execution, and the standard-library foundations.
 Phase B2 — Runtime completion
 Integrate BDWGC into the memory abstraction, implement GC-aware allocation and rooting, establish finalization rules, and implement defer.
 Phase D — Bootstrap

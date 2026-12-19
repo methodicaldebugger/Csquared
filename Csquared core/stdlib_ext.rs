@@ -167,6 +167,14 @@ const SIGS: &[(&str, &str, char)] = &[
     ("Ok", "u", 'r'),
     ("Err", "u", 'r'),
     ("option_is_none", "o", 'b'),
+    ("option_expect", "os", 'u'),
+    ("option_ok_or", "ou", 'r'),
+    ("option_unwrap_or_else", "ou", 'u'),
+    ("result_ok", "r", 'o'),
+    ("result_err", "r", 'o'),
+    ("result_expect", "rs", 'u'),
+    ("result_unwrap_or_else", "ru", 'u'),
+    ("array_slice", "ann", 'a'),
     ("result_is_ok", "r", 'b'),
     ("result_is_err", "r", 'b'),
     ("result_unwrap", "r", 'u'),
@@ -448,6 +456,32 @@ fn char_slice(text: &str, start: i64, end: i64) -> String {
 // ---------------------------------------------------------------------------
 // Dispatcher
 // ---------------------------------------------------------------------------
+
+/// Validates slice bounds (`start..end`, end exclusive) against a length and returns them as
+/// indices. Shared by `array_slice`, the `slice*` methods and the `xs[a..b]` syntax.
+pub fn slice_bounds(len: usize, start: Option<i64>, end: Option<i64>, context: &str) -> (usize, usize) {
+    let start_value = start.unwrap_or(0);
+    let end_value = end.unwrap_or(len as i64);
+    if start_value < 0 || end_value < 0 {
+        panic!(
+            "{}: slice bounds must not be negative (got {}..{})",
+            context, start_value, end_value
+        );
+    }
+    if start_value > end_value {
+        panic!(
+            "{}: slice start {} is greater than its end {}",
+            context, start_value, end_value
+        );
+    }
+    if end_value as usize > len {
+        panic!(
+            "{}: slice end {} is out of range for length {}",
+            context, end_value, len
+        );
+    }
+    (start_value as usize, end_value as usize)
+}
 
 pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
     let (params, _) = table().get(name).copied().unwrap_or(("", 'v'));
@@ -940,6 +974,84 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             _ => a[1].clone(),
         },
         "option_is_none" => Value::Boolean(matches!(&a[0], Value::Option(None))),
+        "option_expect" => match &a[0] {
+            Value::Option(Some(inner)) => (**inner).clone(),
+            _ => panic!("{}", s(&a, 1, f)),
+        },
+        "option_ok_or" => match &a[0] {
+            Value::Option(Some(inner)) => Value::Enum {
+                enum_name: "Result".to_string(),
+                variant: "Ok".to_string(),
+                type_arguments: Vec::new(),
+                values: vec![(**inner).clone()],
+            },
+            _ => Value::Enum {
+                enum_name: "Result".to_string(),
+                variant: "Err".to_string(),
+                type_arguments: Vec::new(),
+                values: vec![a[1].clone()],
+            },
+        },
+        "option_unwrap_or_else" => match &a[0] {
+            Value::Option(Some(inner)) => (**inner).clone(),
+            _ => {
+                let fallback = a[1].clone();
+                interp.call_function_value(&fallback, Vec::new())
+            }
+        },
+        "result_ok" | "result_err" => match &a[0] {
+            Value::Enum { enum_name, variant, values, .. }
+                if enum_name == "Result" && values.len() == 1 =>
+            {
+                let wanted = if name == "result_ok" { "Ok" } else { "Err" };
+                if variant == wanted {
+                    Value::Option(Some(Box::new(values[0].clone())))
+                } else {
+                    Value::Option(None)
+                }
+            }
+            _ => panic!("{}() expects a Result", f),
+        },
+        "result_expect" => match &a[0] {
+            Value::Enum { enum_name, variant, values, .. }
+                if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
+            {
+                values[0].clone()
+            }
+            Value::Enum { enum_name, variant, values, .. }
+                if enum_name == "Result" && variant == "Err" && values.len() == 1 =>
+            {
+                panic!("{}: {}", s(&a, 1, f), values[0])
+            }
+            _ => panic!("result_expect() expects a Result"),
+        },
+        "result_unwrap_or_else" => match &a[0] {
+            Value::Enum { enum_name, variant, values, .. }
+                if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
+            {
+                values[0].clone()
+            }
+            Value::Enum { enum_name, variant, values, .. }
+                if enum_name == "Result" && variant == "Err" && values.len() == 1 =>
+            {
+                let error = values[0].clone();
+                let fallback = a[1].clone();
+                interp.call_function_value(&fallback, vec![error])
+            }
+            _ => panic!("result_unwrap_or_else() expects a Result"),
+        },
+        "array_slice" => match &a[0] {
+            Value::Array(items) => {
+                let (start, end) = slice_bounds(
+                    items.len(),
+                    Some(n(&a, 1, f)),
+                    Some(n(&a, 2, f)),
+                    f,
+                );
+                Value::Array(items[start..end].to_vec())
+            }
+            _ => panic!("array_slice() expects an array"),
+        },
 
         // ---- Higher-order functions (the callback is a function value) ----
         "array_map" => {

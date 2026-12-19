@@ -631,6 +631,12 @@ impl Interpreter {
 
     fn value_matches_type(&self, value: &Value, expected: &str) -> bool {
         match expected {
+            // `&T` is a read-only borrow: the value is checked against `T`.
+            borrowed if borrowed.starts_with('&') => {
+                let inner = borrowed[1..].trim_start();
+                let inner = inner.strip_prefix("mut ").unwrap_or(inner);
+                self.value_matches_type(value, inner)
+            }
             // The dynamically-typed escape hatch. Erased generic parameters are spelled
             // `unknown` (see `TypeExpr::erase_generics`), so every value matches.
             "unknown" => true,
@@ -3436,6 +3442,33 @@ impl Interpreter {
         }
     }
 
+    /// Evaluates the bound arguments of `slice(a, b)`, `slice_from(a)` or `slice_to(b)` and
+    /// validates them against `len`.
+    fn evaluate_slice_bounds(
+        &mut self,
+        method: &str,
+        len: usize,
+        arguments: &[Expression],
+    ) -> (usize, usize) {
+        let expected = if method == "slice" { 2 } else { 1 };
+        if arguments.len() != expected {
+            panic!("{}() expects {} bound(s)", method, expected);
+        }
+        let mut bounds = Vec::new();
+        for argument in arguments {
+            match self.evaluate(argument) {
+                Value::Number(number) => bounds.push(number),
+                other => panic!("{}() expects numeric bounds, got {}", method, other),
+            }
+        }
+        let (start, end) = match method {
+            "slice" => (Some(bounds[0]), Some(bounds[1])),
+            "slice_from" => (Some(bounds[0]), None),
+            _ => (None, Some(bounds[0])),
+        };
+        crate::stdlib_ext::slice_bounds(len, start, end, method)
+    }
+
     fn evaluate_method_call(
         &mut self,
         object: &Expression,
@@ -3521,6 +3554,47 @@ impl Interpreter {
                 }
                 _ => panic!("Unknown File method '{}'", method),
             },
+            Value::Option(_) => {
+                let builtin = match method {
+                    "is_some" => "option_is_some",
+                    "is_none" => "option_is_none",
+                    "unwrap" => "option_unwrap",
+                    "expect" => "option_expect",
+                    "unwrap_or" => "option_unwrap_or",
+                    "unwrap_or_else" => "option_unwrap_or_else",
+                    "ok_or" => "option_ok_or",
+                    "map" => "option_map",
+                    "and_then" => "option_and_then",
+                    _ => panic!("Option has no method '{}'", method),
+                };
+                let mut evaluated = vec![object_value.clone()];
+                for argument in arguments {
+                    evaluated.push(self.evaluate(argument));
+                }
+                crate::stdlib_ext::call(self, builtin, evaluated)
+            }
+            Value::Enum { enum_name, .. } if enum_name == "Result" => {
+                let builtin = match method {
+                    "is_ok" => "result_is_ok",
+                    "is_err" => "result_is_err",
+                    "unwrap" => "result_unwrap",
+                    "unwrap_err" => "result_unwrap_err",
+                    "expect" => "result_expect",
+                    "unwrap_or" => "result_unwrap_or",
+                    "unwrap_or_else" => "result_unwrap_or_else",
+                    "ok" => "result_ok",
+                    "err" => "result_err",
+                    "map" => "result_map",
+                    "map_err" => "result_map_err",
+                    "and_then" => "result_and_then",
+                    _ => panic!("Result has no method '{}'", method),
+                };
+                let mut evaluated = vec![object_value.clone()];
+                for argument in arguments {
+                    evaluated.push(self.evaluate(argument));
+                }
+                crate::stdlib_ext::call(self, builtin, evaluated)
+            }
             Value::Array(values) => self.evaluate_array_method(object, values, method, arguments),
             Value::Iterator(values) => self.evaluate_iterator_method(values, method, arguments),
             Value::HashMap(entries) => {
@@ -3841,6 +3915,10 @@ impl Interpreter {
                     }
                     _ => panic!("reverse() requires array"),
                 }
+            }
+            "slice" | "slice_from" | "slice_to" => {
+                let (start, end) = self.evaluate_slice_bounds(method, values.len(), arguments);
+                Value::Array(values[start..end].to_vec())
             }
             "iterate" => Value::Iterator(values),
             "map" | "filter" | "enumerate" | "collect" | "find" | "any" | "all" | "fold"
@@ -4231,6 +4309,11 @@ impl Interpreter {
                 Value::Boolean(text.contains(&q))
             }
             "length" | "get_length" => Value::Number(text.chars().count() as i64),
+            "slice" | "slice_from" | "slice_to" => {
+                let characters: Vec<char> = text.chars().collect();
+                let (start, end) = self.evaluate_slice_bounds(method, characters.len(), arguments);
+                Value::String(characters[start..end].iter().collect())
+            }
             "iterate" => {
                 Value::Iterator(text.chars().map(|c| Value::String(c.to_string())).collect())
             }

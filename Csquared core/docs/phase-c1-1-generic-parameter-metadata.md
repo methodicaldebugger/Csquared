@@ -72,3 +72,5 @@ recorded origin and falls back to name subtraction for any parameter the metadat
 This covers the three method-call inference paths in `module_system.rs` and the type checker's
 impl-method candidates (`MethodImplCandidate.own_generic_parameters`). Behavior is unchanged; the
 decision now has one owner, so bounds in C1.2b can hang off the same records.
+
+C1.2c enforcement of generic struct, enum, and impl bounds is tracked in `phase-c1-2c-generic-nominal-and-impl-bounds.md`.

@@ -691,10 +691,18 @@ impl TypeChecker {
     ) -> Result<Type, FusionError> {
         match expr {
             TypeExpr::OpaquePointer => Ok(Type::Generic("*opaque".to_string())),
-            TypeExpr::Reference { .. } => Err(FusionError::Syntax {
-                message: "Reference types are parsed but are not yet supported by the semantic type system".into(),
-                span,
-            }),
+            // `&T` is a read-only borrow and checks as `T`. Mutable references need aliasing
+            // semantics (mutation visible to the owner) and are rejected until they exist.
+            TypeExpr::Reference { mutable, inner } => {
+                if *mutable {
+                    Err(FusionError::Syntax {
+                        message: "Mutable references (`&mut T`) are not supported yet; use `&T` for a read-only borrow".into(),
+                        span,
+                    })
+                } else {
+                    self.convert_type_expr(inner, generic_parameters, allow_self, span)
+                }
+            }
             TypeExpr::Array(inner) => Ok(Type::Array(Box::new(self.convert_type_expr(
                 inner,
                 generic_parameters,
@@ -2637,6 +2645,22 @@ impl TypeChecker {
                 "get_length" | "length" => Ok(Type::Num),
                 "capacity" | "count" => Ok(Type::Num),
                 "is_empty" => Ok(Type::Bool),
+                "slice" | "slice_from" | "slice_to" => {
+                    let expected = if method == "slice" { 2 } else { 1 };
+                    if arguments.len() != expected {
+                        return Err(FusionError::Syntax {
+                            message: format!("{} expects {} bound(s)", method, expected),
+                            span,
+                        });
+                    }
+                    for argument in arguments {
+                        let bound = self.infer_expression(argument)?;
+                        if !Self::integer_type(&bound) {
+                            return Err(self.type_mismatch("num", bound.name(), argument.span()));
+                        }
+                    }
+                    Ok(Type::Array(inner.clone()))
+                }
                 "first" | "last" => Ok(Type::Option(inner.clone())),
                 "dedup" => {
                     if !arguments.is_empty() {
@@ -3042,6 +3066,22 @@ impl TypeChecker {
                     Ok(Type::String)
                 }
                 "substring" => Ok(Type::String),
+                "slice" | "slice_from" | "slice_to" => {
+                    let expected = if method == "slice" { 2 } else { 1 };
+                    if arguments.len() != expected {
+                        return Err(FusionError::Syntax {
+                            message: format!("{} expects {} bound(s)", method, expected),
+                            span,
+                        });
+                    }
+                    for argument in arguments {
+                        let bound = self.infer_expression(argument)?;
+                        if !Self::integer_type(&bound) {
+                            return Err(self.type_mismatch("num", bound.name(), argument.span()));
+                        }
+                    }
+                    Ok(Type::String)
+                }
                 "find" => Ok(Type::Option(Box::new(Type::Num))),
                 "split" => Ok(Type::Array(Box::new(Type::String))),
                 "trim" | "to_uppercase" | "to_lowercase" => Ok(Type::String),
@@ -3053,6 +3093,105 @@ impl TypeChecker {
                     span,
                 }),
             },
+            Type::Option(inner) => {
+                let expected_arguments = match method {
+                    "is_some" | "is_none" | "unwrap" => 0,
+                    "expect" | "unwrap_or" | "unwrap_or_else" | "ok_or" | "map" | "and_then" => 1,
+                    _ => {
+                        return Err(FusionError::Syntax {
+                            message: format!("Option has no method '{}'", method),
+                            span,
+                        });
+                    }
+                };
+                if arguments.len() != expected_arguments {
+                    return Err(FusionError::Syntax {
+                        message: format!("{} expects {} argument(s)", method, expected_arguments),
+                        span,
+                    });
+                }
+                let mut argument_types = Vec::new();
+                for argument in arguments {
+                    argument_types.push(self.infer_expression(argument)?);
+                }
+                match method {
+                    "is_some" | "is_none" => Ok(Type::Bool),
+                    "unwrap" | "unwrap_or_else" => Ok(*inner),
+                    "expect" => {
+                        if !matches!(argument_types[0], Type::String | Type::Unknown) {
+                            return Err(self.type_mismatch(
+                                "string",
+                                argument_types[0].name(),
+                                arguments[0].span(),
+                            ));
+                        }
+                        Ok(*inner)
+                    }
+                    "unwrap_or" => {
+                        if !self.types_compatible(&inner, &argument_types[0]) {
+                            return Err(self.type_mismatch(
+                                inner.name(),
+                                argument_types[0].name(),
+                                arguments[0].span(),
+                            ));
+                        }
+                        Ok(*inner)
+                    }
+                    "ok_or" => Ok(Type::Result(inner, Box::new(argument_types[0].clone()))),
+                    _ => Ok(Type::Option(Box::new(Type::Unknown))),
+                }
+            }
+            Type::Result(ok_type, err_type) => {
+                let expected_arguments = match method {
+                    "is_ok" | "is_err" | "unwrap" | "unwrap_err" | "ok" | "err" => 0,
+                    "expect" | "unwrap_or" | "unwrap_or_else" | "map" | "map_err" | "and_then" => 1,
+                    _ => {
+                        return Err(FusionError::Syntax {
+                            message: format!("Result has no method '{}'", method),
+                            span,
+                        });
+                    }
+                };
+                if arguments.len() != expected_arguments {
+                    return Err(FusionError::Syntax {
+                        message: format!("{} expects {} argument(s)", method, expected_arguments),
+                        span,
+                    });
+                }
+                let mut argument_types = Vec::new();
+                for argument in arguments {
+                    argument_types.push(self.infer_expression(argument)?);
+                }
+                match method {
+                    "is_ok" | "is_err" => Ok(Type::Bool),
+                    "unwrap" | "unwrap_or_else" => Ok(*ok_type),
+                    "unwrap_err" => Ok(*err_type),
+                    "expect" => {
+                        if !matches!(argument_types[0], Type::String | Type::Unknown) {
+                            return Err(self.type_mismatch(
+                                "string",
+                                argument_types[0].name(),
+                                arguments[0].span(),
+                            ));
+                        }
+                        Ok(*ok_type)
+                    }
+                    "unwrap_or" => {
+                        if !self.types_compatible(&ok_type, &argument_types[0]) {
+                            return Err(self.type_mismatch(
+                                ok_type.name(),
+                                argument_types[0].name(),
+                                arguments[0].span(),
+                            ));
+                        }
+                        Ok(*ok_type)
+                    }
+                    "ok" => Ok(Type::Option(ok_type)),
+                    "err" => Ok(Type::Option(err_type)),
+                    "map_err" => Ok(Type::Result(ok_type, Box::new(Type::Unknown))),
+                    _ => Ok(Type::Result(Box::new(Type::Unknown), err_type)),
+                }
+            }
             Type::Struct(type_name) | Type::Enum(type_name) | Type::Generic(type_name) => {
                 // Select an implementation by unifying every candidate's complete
                 // target pattern with the applied receiver type. Disjoint candidates

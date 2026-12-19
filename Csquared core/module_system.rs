@@ -7893,6 +7893,15 @@ fn unify_hir_call_type(
                 && ap.iter().zip(bp).all(|(a, b)| unify_hir_call_type(a, b, bindings))
                 && unify_hir_call_type(ar, br, bindings)
         }
+        // `&T` is a read-only borrow and `&x` evaluates like `x`, so a borrowed parameter
+        // accepts the value and a borrowed value may stand where the value is expected. Mutable
+        // references are rejected later by the type checker with a dedicated message.
+        (T::Reference { inner, .. }, other) if !matches!(other, T::Reference { .. }) => {
+            unify_hir_call_type(inner, other, bindings)
+        }
+        (other, T::Reference { inner, .. }) if !matches!(other, T::Reference { .. }) => {
+            unify_hir_call_type(other, inner, bindings)
+        }
         (
             T::Reference { mutable: am, inner: ai },
             T::Reference { mutable: bm, inner: bi },
