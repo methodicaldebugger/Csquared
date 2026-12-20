@@ -3920,6 +3920,45 @@ impl Interpreter {
                 let (start, end) = self.evaluate_slice_bounds(method, values.len(), arguments);
                 Value::Array(values[start..end].to_vec())
             }
+            "concat" => {
+                if arguments.len() != 1 {
+                    panic!("concat() expects one array")
+                }
+                let mut joined = values;
+                match self.evaluate(&arguments[0]) {
+                    Value::Array(other) | Value::Iterator(other) => joined.extend(other),
+                    _ => panic!("concat() expects an array"),
+                }
+                Value::Array(joined)
+            }
+            "index_of" => {
+                if arguments.len() != 1 {
+                    panic!("index_of() expects one value")
+                }
+                let needle = self.evaluate(&arguments[0]);
+                Value::Option(
+                    values
+                        .iter()
+                        .position(|item| values_equal(item, &needle))
+                        .map(|index| Box::new(Value::Number(index as i64))),
+                )
+            }
+            "join" => {
+                if arguments.len() != 1 {
+                    panic!("join() expects one separator string")
+                }
+                let Value::String(separator) = self.evaluate(&arguments[0]) else {
+                    panic!("join() expects a string separator")
+                };
+                let parts: Vec<String> = values
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                Value::String(parts.join(&separator))
+            }
             "iterate" => Value::Iterator(values),
             "map" | "filter" | "enumerate" | "collect" | "find" | "any" | "all" | "fold"
             | "reduce" | "count" | "take" | "skip" | "zip" | "flatten" => {
@@ -4309,6 +4348,22 @@ impl Interpreter {
                 Value::Boolean(text.contains(&q))
             }
             "length" | "get_length" => Value::Number(text.chars().count() as i64),
+            "is_empty" => Value::Boolean(text.is_empty()),
+            "chars" => Value::Array(
+                text.chars()
+                    .map(|character| Value::String(character.to_string()))
+                    .collect(),
+            ),
+            "repeat" => {
+                if arguments.len() != 1 {
+                    panic!("repeat() expects one count")
+                }
+                match self.evaluate(&arguments[0]) {
+                    Value::Number(count) if count >= 0 => Value::String(text.repeat(count as usize)),
+                    Value::Number(count) => panic!("repeat() count must not be negative (got {})", count),
+                    other => panic!("repeat() expects a numeric count, got {}", other),
+                }
+            }
             "slice" | "slice_from" | "slice_to" => {
                 let characters: Vec<char> = text.chars().collect();
                 let (start, end) = self.evaluate_slice_bounds(method, characters.len(), arguments);

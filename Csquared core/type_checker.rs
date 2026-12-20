@@ -2292,7 +2292,7 @@ impl TypeChecker {
         // `?` desugars at statement level; a marker that survives was used somewhere else.
         if name == "__try" {
             return Err(FusionError::Syntax {
-                message: "The '?' operator can only end a declaration, assignment, return or expression statement, for example `value = parse(text)?`".into(),
+                message: "The '?' operator cannot be used here: it works inside declarations, assignments, returns, expression statements and `if` conditions (also nested in their expressions), but not in the right operand of `&&`/`||`, in loop conditions or in `elif` conditions".into(),
                 span,
             });
         }
@@ -2660,6 +2660,60 @@ impl TypeChecker {
                         }
                     }
                     Ok(Type::Array(inner.clone()))
+                }
+                "concat" => {
+                    if arguments.len() != 1 {
+                        return Err(FusionError::Syntax {
+                            message: "concat expects one array".into(),
+                            span,
+                        });
+                    }
+                    let other = self.infer_expression(&arguments[0])?;
+                    match &other {
+                        Type::Array(item) if self.types_compatible(&inner, item) => {
+                            Ok(Type::Array(inner.clone()))
+                        }
+                        Type::Unknown => Ok(Type::Array(inner.clone())),
+                        _ => Err(self.type_mismatch(
+                            Type::Array(inner.clone()).name(),
+                            other.name(),
+                            arguments[0].span(),
+                        )),
+                    }
+                }
+                "index_of" => {
+                    if arguments.len() != 1 {
+                        return Err(FusionError::Syntax {
+                            message: "index_of expects one argument".into(),
+                            span,
+                        });
+                    }
+                    let needle = self.infer_expression(&arguments[0])?;
+                    if !self.types_compatible(&inner, &needle) {
+                        return Err(self.type_mismatch(
+                            inner.name(),
+                            needle.name(),
+                            arguments[0].span(),
+                        ));
+                    }
+                    Ok(Type::Option(Box::new(Type::Num)))
+                }
+                "join" => {
+                    if arguments.len() != 1 {
+                        return Err(FusionError::Syntax {
+                            message: "join expects one separator string".into(),
+                            span,
+                        });
+                    }
+                    let separator = self.infer_expression(&arguments[0])?;
+                    if !matches!(separator, Type::String | Type::Unknown) {
+                        return Err(self.type_mismatch(
+                            "string",
+                            separator.name(),
+                            arguments[0].span(),
+                        ));
+                    }
+                    Ok(Type::String)
                 }
                 "first" | "last" => Ok(Type::Option(inner.clone())),
                 "dedup" => {
@@ -3066,6 +3120,21 @@ impl TypeChecker {
                     Ok(Type::String)
                 }
                 "substring" => Ok(Type::String),
+                "is_empty" => Ok(Type::Bool),
+                "chars" => Ok(Type::Array(Box::new(Type::String))),
+                "repeat" => {
+                    if arguments.len() != 1 {
+                        return Err(FusionError::Syntax {
+                            message: "repeat expects one count".into(),
+                            span,
+                        });
+                    }
+                    let count = self.infer_expression(&arguments[0])?;
+                    if !Self::integer_type(&count) {
+                        return Err(self.type_mismatch("num", count.name(), arguments[0].span()));
+                    }
+                    Ok(Type::String)
+                }
                 "slice" | "slice_from" | "slice_to" => {
                     let expected = if method == "slice" { 2 } else { 1 };
                     if arguments.len() != expected {

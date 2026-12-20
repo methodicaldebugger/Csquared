@@ -575,115 +575,246 @@ impl Parser {
         }
     }
 
-    fn is_try_call(expression: &Expression) -> bool {
+    fn contains_try(expression: &Expression) -> bool {
+        match expression {
+            Expression::Call { name, arguments, .. } => {
+                (name == "__try" && arguments.len() == 1) || arguments.iter().any(Self::contains_try)
+            }
+            Expression::Array { elements, .. } | Expression::Tuple { elements, .. } => {
+                elements.iter().any(Self::contains_try)
+            }
+            Expression::Index { array, index, .. } => {
+                Self::contains_try(array) || Self::contains_try(index)
+            }
+            Expression::Property { object, .. } => Self::contains_try(object),
+            Expression::MethodCall { object, arguments, .. } => {
+                Self::contains_try(object) || arguments.iter().any(Self::contains_try)
+            }
+            Expression::Await { expression, .. }
+            | Expression::Unary { expression, .. }
+            | Expression::Conversion { expression, .. } => Self::contains_try(expression),
+            Expression::StructConstructor { fields, .. } => {
+                fields.iter().any(|(_, value)| Self::contains_try(value))
+            }
+            Expression::EnumConstructor { arguments, .. } => {
+                arguments.iter().any(Self::contains_try)
+            }
+            Expression::Binary { left, right, .. } => {
+                Self::contains_try(left) || Self::contains_try(right)
+            }
+            _ => false,
+        }
+    }
+
+    /// Operands that cannot change when other sub-expressions run need no temporary.
+    fn is_trivial_operand(expression: &Expression) -> bool {
         matches!(
             expression,
-            Expression::Call { name, arguments, .. } if name == "__try" && arguments.len() == 1
+            Expression::Number { .. }
+                | Expression::WideNumber { .. }
+                | Expression::Float { .. }
+                | Expression::Boolean { .. }
+                | Expression::String { .. }
+                | Expression::Identifier { .. }
+                | Expression::Closure { .. }
         )
+    }
+
+    fn next_temporary(&mut self, prefix: &str) -> String {
+        let name = format!("__{}_{}", prefix, self.try_counter);
+        self.try_counter += 1;
+        name
+    }
+
+    /// Replaces every hoistable `__try(operand)` marker inside `expression` with
+    /// `result_unwrap(temp)`, appending to `prelude` the statements that compute and check the
+    /// operands (`temp = operand`, then `if result_is_err(temp): return Err(...)`).
+    ///
+    /// Operands are visited in evaluation order. When a later sibling contains a `?`, every
+    /// earlier non-trivial sibling is first spilled into its own temporary, so the original
+    /// left-to-right evaluation order is preserved. The right operand of `&&` / `||` is
+    /// conditional, so a `?` there is left as a marker for the type checker to reject.
+    fn hoist_tries(&mut self, expression: &mut Expression, prelude: &mut Vec<Statement>) {
+        if !Self::contains_try(expression) {
+            return;
+        }
+        match expression {
+            Expression::Call {
+                name,
+                arguments,
+                span,
+                ..
+            } if name == "__try" && arguments.len() == 1 => {
+                let span = *span;
+                self.hoist_tries(&mut arguments[0], prelude);
+                let operand = arguments.remove(0);
+                let temp = self.next_temporary("try");
+                let identifier = || Expression::Identifier {
+                    name: temp.clone(),
+                    span,
+                };
+                let call = |function: &str, argument: Expression| Expression::Call {
+                    name: function.to_string(),
+                    arguments: vec![argument],
+                    generic_arguments: Vec::new(),
+                    span,
+                };
+                prelude.push(Statement::Assignment {
+                    target: identifier(),
+                    value: operand,
+                    span,
+                });
+                prelude.push(Statement::If {
+                    condition: call("result_is_err", identifier()),
+                    body: vec![Statement::Return {
+                        value: Some(call("Err", call("result_unwrap_err", identifier()))),
+                        span,
+                    }],
+                    else_body: None,
+                    span,
+                });
+                *expression = call("result_unwrap", identifier());
+            }
+            Expression::Binary {
+                left,
+                operator,
+                right,
+                ..
+            } => {
+                if matches!(operator, Operator::And | Operator::Or) {
+                    self.hoist_tries(left, prelude);
+                } else {
+                    self.hoist_sequence(vec![&mut **left, &mut **right], prelude);
+                }
+            }
+            Expression::Unary {
+                expression: inner, ..
+            }
+            | Expression::Await {
+                expression: inner, ..
+            }
+            | Expression::Conversion {
+                expression: inner, ..
+            } => self.hoist_tries(inner, prelude),
+            Expression::Property { object, .. } => self.hoist_tries(object, prelude),
+            Expression::Index { array, index, .. } => {
+                self.hoist_sequence(vec![&mut **array, &mut **index], prelude);
+            }
+            Expression::MethodCall {
+                object, arguments, ..
+            } => {
+                let mut items: Vec<&mut Expression> = vec![&mut **object];
+                items.extend(arguments.iter_mut());
+                self.hoist_sequence(items, prelude);
+            }
+            Expression::Call { arguments, .. } | Expression::EnumConstructor { arguments, .. } => {
+                self.hoist_sequence(arguments.iter_mut().collect(), prelude);
+            }
+            Expression::Array { elements, .. } | Expression::Tuple { elements, .. } => {
+                self.hoist_sequence(elements.iter_mut().collect(), prelude);
+            }
+            Expression::StructConstructor { fields, .. } => {
+                self.hoist_sequence(fields.iter_mut().map(|(_, value)| value).collect(), prelude);
+            }
+            _ => {}
+        }
+    }
+
+    /// Hoists the `?` markers of operands that are evaluated in order, spilling earlier
+    /// non-trivial operands into temporaries to keep that order.
+    fn hoist_sequence(&mut self, items: Vec<&mut Expression>, prelude: &mut Vec<Statement>) {
+        let last = match items.iter().rposition(|item| Self::contains_try(item)) {
+            Some(index) => index,
+            None => return,
+        };
+        for (index, item) in items.into_iter().enumerate() {
+            if index > last {
+                break;
+            }
+            self.hoist_tries(item, prelude);
+            if index < last && !Self::is_trivial_operand(item) {
+                let span = item.span();
+                let temp = self.next_temporary("spill");
+                let value = std::mem::replace(
+                    item,
+                    Expression::Identifier {
+                        name: temp.clone(),
+                        span,
+                    },
+                );
+                prelude.push(Statement::Assignment {
+                    target: Expression::Identifier { name: temp, span },
+                    value,
+                    span,
+                });
+            }
+        }
     }
 
     /// Desugar the `?` operator.
     ///
-    /// `?` is parsed as a postfix operator producing the marker call `__try(expr)`. When that
-    /// marker is the whole value of a declaration, assignment, `return` or expression statement,
-    /// the statement is rewritten into ordinary statements:
+    /// `?` is parsed as a postfix operator producing the marker call `__try(expr)`. In the value
+    /// of a declaration, assignment, `return` or expression statement, or in the condition of an
+    /// `if`, every marker (at any nesting depth) is rewritten into ordinary statements placed
+    /// before the statement:
     ///
     /// ```text
-    /// value = parse(text)?          __try_0 = parse(text)
-    ///                        ==>    if result_is_err(__try_0):
-    ///                                   return Err(result_unwrap_err(__try_0))
-    ///                               value = result_unwrap(__try_0)
+    /// total = a() + parse(text)? + b()      __spill_0 = a()
+    ///                                ==>    __try_1 = parse(text)
+    ///                                       if result_is_err(__try_1):
+    ///                                           return Err(result_unwrap_err(__try_1))
+    ///                                       total = __spill_0 + result_unwrap(__try_1) + b()
     /// ```
     ///
-    /// A `?` anywhere else is left as the marker call, which the type checker reports.
+    /// A `?` anywhere else (the right side of `&&`/`||`, loop conditions, `elif` conditions) is
+    /// left as the marker call, which the type checker reports.
     fn desugar_try_statement(&mut self, mut statement: Statement) -> Statement {
-        let has_try = match &statement {
+        let mut prelude: Vec<Statement> = Vec::new();
+        match &mut statement {
             Statement::Return {
                 value: Some(value), ..
-            } => Self::is_try_call(value),
+            } => self.hoist_tries(value, &mut prelude),
             Statement::Assignment { value, .. } | Statement::ConstDeclaration { value, .. } => {
-                Self::is_try_call(value)
+                self.hoist_tries(value, &mut prelude)
             }
             Statement::Expression { expression, .. } | Statement::Call { expression, .. } => {
-                Self::is_try_call(expression)
+                self.hoist_tries(expression, &mut prelude)
             }
-            Statement::VariableDeclarations { declarations, .. } => {
-                declarations.len() == 1
-                    && declarations[0]
-                        .value
-                        .as_ref()
-                        .map_or(false, Self::is_try_call)
+            Statement::VariableDeclarations { declarations, .. } if declarations.len() == 1 => {
+                if let Some(value) = declarations[0].value.as_mut() {
+                    self.hoist_tries(value, &mut prelude);
+                }
             }
-            _ => false,
-        };
-        if !has_try {
+            Statement::If { condition, .. } => self.hoist_tries(condition, &mut prelude),
+            _ => {}
+        }
+        if prelude.is_empty() {
             return statement;
         }
 
-        let slot: &mut Expression = match &mut statement {
-            Statement::Return {
-                value: Some(value), ..
-            } => value,
-            Statement::Assignment { value, .. } | Statement::ConstDeclaration { value, .. } => {
-                value
-            }
+        // A bare `call()?;` is left with only the unwrap of its temporary: drop that.
+        let only_unwrap = match &statement {
             Statement::Expression { expression, .. } | Statement::Call { expression, .. } => {
-                expression
+                matches!(
+                    expression,
+                    Expression::Call { name, arguments, .. }
+                        if name == "result_unwrap"
+                            && arguments.len() == 1
+                            && matches!(&arguments[0], Expression::Identifier { name, .. } if name.starts_with("__try_"))
+                )
             }
-            Statement::VariableDeclarations { declarations, .. } => declarations[0]
-                .value
-                .as_mut()
-                .expect("a `?` declaration has a value"),
-            _ => unreachable!("has_try is only true for the statement kinds above"),
-        };
-        let span = slot.span();
-        let temp = format!("__try_{}", self.try_counter);
-        self.try_counter += 1;
-
-        let identifier = || Expression::Identifier {
-            name: temp.clone(),
-            span,
-        };
-        let call = |name: &str, argument: Expression| Expression::Call {
-            name: name.to_string(),
-            arguments: vec![argument],
-            generic_arguments: Vec::new(),
-            span,
+            _ => false,
         };
 
-        let marker = std::mem::replace(slot, call("result_unwrap", identifier()));
-        let operand = match marker {
-            Expression::Call { mut arguments, .. } => arguments.remove(0),
-            other => other,
-        };
-
-        let assign = Statement::Assignment {
-            target: identifier(),
-            value: operand,
-            span,
-        };
-        let check = Statement::If {
-            condition: call("result_is_err", identifier()),
-            body: vec![Statement::Return {
-                value: Some(call("Err", call("result_unwrap_err", identifier()))),
-                span,
-            }],
-            else_body: None,
-            span,
-        };
-
-        let is_bare_expression = matches!(
-            statement,
-            Statement::Expression { .. } | Statement::Call { .. }
-        );
-        let mut queued = vec![check];
-        if !is_bare_expression {
+        let mut queued = prelude;
+        if !only_unwrap {
             queued.push(statement);
         }
+        let first = queued.remove(0);
         for (index, queued_statement) in queued.into_iter().enumerate() {
             self.pending_statements.insert(index, queued_statement);
         }
-        assign
+        first
     }
 
     fn parse_statement_inner(&mut self) -> Result<Option<Statement>, ParseError> {
@@ -2316,7 +2447,9 @@ impl Parser {
                 ParseError::new("Expected statement after '=>'", self.current_span())
             })?;
 
-            vec![statement]
+            let mut statements = vec![statement];
+            statements.extend(self.pending_statements.drain(..));
+            statements
         };
 
         Ok(MatchArm {
@@ -2401,7 +2534,12 @@ impl Parser {
             }
 
             match self.parse_statement()? {
-                Some(statement) => statements.push(statement),
+                // Statements queued by a `?` desugaring belong to this block, so they are
+                // drained here: the block's end must not be seen before they are emitted.
+                Some(statement) => {
+                    statements.push(statement);
+                    statements.extend(self.pending_statements.drain(..));
+                }
 
                 None => {
                     return self.error(format!(
@@ -2433,7 +2571,12 @@ impl Parser {
             }
 
             match self.parse_statement()? {
-                Some(statement) => statements.push(statement),
+                // Statements queued by a `?` desugaring belong to this block, so they are
+                // drained here: the block's end must not be seen before they are emitted.
+                Some(statement) => {
+                    statements.push(statement);
+                    statements.extend(self.pending_statements.drain(..));
+                }
 
                 None => {
                     return self.error(format!(

@@ -39,11 +39,25 @@ lambda). Unknown methods are compile errors (`Option has no method 'x'`). New bu
 `option_expect`, `option_ok_or`, `option_unwrap_or_else`, `result_ok`, `result_err`,
 `result_expect`, `result_unwrap_or_else`, `array_slice`.
 
-## Not done in this step
+## Follow-up (C3): nested `?`, `task_join_timeout`, more stdlib
 
-* **`?` in any expression position.** `?` still desugars at statement level; moving it into nested
-  expressions needs evaluation-order rules (short-circuit operators, loop conditions).
-* **Async execution.** `await` still joins an OS thread. A real executor, cancellation and typed
-  handles are a design change, not an extension.
-* **Mutable references and zero-copy slices** (see above).
-* **Native backend** for any of the above.
+* **`?` in nested expressions.** The parser now hoists every `?` in the value of a declaration,
+  assignment, `return` or expression statement, and in an `if` condition, at any nesting depth
+  (`Ok(a()? + b()?)`, `f(x, g()?)`, `[a()?, b()?]`, `h()?.method()`). Evaluation order is
+  preserved: when a later operand contains a `?`, earlier non-trivial operands are first spilled to
+  temporaries, so side effects still run left to right and an early `Err` return skips whatever
+  would have run after the failing operand. A `?` stays rejected where hoisting would change
+  behavior: the right operand of `&&`/`||` (conditional), loop conditions (re-evaluated each
+  iteration) and `elif` conditions (evaluated only when earlier ones fail).
+* **`task_join_timeout(task, ms)`** waits up to `ms` milliseconds: `Some(result)` once the task
+  finished (it is then joined), `None` on timeout (the task keeps running and can be joined later).
+* **Arrays:** `concat(other)`, `index_of(value)` (an `Option<num>`), `join(separator)`.
+  **Strings:** `is_empty()`, `repeat(n)`, `chars()`.
+
+## Not done
+
+* **Async execution.** `await` still joins an OS thread; there is no executor, no preemptive
+  cancellation (`scope_cancel` is a cooperative flag) and no typed handles. That is a design change.
+* **Mutable references and zero-copy slices.** Both need aliasing semantics. A candidate design for
+  `&mut T` parameters is copy-in/copy-out (exclusive borrow, written back when the call returns).
+* **Native backend** for references, slices, Option/Result methods, nested `?` and the new methods.

@@ -103,16 +103,18 @@ fn question_mark_survives_the_project_pipeline() {
 }
 
 #[test]
-fn question_mark_in_the_middle_of_an_expression_is_rejected() {
+fn question_mark_in_a_conditional_operand_is_rejected() {
+    // The right operand of `&&` only runs when the left one is true, so its `?` cannot be
+    // hoisted ahead of the statement without changing behavior.
     let source = "fn parse_positive(n: num) -> Result<num, string>:
     return Ok(n)
 
-fn bad(n: num) -> Result<num, string>:
-    return Ok(parse_positive(n)? + 1)
+fn bad(flag: bool, n: num) -> Result<bool, string>:
+    return Ok(flag && parse_positive(n)? == 1)
 
 main:
     print(1)
 ";
-    let error = fusion::compile_source(source).expect_err("`?` must end a statement");
-    assert!(error.contains("The '?' operator can only end"), "{error}");
+    let error = fusion::compile_source(source).expect_err("`?` in `&&` must be rejected");
+    assert!(error.contains("The '?' operator cannot be used here"), "{error}");
 }

@@ -136,6 +136,7 @@ const SIGS: &[(&str, &str, char)] = &[
     ("task_join", "n", 'u'),
     ("task_join_all", "a", 'a'),
     ("task_is_finished", "n", 'b'),
+    ("task_join_timeout", "nn", 'o'),
     ("pool_spawn", "sa", 'n'),
     ("scope_new", "", 'n'),
     ("scope_spawn", "nsa", 'n'),
@@ -881,6 +882,24 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             Value::Array(results)
         }
         "task_is_finished" => Value::Boolean(ok(f, conc_ext::is_finished(n(&a, 0, f)))),
+        // Waits up to `ms` milliseconds for a task: `Some(result)` when it finished (the task is
+        // then joined), `None` on timeout (the task keeps running and can be joined later).
+        "task_join_timeout" => {
+            let id = n(&a, 0, f);
+            let deadline = std::time::Instant::now()
+                + Duration::from_millis(n(&a, 1, f).max(0) as u64);
+            loop {
+                if ok(f, conc_ext::is_finished(id)) {
+                    let (data, lines) = ok(f, conc_ext::join(id));
+                    interp.push_output(lines);
+                    break some(data_to_value(data));
+                }
+                if std::time::Instant::now() >= deadline {
+                    break Value::Option(None);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         "pool_spawn" => {
             let program = interp
                 .program_arc()
