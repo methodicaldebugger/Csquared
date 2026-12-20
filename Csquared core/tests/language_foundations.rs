@@ -112,12 +112,13 @@ main:
 }
 
 #[test]
-fn mutable_borrows_are_rejected_with_a_clear_message() {
+fn mutable_borrows_outside_a_call_argument_are_rejected_with_a_clear_message() {
     let expression = fusion::compile_source("main:\n    let x = 1\n    let y = &mut x\n    print(y)\n")
-        .expect_err("&mut x is not supported yet");
+        .expect_err("&mut x is only allowed as a call argument");
     assert!(expression.contains("Mutable borrow"), "{expression}");
-    let annotation = fusion::compile_source("fn bump(x: &mut num) -> num:\n    return x\n\nmain:\n    print(1)\n")
-        .expect_err("&mut T is not supported yet");
+    // `&mut T` is supported as a function parameter type only (see tests/mutable_references.rs).
+    let annotation = fusion::compile_source("fn bump() -> &mut num:\n    return 1\n\nmain:\n    print(1)\n")
+        .expect_err("&mut T is not a valid return type");
     assert!(annotation.contains("Mutable references"), "{annotation}");
 }
 

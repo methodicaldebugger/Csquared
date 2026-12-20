@@ -575,7 +575,151 @@ impl Parser {
         }
     }
 
+    fn is_mut_borrow(expression: &Expression) -> bool {
+        matches!(expression, Expression::Call { name, arguments, .. }
+            if name == "__mutborrow" && arguments.len() == 1)
+    }
+
+    /// A call (or method call) with at least one `&mut place` argument.
+    fn has_borrow_arguments(expression: &Expression) -> bool {
+        match expression {
+            Expression::Call { name, arguments, .. } => {
+                name != "__mutborrow" && name != "__try" && arguments.iter().any(Self::is_mut_borrow)
+            }
+            Expression::MethodCall { arguments, .. } => arguments.iter().any(Self::is_mut_borrow),
+            _ => false,
+        }
+    }
+
+    /// Rewrites a call that takes `&mut place` arguments into copy-in / copy-out statements:
+    ///
+    /// ```text
+    /// bump(&mut n)           ==>   __call_0 = bump(n)       // copy the place in
+    ///                              n = __call_0[1]          // copy the final value back out
+    ///                              ... __call_0[0] ...      // the call's own result
+    /// ```
+    ///
+    /// A function with `&mut` parameters is compiled (in `parse_function_after_fn`) to take its
+    /// parameters by value and return `(result, final value of each &mut parameter)`. The borrow
+    /// is exclusive for the duration of the call, so copying in and out is indistinguishable from
+    /// a real reference unless the callee reaches the same variable another way (a `static mut`).
+    /// The place expression is evaluated twice (once to read, once to write back).
+    fn hoist_borrowing_call(&mut self, expression: &mut Expression, prelude: &mut Vec<Statement>) {
+        let span = expression.span();
+        let mut places: Vec<Expression> = Vec::new();
+        {
+            let arguments: &mut Vec<Expression> = match expression {
+                Expression::Call { arguments, .. } | Expression::MethodCall { arguments, .. } => {
+                    arguments
+                }
+                _ => return,
+            };
+            for argument in arguments.iter_mut() {
+                if Self::is_mut_borrow(argument) {
+                    if let Expression::Call { arguments: inner, .. } = argument {
+                        let place = inner.remove(0);
+                        places.push(place.clone());
+                        *argument = place;
+                    }
+                }
+            }
+        }
+        // Operands (including any `?`) are evaluated before the call, in their original order.
+        self.hoist_tries(expression, prelude);
+
+        let temp = self.next_temporary("call");
+        let identifier = |name: &String| Expression::Identifier {
+            name: name.clone(),
+            span,
+        };
+        let element = |name: &String, index: i64| Expression::Index {
+            array: Box::new(Expression::Identifier {
+                name: name.clone(),
+                span,
+            }),
+            index: Box::new(Expression::Number { value: index, span }),
+            span,
+        };
+        let call = std::mem::replace(expression, identifier(&temp));
+        prelude.push(Statement::Assignment {
+            target: identifier(&temp),
+            value: call,
+            span,
+        });
+        for (index, place) in places.into_iter().enumerate() {
+            let value = element(&temp, index as i64 + 1);
+            match place {
+                // `xs[i] = value` is not an assignment target; elements are updated with
+                // `xs.modify(i, value)`.
+                Expression::Index { array, index: element_index, .. } => {
+                    prelude.push(Statement::Expression {
+                        expression: Expression::MethodCall {
+                            object: array,
+                            method: "modify".to_string(),
+                            arguments: vec![*element_index, value],
+                            generic_arguments: Vec::new(),
+                            span,
+                        },
+                        span,
+                    });
+                }
+                place => prelude.push(Statement::Assignment {
+                    target: place,
+                    value,
+                    span,
+                }),
+            }
+        }
+        *expression = element(&temp, 0);
+    }
+
+    /// `(value, name1, name2, ...)`: the result of a function with `&mut` parameters. A function
+    /// without a declared result returns `true` as a placeholder in the first slot.
+    fn mut_result_tuple(value: Option<Expression>, names: &[String], span: Span) -> Expression {
+        let mut elements = vec![value.unwrap_or(Expression::Boolean { value: true, span })];
+        for name in names {
+            elements.push(Expression::Identifier {
+                name: name.clone(),
+                span,
+            });
+        }
+        Expression::Tuple { elements, span }
+    }
+
+    /// Rewrites every `return` in a function with `&mut` parameters to return the result tuple.
+    fn rewrite_mut_returns(statements: &mut Vec<Statement>, names: &[String]) {
+        for statement in statements.iter_mut() {
+            match statement {
+                Statement::Return { value, span } => {
+                    let span = *span;
+                    let result = value.take();
+                    *value = Some(Self::mut_result_tuple(result, names, span));
+                }
+                Statement::If {
+                    body, else_body, ..
+                } => {
+                    Self::rewrite_mut_returns(body, names);
+                    if let Some(else_body) = else_body {
+                        Self::rewrite_mut_returns(else_body, names);
+                    }
+                }
+                Statement::While { body, .. }
+                | Statement::For { body, .. }
+                | Statement::ForEach { body, .. } => Self::rewrite_mut_returns(body, names),
+                Statement::Match { arms, .. } => {
+                    for arm in arms.iter_mut() {
+                        Self::rewrite_mut_returns(&mut arm.body, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn contains_try(expression: &Expression) -> bool {
+        if Self::is_mut_borrow(expression) {
+            return true;
+        }
         match expression {
             Expression::Call { name, arguments, .. } => {
                 (name == "__try" && arguments.len() == 1) || arguments.iter().any(Self::contains_try)
@@ -636,6 +780,10 @@ impl Parser {
     /// conditional, so a `?` there is left as a marker for the type checker to reject.
     fn hoist_tries(&mut self, expression: &mut Expression, prelude: &mut Vec<Statement>) {
         if !Self::contains_try(expression) {
+            return;
+        }
+        if Self::has_borrow_arguments(expression) {
+            self.hoist_borrowing_call(expression, prelude);
             return;
         }
         match expression {
@@ -801,6 +949,11 @@ impl Parser {
                         if name == "result_unwrap"
                             && arguments.len() == 1
                             && matches!(&arguments[0], Expression::Identifier { name, .. } if name.starts_with("__try_"))
+                ) || matches!(
+                    expression,
+                    Expression::Index { array, index, .. }
+                        if matches!(array.as_ref(), Expression::Identifier { name, .. } if name.starts_with("__call_"))
+                            && matches!(index.as_ref(), Expression::Number { value: 0, .. })
                 )
             }
             _ => false,
@@ -2953,7 +3106,53 @@ impl Parser {
         self.function_depth -= 1;
         self.current_function_return_type = previous_return_type;
 
-        let body = body_result?;
+        let mut body = body_result?;
+        let mut parameters = parameters;
+        let mut return_type = return_type;
+
+        // `&mut T` parameters: take the parameter by value and return
+        // `(result, final value of each &mut parameter)`; call sites copy the values back
+        // (see `hoist_borrowing_call`). Only free functions and methods without a `&mut self`
+        // receiver are supported.
+        let mut mutable_parameters: Vec<String> = Vec::new();
+        let mut result_elements: Vec<TypeExpr> = Vec::new();
+        for parameter in parameters.iter_mut() {
+            let borrowed = match parameter.type_name.as_ref().map(|annotation| annotation.expression()) {
+                Some(TypeExpr::Reference { mutable: true, inner }) => Some((**inner).clone()),
+                _ => None,
+            };
+            if let Some(inner) = borrowed {
+                if parameter.name == "self" {
+                    return self.error(
+                        "`&mut self` receivers are not supported yet: take the value by `&mut` as an ordinary parameter instead",
+                    );
+                }
+                mutable_parameters.push(parameter.name.clone());
+                result_elements.push(inner.clone());
+                parameter.type_name = Some(TypeAnnotation::new(inner));
+            }
+        }
+        if !mutable_parameters.is_empty() {
+            let declared_result = return_type
+                .as_ref()
+                .map(|annotation| annotation.expression().clone());
+            let had_return_type = declared_result.is_some();
+            let mut tuple = vec![declared_result.unwrap_or(TypeExpr::Named {
+                name: "bool".to_string(),
+                args: Vec::new(),
+            })];
+            tuple.extend(result_elements);
+            return_type = Some(TypeAnnotation::new(TypeExpr::Tuple(tuple)));
+
+            let tail_span = self.span_from(start);
+            Self::rewrite_mut_returns(&mut body, &mutable_parameters);
+            if !had_return_type {
+                body.push(Statement::Return {
+                    value: Some(Self::mut_result_tuple(None, &mutable_parameters, tail_span)),
+                    span: tail_span,
+                });
+            }
+        }
 
         Ok(Statement::Function {
             name,
@@ -3735,11 +3934,40 @@ impl Parser {
             // exactly like `x`; `&T` parameters accept it. Mutable borrows need aliasing
             // semantics, which do not exist yet.
             Token::Ampersand => {
+                let start = self.current_span().start;
                 self.advance();
                 if matches!(self.current(), Token::Identifier(word) if word == "mut") {
-                    return self.error(
-                        "Mutable borrow expressions (`&mut x`) are not supported yet: a borrow is read-only until aliasing is implemented",
-                    );
+                    // `&mut place` is only meaningful as a call argument. It is parsed as the
+                    // marker call `__mutborrow(place)`, which the statement desugaring turns
+                    // into copy-in / copy-out around the call (see `hoist_borrowing_call`).
+                    self.advance();
+                    let place = self.parse_unary()?;
+                    if !matches!(
+                        place,
+                        Expression::Identifier { .. }
+                            | Expression::Property { .. }
+                            | Expression::Index { .. }
+                    ) {
+                        return self.error(
+                            "A mutable borrow needs a variable, field or element: `&mut name`, `&mut value.field` or `&mut items[i]`",
+                        );
+                    }
+                    // Array elements are written back with `array.modify(index, value)`, which
+                    // needs the array to be a plain variable.
+                    if let Expression::Index { array, .. } = &place {
+                        if !matches!(array.as_ref(), Expression::Identifier { .. }) {
+                            return self.error(
+                                "An element borrow needs an array variable: `&mut name[index]`",
+                            );
+                        }
+                    }
+                    let span = Span::new(start, place.span().end);
+                    return Ok(Expression::Call {
+                        name: "__mutborrow".to_string(),
+                        arguments: vec![place],
+                        generic_arguments: Vec::new(),
+                        span,
+                    });
                 }
                 self.parse_unary()
             }

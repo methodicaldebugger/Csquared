@@ -696,7 +696,7 @@ impl TypeChecker {
             TypeExpr::Reference { mutable, inner } => {
                 if *mutable {
                     Err(FusionError::Syntax {
-                        message: "Mutable references (`&mut T`) are not supported yet; use `&T` for a read-only borrow".into(),
+                        message: "Mutable references (`&mut T`) are only supported as function parameters; use `&T` for a read-only borrow".into(),
                         span,
                     })
                 } else {
@@ -2287,6 +2287,15 @@ impl TypeChecker {
             for (index, (abi_type, argument)) in declaration.parameters.iter().zip(arguments).enumerate() {
                 self.validate_foreign_argument(name, index, abi_type, argument)?;
             }
+        }
+
+        // `&mut place` is rewritten into copy-in / copy-out around a call; a marker that survives
+        // was used somewhere else.
+        if name == "__mutborrow" {
+            return Err(FusionError::Syntax {
+                message: "Mutable borrow expressions (`&mut x`) can only be passed directly as an argument of a call, and not inside the right operand of `&&`/`||` or in a loop condition".into(),
+                span,
+            });
         }
 
         // `?` desugars at statement level; a marker that survives was used somewhere else.

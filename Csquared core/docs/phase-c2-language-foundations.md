@@ -54,10 +54,46 @@ lambda). Unknown methods are compile errors (`Option has no method 'x'`). New bu
 * **Arrays:** `concat(other)`, `index_of(value)` (an `Option<num>`), `join(separator)`.
   **Strings:** `is_empty()`, `repeat(n)`, `chars()`.
 
+## Follow-up (C4): mutable references as exclusive copy-in / copy-out
+
+`&mut T` is supported as a **function or method parameter type**, with `&mut place` at the call:
+
+```
+fn bump(counter: &mut num) -> num:
+    counter = counter + 1
+    return counter * 10
+
+main:
+    let n = 5
+    let result = bump(&mut n)     # n is now 6, result is 60
+```
+
+A place is a variable, a field (`&mut p.x`) or an element (`&mut xs[i]`). The compiler rewrites both
+sides, so the type checker, HIR and interpreter see ordinary values:
+
+* **Callee:** a function with `&mut` parameters takes them by value and returns
+  `(result, final value of each &mut parameter)`; every `return` is rewritten (a function without a
+  declared result uses `true` as a placeholder).
+* **Call site:** `bump(&mut n)` becomes `__call_0 = bump(n)`, `n = __call_0[1]`, and the expression's
+  value `__call_0[0]`. The same hoisting as `?` keeps evaluation order, so it works nested in
+  larger expressions (`bump(&mut n) + bump(&mut n)`) and `if` conditions.
+
+Because the borrow is exclusive for the call, copy-in / copy-out behaves like a real reference,
+with these differences and limits:
+
+* The place is evaluated twice (read, then written back); the callee cannot see changes made to the
+  same variable through another route (a `static mut`) until it returns.
+* `&mut` must be written at **every** call: calling a `&mut` function without it yields the tuple.
+* Not allowed: `&mut self` receivers, `&mut` in trait method declarations, function values and
+  lambdas with `&mut` parameters, storing a borrow, borrows in the right operand of `&&`/`||`, in
+  loop conditions or in `elif` conditions. `&mut T` anywhere else (fields, returns, locals) is a
+  checker error.
+* The compiled signature shows the tuple return type in diagnostics.
+
 ## Not done
 
 * **Async execution.** `await` still joins an OS thread; there is no executor, no preemptive
   cancellation (`scope_cancel` is a cooperative flag) and no typed handles. That is a design change.
-* **Mutable references and zero-copy slices.** Both need aliasing semantics. A candidate design for
-  `&mut T` parameters is copy-in/copy-out (exclusive borrow, written back when the call returns).
-* **Native backend** for references, slices, Option/Result methods, nested `?` and the new methods.
+* **Zero-copy slices** (borrowed views) and `&mut self` receivers need true aliasing.
+* **Native backend** for references, slices, Option/Result methods, nested `?`, mutable parameters
+  and the new methods.
