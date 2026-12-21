@@ -1620,6 +1620,18 @@ impl TypeChecker {
                 let array_type = self.infer_expression(array)?;
                 let index_type = self.infer_expression(index)?;
 
+                // Hash maps are indexed by key: `scores["ann"]` (a missing key panics).
+                if let Type::HashMap(key_type, value_type) = &array_type {
+                    if !self.types_compatible(key_type, &index_type) {
+                        return Err(self.type_mismatch(
+                            key_type.name(),
+                            index_type.name(),
+                            index.span(),
+                        ));
+                    }
+                    return Ok((**value_type).clone());
+                }
+
                 if !Self::integer_type(&index_type) {
                     return Err(self.type_mismatch("integer", index_type.name(), index.span()));
                 }
@@ -2308,6 +2320,53 @@ impl TypeChecker {
             for (index, (abi_type, argument)) in declaration.parameters.iter().zip(arguments).enumerate() {
                 self.validate_foreign_argument(name, index, abi_type, argument)?;
             }
+        }
+
+        // `?` desugars to `try_failed(temp)`: check the operand and the enclosing function here.
+        if name == "try_failed" && arguments.len() == 1 {
+            let operand = self.infer_expression(&arguments[0])?;
+            let is_option = match &operand {
+                Type::Option(_) => Some(true),
+                Type::Result(_, _) => Some(false),
+                Type::Unknown => None,
+                other => {
+                    return Err(FusionError::Syntax {
+                        message: format!(
+                            "The '?' operator needs an Option or a Result, found {}",
+                            other.name()
+                        ),
+                        span,
+                    });
+                }
+            };
+            if let (Some(is_option), Some(context)) = (is_option, self.current_function.as_ref()) {
+                if let Some(declared) = &context.declared_return_type {
+                    // A function with `&mut` parameters returns `(result, ...)`; its result is the
+                    // first element.
+                    let result_type = match declared {
+                        Type::Tuple(items) if !items.is_empty() => &items[0],
+                        other => other,
+                    };
+                    let compatible = match result_type {
+                        Type::Option(_) => is_option,
+                        Type::Result(_, _) => !is_option,
+                        Type::Unknown => true,
+                        _ => false,
+                    };
+                    if !compatible {
+                        return Err(FusionError::Syntax {
+                            message: format!(
+                                "The '?' operator on {} needs the enclosing function to return {}, but it returns {}",
+                                if is_option { "an Option" } else { "a Result" },
+                                if is_option { "Option" } else { "Result" },
+                                result_type.name()
+                            ),
+                            span,
+                        });
+                    }
+                }
+            }
+            return Ok(Type::Bool);
         }
 
         // `&mut place` is rewritten into copy-in / copy-out around a call; a marker that survives
@@ -3649,6 +3708,25 @@ impl TypeChecker {
             } => {
                 let array_type = self.infer_expression(array)?;
                 let index_type = self.infer_expression(index)?;
+
+                // `map[key] = value` inserts or replaces the entry.
+                if let Type::HashMap(key_type, map_value_type) = &array_type {
+                    if !self.types_compatible(key_type, &index_type) {
+                        return Err(self.type_mismatch(
+                            key_type.name(),
+                            index_type.name(),
+                            index.span(),
+                        ));
+                    }
+                    if !self.types_compatible(map_value_type, &value_type) {
+                        return Err(self.type_mismatch(
+                            map_value_type.name(),
+                            value_type.name(),
+                            value.span(),
+                        ));
+                    }
+                    return Ok(());
+                }
 
                 if !Self::integer_type(&index_type) {
                     return Err(self.type_mismatch("num", index_type.name(), index.span()));

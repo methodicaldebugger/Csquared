@@ -755,7 +755,7 @@ impl Parser {
 
     /// Replaces every hoistable `__try(operand)` marker inside `expression` with
     /// `result_unwrap(temp)`, appending to `prelude` the statements that compute and check the
-    /// operands (`temp = operand`, then `if result_is_err(temp): return Err(...)`).
+    /// operands (`temp = operand`, then `if try_failed(temp): return try_propagate(temp)`).
     ///
     /// Operands are visited in evaluation order. When a later sibling contains a `?`, every
     /// earlier non-trivial sibling is first spilled into its own temporary, so the original
@@ -796,15 +796,15 @@ impl Parser {
                     span,
                 });
                 prelude.push(Statement::If {
-                    condition: call("result_is_err", identifier()),
+                    condition: call("try_failed", identifier()),
                     body: vec![Statement::Return {
-                        value: Some(call("Err", call("result_unwrap_err", identifier()))),
+                        value: Some(call("try_propagate", identifier())),
                         span,
                     }],
                     else_body: None,
                     span,
                 });
-                *expression = call("result_unwrap", identifier());
+                *expression = call("try_value", identifier());
             }
             Expression::Binary {
                 left,
@@ -892,9 +892,9 @@ impl Parser {
     /// ```text
     /// total = a() + parse(text)? + b()      __spill_0 = a()
     ///                                ==>    __try_1 = parse(text)
-    ///                                       if result_is_err(__try_1):
-    ///                                           return Err(result_unwrap_err(__try_1))
-    ///                                       total = __spill_0 + result_unwrap(__try_1) + b()
+    ///                                       if try_failed(__try_1):
+    ///                                           return try_propagate(__try_1)
+    ///                                       total = __spill_0 + try_value(__try_1) + b()
     /// ```
     ///
     /// A `?` anywhere else (the right side of `&&`/`||`, loop conditions, `elif` conditions) is
@@ -929,7 +929,7 @@ impl Parser {
                 matches!(
                     expression,
                     Expression::Call { name, arguments, .. }
-                        if name == "result_unwrap"
+                        if name == "try_value"
                             && arguments.len() == 1
                             && matches!(&arguments[0], Expression::Identifier { name, .. } if name.starts_with("__try_"))
                 ) || matches!(

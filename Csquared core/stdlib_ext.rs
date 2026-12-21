@@ -168,6 +168,9 @@ const SIGS: &[(&str, &str, char)] = &[
     ("Ok", "u", 'r'),
     ("Err", "u", 'r'),
     ("option_is_none", "o", 'b'),
+    ("try_failed", "u", 'b'),
+    ("try_value", "u", 'u'),
+    ("try_propagate", "u", 'u'),
     ("option_expect", "os", 'u'),
     ("option_ok_or", "ou", 'r'),
     ("option_unwrap_or_else", "ou", 'u'),
@@ -993,6 +996,27 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             _ => a[1].clone(),
         },
         "option_is_none" => Value::Boolean(matches!(&a[0], Value::Option(None))),
+        // The `?` operator works on both Option and Result. `try_failed` is true for `None` and
+        // `Err(_)`, `try_value` extracts the payload of `Some(x)` / `Ok(x)`, and `try_propagate`
+        // is the value to return early: the same `None` / `Err(e)`.
+        "try_failed" => match &a[0] {
+            Value::Option(None) => Value::Boolean(true),
+            Value::Option(Some(_)) => Value::Boolean(false),
+            Value::Enum { enum_name, variant, .. } if enum_name == "Result" => {
+                Value::Boolean(variant == "Err")
+            }
+            other => panic!("The '?' operator needs an Option or a Result, found {}", other),
+        },
+        "try_value" => match &a[0] {
+            Value::Option(Some(inner)) => (**inner).clone(),
+            Value::Enum { enum_name, variant, values, .. }
+                if enum_name == "Result" && variant == "Ok" && values.len() == 1 =>
+            {
+                values[0].clone()
+            }
+            other => panic!("try_value() called on {}", other),
+        },
+        "try_propagate" => a[0].clone(),
         "option_expect" => match &a[0] {
             Value::Option(Some(inner)) => (**inner).clone(),
             _ => panic!("{}", s(&a, 1, f)),

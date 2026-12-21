@@ -821,6 +821,16 @@ impl Interpreter {
                 Value::Array(items)
             }
             (Value::Array(_), other) => panic!("array index must be a number, got {}", other),
+            (Value::HashMap(mut entries), key) => {
+                match entries
+                    .iter_mut()
+                    .find(|(entry_key, _)| values_equal(entry_key, &key))
+                {
+                    Some(entry) => entry.1 = value,
+                    None => entries.push((key, value)),
+                }
+                Value::HashMap(entries)
+            }
             (other, _) => panic!("Cannot assign to an element of {}", other),
         };
         self.store_place(array, updated);
@@ -2889,6 +2899,11 @@ impl Interpreter {
                             .cloned()
                             .unwrap_or_else(|| panic!("Array index out of bounds"))
                     }
+                    (Value::HashMap(entries), key) => entries
+                        .iter()
+                        .find(|(entry_key, _)| values_equal(entry_key, &key))
+                        .map(|(_, entry_value)| entry_value.clone())
+                        .unwrap_or_else(|| panic!("key not found in map: {}", key)),
                     (Value::Tuple(values), Value::Number(index)) => {
                         if index < 0 {
                             panic!("Tuple index out of bounds");

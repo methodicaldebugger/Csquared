@@ -100,6 +100,17 @@ place. Out-of-range indices panic with the index and the length. Assignment into
 is not covered. With this, `&mut` borrows may name nested elements (`&mut grid[1][0]`,
 `&mut bag.items[i]`).
 
+## Follow-up (C6): `?` on Option, hash map indexing
+
+* **`?` works on `Option` as well as `Result`.** The desugaring no longer hard-codes `Result`: it uses
+  `try_failed(temp)` (true for `None` and `Err(_)`), `try_value(temp)` (the payload of `Some`/`Ok`) and
+  `try_propagate(temp)` (the value to return early, the same `None` / `Err(e)`). The type checker
+  rejects an operand that is neither an Option nor a Result, and requires the enclosing function to
+  return the matching type (`Option` for an Option operand, `Result` for a Result operand).
+* **Hash maps can be indexed.** `scores["ann"]` reads a value (a missing key panics with
+  `key not found in map`) and `scores["ann"] = 5` inserts or replaces the entry, including through
+  fields and array elements. Keys and values are type-checked against the map's type.
+
 ## Not done
 
 * **Async execution.** `await` still joins an OS thread; there is no executor, no preemptive
