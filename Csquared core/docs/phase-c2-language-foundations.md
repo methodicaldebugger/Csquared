@@ -90,6 +90,16 @@ with these differences and limits:
   checker error.
 * The compiled signature shows the tuple return type in diagnostics.
 
+## Follow-up (C5): element assignment
+
+`xs[i] = v` was accepted by the type checker but failed at runtime (`Invalid assignment target`). The
+interpreter now supports it for arrays at any depth: `grid[i][j] = v`, `bag.items[i] = v` (an element
+of an array held in a field) and `boxes[i].width = v` (a field of a struct held in an array). Each
+assignment reads the container, replaces the element and stores the container back into its own
+place. Out-of-range indices panic with the index and the length. Assignment into a `HashMap` by key
+is not covered. With this, `&mut` borrows may name nested elements (`&mut grid[1][0]`,
+`&mut bag.items[i]`).
+
 ## Not done
 
 * **Async execution.** `await` still joins an OS thread; there is no executor, no preemptive

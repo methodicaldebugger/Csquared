@@ -647,28 +647,11 @@ impl Parser {
             span,
         });
         for (index, place) in places.into_iter().enumerate() {
-            let value = element(&temp, index as i64 + 1);
-            match place {
-                // `xs[i] = value` is not an assignment target; elements are updated with
-                // `xs.modify(i, value)`.
-                Expression::Index { array, index: element_index, .. } => {
-                    prelude.push(Statement::Expression {
-                        expression: Expression::MethodCall {
-                            object: array,
-                            method: "modify".to_string(),
-                            arguments: vec![*element_index, value],
-                            generic_arguments: Vec::new(),
-                            span,
-                        },
-                        span,
-                    });
-                }
-                place => prelude.push(Statement::Assignment {
-                    target: place,
-                    value,
-                    span,
-                }),
-            }
+            prelude.push(Statement::Assignment {
+                target: place,
+                value: element(&temp, index as i64 + 1),
+                span,
+            });
         }
         *expression = element(&temp, 0);
     }
@@ -3951,15 +3934,6 @@ impl Parser {
                         return self.error(
                             "A mutable borrow needs a variable, field or element: `&mut name`, `&mut value.field` or `&mut items[i]`",
                         );
-                    }
-                    // Array elements are written back with `array.modify(index, value)`, which
-                    // needs the array to be a plain variable.
-                    if let Expression::Index { array, .. } = &place {
-                        if !matches!(array.as_ref(), Expression::Identifier { .. }) {
-                            return self.error(
-                                "An element borrow needs an array variable: `&mut name[index]`",
-                            );
-                        }
                     }
                     let span = Span::new(start, place.span().end);
                     return Ok(Expression::Call {

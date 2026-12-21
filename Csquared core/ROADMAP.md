@@ -1,75 +1,75 @@
-# Fusion roadmap
+# Csquared roadmap
 
-**Order: Phase B1 (memory architecture) → Phase C (language completion) → Phase B2 (runtime completion) → bootstrapping.**
+**Order: Phase B1 (memory architecture) → Phase C (language completion) → Phase B2 (runtime completion) → Phase D (bootstrap) → Phase E/F (ecosystem and stabilization).**
 
-Memory model: tracing GC for ordinary objects, `defer` for deterministic cleanup of files, sockets and locks, explicit ownership for foreign resources. GC and `defer` are separate mechanisms; neither replaces the other. Fusion owns the memory-runtime interface, object model and semantics, and reuses an existing collector (Boehm-Demers-Weiser) instead of writing one.
+Memory model: tracing GC for ordinary objects, `defer` for deterministic cleanup of files, sockets and locks, explicit ownership for foreign resources. GC and `defer` are separate mechanisms; neither replaces the other. Csquared owns the memory-runtime interface, object model and semantics, and reuses an existing collector (Boehm-Demers-Weiser) instead of writing one: *build the memory-management architecture, not the garbage collector.*
 
-Status below is taken from the repository snapshot: interpreter and checker are far ahead of the native backend, so "native" items are called out separately.
+Status is taken from the repository and the project owner's test runs. The interpreter and type checker are far ahead of the native backend, so native gaps are listed separately. Detailed history lives in [`PHASE_STATUS.md`](PHASE_STATUS.md).
 
 ---
 
-## Phase B1 — Memory architecture (design, no migration)
+## Phase B1 — Memory architecture (design and groundwork, no migration)
 
-Define how memory works before touching the compiler.
+Authoritative documents: [`docs/phase-b1-memory-runtime-contract.md`](docs/phase-b1-memory-runtime-contract.md) (contract and exit criteria) and [`docs/B1.3-Memory-Runtime-Implementation-Contract.md`](docs/B1.3-Memory-Runtime-Implementation-Contract.md) (API, layouts, rooting, threads, finalizers; §14 decision-closure proposal; Appendix A carries the approved decisions).
 
-Authoritative contract: [`docs/phase-b1-memory-runtime-contract.md`](docs/phase-b1-memory-runtime-contract.md).
+- [x] **B1.1 — Close the contract.** Contract written; the approved decisions are recorded (B1.3 Appendix A). Items still marked *proposed* in B1.3 §14 need explicit approval before B2.
+- [x] **B1.2 — Allocation and layout inventory.** [`docs/memory-allocation-inventory.md`](docs/memory-allocation-inventory.md) plus the `docs/B1.2-*` source audits (allocation sites, stack and root liveness, generated calls, foreign boundaries and global roots).
+- [~] **B1.3 — Roots and foreign boundaries.** Memory API and root frames implemented and reported in [`docs/B1.3a-Memory-API-Implementation-Report.md`](docs/B1.3a-Memory-API-Implementation-Report.md); typed tuple/array layouts, closure/enum verification, foreign boundary enforcement and the finalizer lifecycle (B1.3c–f) remain.
+- [ ] **B1.4 — `defer` semantics and conformance requirements.** Cleanup on every scope exit (return, `?`, `break`/`continue`, panic); the cleanup-CFG the native backend lacks (`defer requires cleanup CFG lowering`).
+- [ ] **Cross-backend conformance suite:** the same programs on the interpreter and native, compared output; a defined integer-overflow policy (the interpreter promotes to wide integers, native `i64` wraps).
 
-- [ ] **Runtime interface:** allocation, object header, roots, tracing and collection API, behind an abstraction that hides the collector.
-- [ ] **Object layout:** requirements for strings, arrays, tuples, structs, enums and closure environments; interior pointers and future slices.
-- [ ] **Rooting strategy:** stack slots, registers, module-level storage (`static mut`), closure captures, and task boundaries.
-- [ ] **Foreign-memory boundary:** ownership rules for handles, and what finalizers may and may not do (no user code in GC finalizers).
-- [ ] **`defer` semantics:** cleanup on every scope exit (return, `?`, `break`/`continue`, panic); the cleanup-CFG requirement the native backend currently lacks.
-- [ ] **Decisions recorded:** share-nothing vs shared-heap tasks, conservative vs precise scanning, whether the interpreter's `Value` moves onto the same runtime.
-- [ ] **Cross-backend conformance suite:** same programs on interpreter and native, compared output; a defined integer-overflow policy.
-
-**Exit:** `docs/memory-architecture.md` plus the conformance harness. No GC in the build yet.
+**Exit:** the B1 acceptance criteria in the contract are met and the conformance harness runs. No GC in the build by default.
 
 ## Phase C — Language completion
 
-Finish the essentials. Most items exist only in the interpreter today.
+Done (interpreter and type checker; the project owner confirmed the suite passing at each step):
 
-- [ ] **Traits and bounds:** bounds and `where` clauses, generic traits, supertraits, associated types, trait objects (vtables) for heterogeneous collections.
-- [ ] **Generics:** bounds on generic structs, enums and impls; explicit specialization.
-- [ ] **References and slices:** real semantics for `&`/`&mut` (syntax-only today), slices, `char` and `u8`, exact-width integers and `f32` in LLVM.
-- [ ] **Option/Result and `?`:** method-style APIs instead of free functions; `?` in any expression position, not only statements.
+- [x] **Generics and traits:** structured generic-parameter metadata, trait bounds and `where` clauses, generic traits with argument-aware satisfaction, bounds on generic structs/enums/impls, multiple and nested trait arguments, several instantiations of one trait per type (C1.1–C1.3e).
+- [x] **Global storage:** `const`, `static`, `static mut`, visible to tasks (`static mut` fails clearly there); see [`docs/static-globals.md`](docs/static-globals.md).
+- [x] **Slices and references:** copy slices `xs[a..b]`; read-only `&T`/`&x`; `&mut T` parameters via exclusive copy-in / copy-out; element assignment `xs[i] = v` at any depth.
+- [x] **Option/Result:** method-style API (`is_some`, `unwrap_or`, `map`, `ok_or`, `and_then`, ...).
+- [x] **`?` in nested expressions** with evaluation order preserved (see limits in [`docs/phase-c2-language-foundations.md`](docs/phase-c2-language-foundations.md)).
+- [x] **Async foundations:** `task_join_timeout`; array `concat`/`index_of`/`join`; string `is_empty`/`repeat`/`chars`.
+
+Open:
+
+- [ ] **References, continued:** `&mut self` receivers, zero-copy (borrowed) slices, `&mut` in traits and function values. These need true aliasing semantics.
+- [ ] **Traits, continued:** associated types and constants, supertraits, trait objects (vtables) for heterogeneous collections, `Hash`/`Eq`/`Ord`; bounds are not checked when a generic caller passes its own type variable to a bounded callee.
+- [ ] **Types:** `char` and byte types as first-class types; exact-width integers and `f32` in the native backend (native lowers everything to `i64`/`double`).
 - [ ] **Control flow:** `match` as an expression, labelled loops, lazy and user-defined iterators.
-- [ ] **Collections:** O(1) `HashMap` (currently a `Vec` of pairs), sets, deques, `Hash`/`Eq`/`Ord` traits.
-- [ ] **Async:** real executor and cancellation, typed channel and task handles (currently plain `num`), a synchronised cell for shared mutable state.
-- [ ] **Globals:** `const` compile-time evaluability, the declaring-module-only write rule, native `static mut`, type aliases, field visibility.
-- [ ] **Native parity:** closures and captured environments, custom operators, all pattern forms. (`defer` waits for Phase B2.)
-- [ ] **Single compiler authority:** consolidate the legacy compatibility-AST checker and HIR so HIR is authoritative.
-- [ ] **Standard-library foundations** on top of the above.
+- [ ] **Collections:** `HashMap` is a vector of pairs (O(n) lookup); sets, deques, sorted maps; `m[k] = v` assignment.
+- [ ] **Async:** a real executor with suspension, preemptive cancellation and typed task/channel handles (`await` currently joins an OS thread).
+- [ ] **Single compiler authority:** make HIR authoritative and retire the legacy compatibility-AST path.
+- [ ] **Native parity:** closures, custom operators, mutable globals, and every feature above are interpreter-only until lowered.
+- [ ] **Standard-library foundations** beyond the helpers added so far.
 
-**Exit:** the interpreter and native backend accept the same language; the conformance suite from Phase B1 passes on both.
+**Exit:** the interpreter and native backend accept the same language and the conformance suite passes on both.
 
-## Phase B2 — Runtime completion (BDWGC integration)
+## Phase B2 — Runtime completion (full GC integration)
 
-Implement the Phase B1 design.
+Implements the Phase B1 contract.
 
-- [ ] **Collector integration:** BDWGC behind the runtime interface; replaces the never-freed program-lifetime arena.
+- [ ] **Collector integration:** BDWGC behind the runtime interface. Link and initialization plumbing exists behind `FUSION_GC_BACKEND=bdwgc` (B1.3 Appendix B) but no allocation site is migrated; the native heap is still a program-lifetime arena.
 - [ ] **GC-aware allocation** for strings, arrays, tuples, structs, enums and closure environments.
 - [ ] **Rooting:** stacks, globals and closures visible to the collector; thread registration for tasks.
 - [ ] **LLVM integration:** generated programs use the same runtime as the interpreter.
-- [ ] **Finalization rules** implemented as specified; foreign handles cleaned up deterministically, not by GC timing.
-- [ ] **`defer`:** cleanup-CFG lowering in the native backend, matching interpreter behavior.
+- [ ] **Finalization rules** as specified; foreign handles cleaned up deterministically, not by GC timing.
+- [ ] **`defer`:** cleanup-CFG lowering in the native backend, matching the interpreter.
 - [ ] **Migration:** move ordinary aggregates and closures off manual retain/release and clone-on-pass, gradually.
 - [ ] **Hardening:** cyclic-graph leak tests, stress and long-running tests, memory-growth checks.
 
 **Exit:** cyclic data structures are reclaimed, long-running native programs do not grow without bound, and `defer` works in both backends.
 
-## Milestone 4 — Bootstrapping
+## Phase D — Bootstrap
 
-Port the compiler to Fusion.
+Plan: [`docs/bootstrap.md`](docs/bootstrap.md).
 
-- [ ] **Prerequisites:** Phases C and B2 complete; HIR is the sole authority; stdlib covers files, processes, strings and collections needed by a compiler.
-- [ ] **Port in stages:** lexer and parser first, then name resolution and type checker, then HIR lowering and LLVM emission.
-- [ ] **Staged builds:** Rust compiler builds a Fusion-written compiler (stage 1), which builds itself (stage 2).
-- [ ] **Verification:** stage 1 and stage 2 produce identical output on the test suite.
+- [ ] **Prerequisites:** Phases C and B2 complete; HIR is the sole authority; the standard library covers the files, processes, strings and collections a compiler needs.
+- [ ] **Port in stages:** lexer and parser, then name resolution and type checker, then HIR lowering and LLVM emission.
+- [ ] **Staged builds:** the Rust compiler builds a Csquared-written compiler (stage 1), which builds itself (stage 2); both produce identical output on the test suite.
 
-**Exit:** Fusion compiles itself reproducibly.
+**Exit:** Csquared compiles itself reproducibly.
 
----
+## Phase E/F — Ecosystem and stabilization
 
-## After bootstrap
-
-Foundry package-graph integration (dependency source roots, lockfiles, workspaces), Toolchain Orchestrator, plugins, interoperability, portability, and release stabilization.
+Foundry package-graph integration (dependency source roots, lockfiles, workspaces), Toolchain Orchestrator, plugins, interoperability, portability, and release quality.

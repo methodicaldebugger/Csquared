@@ -7,9 +7,8 @@ diagnostics uniform. Everything goes through `validate_hir_generic_bounds` in `m
 
 * **Multiple simultaneous bounds.** `U: Convert<string> + Show` (inline or `where`) requires every
   bound; the first unsatisfied bound is reported. The same trait may be required more than once
-  with different arguments (`Convert<string> + Convert<num>`): each is checked on its own. (Today no
-  single type can satisfy both: the type checker allows one implementation of a given trait per
-  type, because two instantiations would both define the same method. See Limits.)
+  with different arguments (`Convert<string> + Convert<num>`): each is checked on its own. (Since C1.3e a type can implement
+  both instantiations and satisfy both bounds.)
 * **Multiple trait arguments.** `Pairing<string, num>` requires an impl with the arguments in that
   order; `Pairing<num, string>` is a different requirement.
 * **Nested arguments.** `Convert<Option<string>>`, `Convert<string[]>`, `Convert<Option<Option<..>>>`
@@ -40,10 +39,8 @@ type 'model.NumBox' does not implement trait 'model.Convert<string>' required by
 
 ## Limits
 
-* A type can implement a given generic trait only once. `impl Convert<string> for X` together with
-  `impl Convert<num> for X` is rejected by the type checker as a duplicate method, since method
-  lookup is keyed by type and method name. Supporting several instantiations needs method
-  resolution that also considers the trait arguments, a separate design decision.
+* Several instantiations of one generic trait on a single type (`Convert<string>` and `Convert<num>`) were
+  not allowed when this step was written; C1.3e added them when their patterns are disjoint.
 * Call-site enforcement still checks nominal argument types; a caller's own type variable passed to a
   bounded callee is not checked against its bounds.
 * Only the first unsatisfied bound is reported.

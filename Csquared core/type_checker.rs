@@ -1192,6 +1192,27 @@ impl TypeChecker {
                 }
             }
 
+            // A field reached through another field or an array element
+            // (`a.b.c = v`, `boxes[i].width = v`) is assignable when the variable at the root
+            // of the place is mutable; `property_type` validates the field itself.
+            Expression::Property { .. } | Expression::Index { .. } => {
+                let mut root = object;
+                while let Expression::Property { object: inner, .. }
+                | Expression::Index { array: inner, .. } = root
+                {
+                    root = &**inner;
+                }
+                match root {
+                    Expression::Identifier { name, .. } => {
+                        let variable = self
+                            .lookup_variable(name)
+                            .ok_or_else(|| self.unknown_variable(name, span))?;
+                        Ok(variable.mutable)
+                    }
+                    _ => Ok(false),
+                }
+            }
+
             _ => Ok(false),
         }
     }

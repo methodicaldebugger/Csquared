@@ -799,6 +799,47 @@ impl Interpreter {
     // Property assignment
     // =========================================================================
 
+    /// `xs[i] = value`, `grid[i][j] = value`, `p.items[i] = value`: reads the container, replaces
+    /// the element and stores the container back into its own place, so the update reaches the
+    /// owning variable at any nesting depth.
+    fn assign_index(&mut self, target: &Expression, value: Value) {
+        let Expression::Index { array, index, .. } = target else {
+            panic!("Invalid assignment target");
+        };
+        let index_value = self.evaluate(index);
+        let container = self.evaluate(array);
+        let updated = match (container, index_value) {
+            (Value::Array(mut items), Value::Number(position)) => {
+                if position < 0 || position as usize >= items.len() {
+                    panic!(
+                        "array index {} is out of bounds for length {}",
+                        position,
+                        items.len()
+                    );
+                }
+                items[position as usize] = value;
+                Value::Array(items)
+            }
+            (Value::Array(_), other) => panic!("array index must be a number, got {}", other),
+            (other, _) => panic!("Cannot assign to an element of {}", other),
+        };
+        self.store_place(array, updated);
+    }
+
+    /// Stores `value` into the place `target`: a variable, a field or an element.
+    fn store_place(&mut self, target: &Expression, value: Value) {
+        match target {
+            Expression::Identifier { name, .. } => {
+                if let Err(error) = self.environment.assign(name, value) {
+                    panic!("{}", error);
+                }
+            }
+            Expression::Property { object, name, .. } => self.assign_property(object, name, value),
+            Expression::Index { .. } => self.assign_index(target, value),
+            _ => panic!("Invalid assignment target"),
+        }
+    }
+
     fn assign_property(&mut self, object: &Expression, name: &str, value: Value) {
         match object {
             Expression::Identifier {
@@ -883,6 +924,30 @@ impl Interpreter {
                     }
                 }
             }
+
+            // A field of a struct stored in an array element: `shapes[0].width = 5`.
+            Expression::Index { .. } => match self.evaluate(object) {
+                Value::Struct {
+                    name: struct_name,
+                    type_arguments,
+                    mut fields,
+                } => {
+                    self.validate_struct_field_identity(&struct_name, name);
+                    if !fields.contains_key(name) {
+                        panic!("Unknown field '{}' on struct '{}'", name, struct_name);
+                    }
+                    fields.insert(name.to_string(), value);
+                    self.assign_index(
+                        object,
+                        Value::Struct {
+                            name: struct_name,
+                            type_arguments,
+                            fields,
+                        },
+                    );
+                }
+                _ => panic!("Property assignment requires a struct"),
+            },
 
             _ => {
                 panic!("Invalid property assignment target");
@@ -2073,6 +2138,10 @@ impl Interpreter {
 
                     Expression::Property { object, name, .. } => {
                         self.assign_property(object, name, result);
+                    }
+
+                    Expression::Index { .. } => {
+                        self.assign_index(target, result);
                     }
 
                     _ => {

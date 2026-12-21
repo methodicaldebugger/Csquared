@@ -430,7 +430,7 @@ pool task and test panic isolation.
 - Timezones: bundled IANA tzdata 2025b TZif files as an embedded fallback, preserving historical
   transitions on systems without a system timezone database.
 - Preemptive green threads and truly suspending async/await with async I/O remain unimplemented;
-  see `REQUESTED_RUNTIME_COMPLETION_STATUS.md` for the required architectural work.
+  see `ROADMAP.md` (Phase C, async execution) for the required architectural work.
 
 
 ### Latest Phase 3 increment — package-scoped multi-module linking
@@ -612,7 +612,7 @@ Registry metadata is now explicitly versioned (format 1) with mandatory exact id
 - This is a readiness/audit increment, not a claim that Phase 3 has passed. Rust compilation, test execution and real native integration remain unverified in this environment because `cargo`, `rustc` and `rustfmt` are unavailable. The roadmap still records HIR authority, unified type resolution/generic substitution, remaining ABI coverage and type-level namespace work as open scope decisions.
 
 
-## Phase C1.2b — Generic trait bounds (implementation added; verification pending)
+## Phase C1.2b — Generic trait bounds (complete)
 
 - Trait names in generic-bound metadata are resolved in the declaration module's
   import context, including selected imports and module aliases.
@@ -629,7 +629,7 @@ Registry metadata is now explicitly versioned (format 1) with mandatory exact id
 - Known limitation carried into C1.2c: trait-implementation matching for generic
   trait impl targets still needs full specialization matching for generic applications.
 
-## Phase C1.2c — Bounds on generic structs, enums, and impls (implementation in progress)
+## Phase C1.2c — Bounds on generic structs, enums, and impls (complete)
 
 - The parser already records inline and `where` bounds on struct, enum, and impl
   declarations; this milestone adds enforcement rather than new syntax.
@@ -643,7 +643,42 @@ Registry metadata is now explicitly versioned (format 1) with mandatory exact id
   checked using receiver substitutions.
 - Regression cases were added for positive/negative generic struct and enum bounds,
   imported generic structs, and positive/negative bounded generic impl receivers.
-- Generic trait-impl matching remains nominal rather than fully specialized for
-  applications such as `impl<T> Printable for Wrapper<T>`.
-- Not yet verified: Cargo/rustc/rustfmt are unavailable in the editing environment.
-  Run the complete test suite before treating C1.2c as complete.
+- Generic trait-impl matching was nominal at this stage; it was replaced by full
+  target-pattern and trait-argument matching in C1.3b.
+- The project owner later confirmed that the complete test suite passes.
+
+## Phase C1.3 — Generic traits (complete)
+
+- C1.3a: generic trait bound arguments (`T: Convert<string>`), arity and scope validation.
+- C1.3b: trait impl headers retain the target pattern and ordered trait arguments; impl matching
+  unifies both (`docs/phase-c1-3b-*.md`).
+- C1.3c: bound satisfaction is argument-aware: `Convert<num>` never satisfies `Convert<string>`;
+  trait arguments are substituted from explicit and inferred generic arguments, across modules
+  (`docs/phase-c1-3c-generic-trait-bound-satisfaction.md`).
+- C1.3d: multiple simultaneous bounds, multiple and nested trait arguments, bounds that use other
+  generic parameters, one diagnostic shape for missing versus incompatible implementations
+  (`docs/phase-c1-3d-advanced-generic-bounds.md`).
+- C1.3e: one type may implement several disjoint instantiations of a generic trait
+  (`docs/phase-c1-3e-multiple-generic-trait-instantiations.md`).
+- The project owner confirmed the full test suite passing after each step.
+
+## Phase C2–C5 — Language foundations (complete in the interpreter and type checker)
+
+Details and limits: `docs/phase-c2-language-foundations.md`.
+
+- Slices `xs[a..b]`, `xs[a..]`, `xs[..b]` (copies) for arrays and strings.
+- Read-only references: `&T` annotations and `&x` expressions.
+- Option and Result methods (`is_some`, `unwrap_or`, `map`, `ok_or`, ...), new builtins and
+  `array_slice`.
+- `?` inside nested expressions with evaluation order preserved (not in the right operand of
+  `&&`/`||`, loop conditions or `elif` conditions).
+- `task_join_timeout`; array `concat`, `index_of`, `join`; string `is_empty`, `repeat`, `chars`.
+- Mutable references as `&mut T` parameters (exclusive copy-in / copy-out); not `&mut self`.
+- Element assignment `xs[i] = v`, nested and through fields.
+- Native backend: none of the above is lowered yet.
+
+## Global variables (`const`, `static`, `static mut`)
+
+Implemented in the interpreter, type checker and module system; `static mut` is rejected by the
+native backend. Tasks evaluate `const` and `static` declarations and fail clearly on `static mut`.
+Details: `docs/static-globals.md`.
