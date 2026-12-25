@@ -2369,6 +2369,15 @@ impl TypeChecker {
             return Ok(Type::Bool);
         }
 
+        // A `match` expression is rewritten into a statement before the statement that uses it; a
+        // marker that survives was in a position that cannot be hoisted.
+        if name == "__match" {
+            return Err(FusionError::Syntax {
+                message: "A match expression can be used in declarations, assignments, returns, expression statements and `if` conditions, but not in the right operand of `&&`/`||`, in a loop condition or in an `elif` condition".into(),
+                span,
+            });
+        }
+
         // `&mut place` is rewritten into copy-in / copy-out around a call; a marker that survives
         // was used somewhere else.
         if name == "__mutborrow" {

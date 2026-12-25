@@ -2,6 +2,12 @@
 name = "fusion-sqlite"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+
+[features]
+default = []
+# Requires a SQLCipher amalgamation selected through SQLCIPHER_AMALGAMATION.
+sqlcipher = []
 
 [dependencies]
 

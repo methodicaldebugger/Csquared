@@ -1,64 +1,34 @@
-//! contents of ffi_loader.rs
-
-use std::process::Command;
-use std::path::{Path, PathBuf};
 use libloading::{Library, Symbol};
-use std::error::Error;
+use std::{error::Error, path::{Path, PathBuf}, process::Command};
 
-pub struct CFFIBridge {
-    lib_path: PathBuf,
-}
+pub struct CFFIBridge { lib_path: PathBuf }
 
 impl CFFIBridge {
-    /// Compiles a target C source file into a shared library using local Clang.
-    pub fn compile_c_source(c_source_path: &Path, output_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
-        let file_stem = c_source_path.file_stem()
-            .ok_or("Invalid C source file path")?
-            .to_str()
-            .ok_or("Invalid UTF-8 in filename")?;
-
-        // Determine output DLL path for Windows (or .so / .dylib for other platforms)
-        let output_filename = format!("{}.dll", file_stem);
-        let output_path = output_dir.join(output_filename);
-
-        println!("Compiling C source using Clang: {:?}", c_source_path);
-
-        // Explicitly point to your local clang installation if needed, or invoke system clang
-        let clang_path = r"C:\llvm\bin\clang.exe";
-        
-        let status = Command::new(clang_path)
-            .arg("-shared")
-            .arg("-o")
-            .arg(&output_path)
-            .arg(c_source_path)
-            .status()?;
-
-        if !status.success() {
-            return Err("Clang compilation failed".into());
-        }
-
-        println!("Successfully generated shared library: {:?}", output_path);
-        Ok(output_path)
+    /// Compile one C source file with Clang found on PATH. This helper is for
+    /// trusted local development only; production builds should use LocalExecutor.
+    pub fn compile_c_source(source: &Path, output_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        if !source.is_file() { return Err(format!("C source does not exist: {}", source.display()).into()); }
+        std::fs::create_dir_all(output_dir)?;
+        let stem = source.file_stem().and_then(|s| s.to_str()).ok_or("Invalid source filename")?;
+        let extension = if cfg!(target_os = "windows") { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        let prefix = if cfg!(target_os = "windows") { "" } else { "lib" };
+        let output = output_dir.join(format!("{prefix}{stem}.{extension}"));
+        let mut command = Command::new("clang");
+        command.arg("-shared");
+        if !cfg!(target_os = "windows") { command.arg("-fPIC"); }
+        let status = command.arg("-o").arg(&output).arg(source).status()?;
+        if !status.success() { return Err("Clang compilation failed".into()); }
+        Ok(output)
     }
 
-    /// Loads the compiled dynamic library and prepares for execution.
-    pub fn new(lib_path: PathBuf) -> Self {
-        Self { lib_path }
-    }
+    pub fn new(lib_path: PathBuf) -> Self { Self { lib_path } }
 
-    /// Dynamically loads a symbol (e.g., add_numbers) and executes it with integer arguments.
     pub fn call_add_numbers(&self, a: i32, b: i32) -> Result<i32, Box<dyn Error>> {
+        // Keep the Library alive for the entire symbol invocation.
         unsafe {
-            // Load the dynamic library (.dll)
-            let lib = Library::new(&self.lib_path)?;
-
-            // Look up the exact function symbol exported by the C code
-            // Type signature matches: int add_numbers(int, int)
-            let func: Symbol<unsafe extern "C" fn(i32, i32) -> i32> = lib.get(b"add_numbers")?;
-
-            // Execute the foreign C function safely through the ABI boundary
-            let result = func(a, b);
-            Ok(result)
+            let library = Library::new(&self.lib_path)?;
+            let func: Symbol<unsafe extern "C" fn(i32, i32) -> i32> = library.get(b"add_numbers")?;
+            Ok(func(a, b))
         }
     }
 }

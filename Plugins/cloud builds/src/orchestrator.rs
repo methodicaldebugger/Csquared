@@ -1,57 +1,38 @@
-//! contents of orchestrator.rs
+use crate::{executor::LocalExecutor, BuildResult, CloudBuildConfig};
+use std::{error::Error, path::Path};
 
-use crate::{CloudBuildConfig, CloudBuildPlugin, BuildResult};
-use std::path::Path;
-use std::error::Error;
-use std::fs;
-
+/// The orchestration boundary is intentionally transport-independent. Foundry
+/// can call this locally today; a remote executor can implement the same
+/// request/result contract in a later milestone.
 pub struct OrchestratorBridge {
-    plugin: CloudBuildPlugin,
+    executor: LocalExecutor,
 }
 
 impl OrchestratorBridge {
-    pub fn new(endpoint: String, token: String) -> Self {
-        Self {
-            plugin: CloudBuildPlugin::new(endpoint, token),
-        }
+    pub fn new(cache_dir: impl Into<std::path::PathBuf>, artifact_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self { executor: LocalExecutor::new(cache_dir, artifact_dir) }
     }
 
-    /// Prepares workspace assets, invokes remote build, and writes out the resulting binaries.
-    pub async fn dispatch_build(
-        &self,
-        source_dir: &Path,
-        target_arch: &str,
-        lang: &str,
-        opt_level: u8,
-        output_dest: &Path,
-    ) -> Result<(), Box<dyn Error>> {
-        if !source_dir.exists() {
-            return Err(format!("Source path does not exist: {:?}", source_dir).into());
-        }
-
+    pub async fn dispatch_build(&self, source_dir: &Path, target_arch: &str, lang: &str,
+        opt_level: u8, output_dest: &Path) -> Result<BuildResult, Box<dyn Error + Send + Sync>> {
         let config = CloudBuildConfig {
             target_architecture: target_arch.to_string(),
             language_plugin: lang.to_string(),
             source_path: source_dir.to_path_buf(),
             optimization_level: opt_level,
+            timeout_seconds: None,
+            environment: Default::default(),
+            sandbox: Default::default(),
+            artifact_targets: Vec::new(),
         };
-
-        println!("Connecting to Fusion cloud builder for architecture: {}...", target_arch);
-        let result: BuildResult = self.plugin.execute_remote_build(&config).await?;
-
+        let mut result = self.executor.execute(&config).await?;
         if result.success {
-            println!("Cloud build completed successfully in {}ms", result.execution_time_ms);
-            if let Some(artifact) = result.artifact_path {
-                if artifact.exists() {
-                    fs::copy(&artifact, output_dest)?;
-                    println!("Artifact successfully deployed to: {:?}", output_dest);
-                }
+            if let Some(artifact) = &result.artifact_path {
+                if let Some(parent) = output_dest.parent() { std::fs::create_dir_all(parent)?; }
+                std::fs::copy(artifact, output_dest)?;
+                result.artifact_path = Some(output_dest.to_path_buf());
             }
-        } else {
-            eprintln!("Cloud build failed:\n{}", result.logs);
-            return Err("Remote compilation returned a non-zero exit code.".into());
         }
-
-        Ok(())
+        Ok(result)
     }
 }

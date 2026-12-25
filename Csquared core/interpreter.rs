@@ -807,6 +807,13 @@ impl Interpreter {
             panic!("Invalid assignment target");
         };
         let index_value = self.evaluate(index);
+        // A map held in a variable is updated in place (O(1)) instead of copied and stored back.
+        if let Expression::Identifier { name, .. } = &**array {
+            if let Some(Value::HashMap(map)) = self.environment.get_mut(name) {
+                map.insert(index_value, value);
+                return;
+            }
+        }
         let container = self.evaluate(array);
         let updated = match (container, index_value) {
             (Value::Array(mut items), Value::Number(position)) => {
@@ -822,13 +829,7 @@ impl Interpreter {
             }
             (Value::Array(_), other) => panic!("array index must be a number, got {}", other),
             (Value::HashMap(mut entries), key) => {
-                match entries
-                    .iter_mut()
-                    .find(|(entry_key, _)| values_equal(entry_key, &key))
-                {
-                    Some(entry) => entry.1 = value,
-                    None => entries.push((key, value)),
-                }
+                entries.insert(key, value);
                 Value::HashMap(entries)
             }
             (other, _) => panic!("Cannot assign to an element of {}", other),
@@ -1081,10 +1082,10 @@ impl Interpreter {
                 if arguments.len() % 2 != 0 {
                     panic!("hashmap() expects an even number of key/value arguments");
                 }
-                let mut entries = Vec::new();
+                let mut entries = crate::value::ValueMap::new();
                 let values: Vec<Value> = arguments.iter().map(|a| self.evaluate(a)).collect();
                 for pair in values.chunks(2) {
-                    entries.push((pair[0].clone(), pair[1].clone()));
+                    entries.insert(pair[0].clone(), pair[1].clone());
                 }
                 return Value::HashMap(entries);
             }
@@ -2865,6 +2866,18 @@ impl Interpreter {
             // Indexing
             // -----------------------------------------------------------------
             Expression::Index { array, index, .. } => {
+                // `map[key]` on a variable looks the key up in place, without copying the map.
+                if let Expression::Identifier { name, .. } = &**array {
+                    if matches!(self.environment.get(name), Some(Value::HashMap(_))) {
+                        let key = self.evaluate(index);
+                        if let Some(Value::HashMap(map)) = self.environment.get(name) {
+                            return map
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_else(|| panic!("key not found in map: {}", key));
+                        }
+                    }
+                }
                 let array_value = self.evaluate(array);
                 let index_value = self.evaluate(index);
                 if let Value::Struct { name, .. } = &array_value {
@@ -2900,9 +2913,8 @@ impl Interpreter {
                             .unwrap_or_else(|| panic!("Array index out of bounds"))
                     }
                     (Value::HashMap(entries), key) => entries
-                        .iter()
-                        .find(|(entry_key, _)| values_equal(entry_key, &key))
-                        .map(|(_, entry_value)| entry_value.clone())
+                        .get(&key)
+                        .cloned()
                         .unwrap_or_else(|| panic!("key not found in map: {}", key)),
                     (Value::Tuple(values), Value::Number(index)) => {
                         if index < 0 {
@@ -3559,6 +3571,17 @@ impl Interpreter {
         method: &str,
         arguments: &[Expression],
     ) -> Value {
+        // Common map operations on a variable run in place: evaluating the receiver would copy
+        // the whole map for every call.
+        if let Expression::Identifier { name, .. } = object {
+            if matches!(self.environment.get(name), Some(Value::HashMap(_))) {
+                if let Some(result) = self.evaluate_hashmap_method_in_place(name, method, arguments)
+                {
+                    return result;
+                }
+            }
+        }
+
         let object_value = self.evaluate(object);
 
         match object_value.clone() {
@@ -4248,10 +4271,52 @@ impl Interpreter {
         }
     }
 
+    /// `insert`, `get`, `remove`, `contains_key`, `length`, `count`, `is_empty` and `clear` on a map
+    /// stored in variable `name`, without copying it. Returns `None` for any other method, which
+    /// takes the general path.
+    fn evaluate_hashmap_method_in_place(
+        &mut self,
+        name: &str,
+        method: &str,
+        arguments: &[Expression],
+    ) -> Option<Value> {
+        let expected = match method {
+            "insert" => 2,
+            "get" | "remove" | "contains_key" => 1,
+            "get_length" | "length" | "count" | "is_empty" | "clear" => 0,
+            _ => return None,
+        };
+        if arguments.len() != expected {
+            panic!("{}() expects {} argument(s)", method, expected);
+        }
+        let evaluated: Vec<Value> = arguments.iter().map(|a| self.evaluate(a)).collect();
+        let Some(Value::HashMap(map)) = self.environment.get_mut(name) else {
+            return None;
+        };
+        Some(match method {
+            "insert" => {
+                let mut items = evaluated.into_iter();
+                let key = items.next().expect("a key");
+                let value = items.next().expect("a value");
+                map.insert(key, value);
+                Value::None
+            }
+            "get" => Value::Option(map.get(&evaluated[0]).map(|found| Box::new(found.clone()))),
+            "remove" => Value::Option(map.remove(&evaluated[0]).map(Box::new)),
+            "contains_key" => Value::Boolean(map.contains_key(&evaluated[0])),
+            "clear" => {
+                map.clear();
+                Value::None
+            }
+            "is_empty" => Value::Boolean(map.is_empty()),
+            _ => Value::Number(map.len() as i64),
+        })
+    }
+
     fn evaluate_hashmap_method(
         &mut self,
         object: &Expression,
-        mut entries: Vec<(Value, Value)>,
+        mut entries: crate::value::ValueMap,
         method: &str,
         arguments: &[Expression],
     ) -> Value {
@@ -4262,11 +4327,7 @@ impl Interpreter {
                 };
                 let k = self.evaluate(&arguments[0]);
                 let v = self.evaluate(&arguments[1]);
-                if let Some((_, old)) = entries.iter_mut().find(|(key, _)| key == &k) {
-                    *old = v.clone();
-                } else {
-                    entries.push((k, v));
-                }
+                entries.insert(k, v);
                 self.replace_hashmap(object, entries);
                 Value::None
             }
@@ -4275,20 +4336,14 @@ impl Interpreter {
                     panic!("get() expects key")
                 };
                 let k = self.evaluate(&arguments[0]);
-                Value::Option(
-                    entries
-                        .iter()
-                        .find(|(key, _)| key == &k)
-                        .map(|(_, v)| Box::new(v.clone())),
-                )
+                Value::Option(entries.get(&k).map(|v| Box::new(v.clone())))
             }
             "remove" => {
                 if arguments.len() != 1 {
                     panic!("remove() expects key")
                 };
                 let k = self.evaluate(&arguments[0]);
-                let pos = entries.iter().position(|(key, _)| key == &k);
-                let out = pos.map(|i| entries.remove(i).1);
+                let out = entries.remove(&k);
                 self.replace_hashmap(object, entries);
                 out.map_or(Value::Option(None), |v| Value::Option(Some(Box::new(v))))
             }
@@ -4297,7 +4352,7 @@ impl Interpreter {
                     panic!("contains_key() expects key")
                 };
                 let k = self.evaluate(&arguments[0]);
-                Value::Boolean(entries.iter().any(|(key, _)| key == &k))
+                Value::Boolean(entries.contains_key(&k))
             }
             "get_length" | "length" => Value::Number(entries.len() as i64),
             "count" => {
@@ -4313,7 +4368,7 @@ impl Interpreter {
                 Value::Boolean(entries.is_empty())
             }
             "clear" => {
-                self.replace_hashmap(object, Vec::new());
+                self.replace_hashmap(object, crate::value::ValueMap::new());
                 Value::None
             }
             "keys" => Value::Array(entries.into_iter().map(|(k, _)| k).collect()),
@@ -4328,7 +4383,7 @@ impl Interpreter {
         }
     }
 
-    fn replace_hashmap(&mut self, object: &Expression, entries: Vec<(Value, Value)>) {
+    fn replace_hashmap(&mut self, object: &Expression, entries: crate::value::ValueMap) {
         match object {
             Expression::Identifier { name, .. } => match self.environment.get_mut(name) {
                 Some(slot) => *slot = Value::HashMap(entries),
@@ -5125,7 +5180,7 @@ mod call_depth_tests {
         let map = Value::HashMap(vec![
             (Value::String("first".to_string()), Value::Option(None)),
             (Value::String("second".to_string()), Value::Option(Some(Box::new(Value::Number(9))))),
-        ]);
+        ].into());
         assert_eq!(
             interpreter.runtime_type_of_value(&map),
             Type::HashMap(

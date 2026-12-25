@@ -168,6 +168,7 @@ const SIGS: &[(&str, &str, char)] = &[
     ("Ok", "u", 'r'),
     ("Err", "u", 'r'),
     ("option_is_none", "o", 'b'),
+    ("__match_pending", "", 'u'),
     ("try_failed", "u", 'b'),
     ("try_value", "u", 'u'),
     ("try_propagate", "u", 'u'),
@@ -429,11 +430,14 @@ fn byte_array(a: &[Value], i: usize, f: &str) -> Vec<u8> {
 }
 
 fn process_value(r: os_ext::ProcessResult) -> Value {
-    Value::HashMap(vec![
-        (Value::String("status".into()), Value::Number(r.status)),
-        (Value::String("stdout".into()), Value::String(r.stdout)),
-        (Value::String("stderr".into()), Value::String(r.stderr)),
-    ])
+    Value::HashMap(
+        vec![
+            (Value::String("status".into()), Value::Number(r.status)),
+            (Value::String("stdout".into()), Value::String(r.stdout)),
+            (Value::String("stderr".into()), Value::String(r.stderr)),
+        ]
+        .into(),
+    )
 }
 
 fn regex(f: &str, pattern: &str) -> Regex {
@@ -1017,6 +1021,8 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
             other => panic!("try_value() called on {}", other),
         },
         "try_propagate" => a[0].clone(),
+        // Placeholder a `match` expression's temporary holds until an arm assigns its value.
+        "__match_pending" => Value::Boolean(false),
         "option_expect" => match &a[0] {
             Value::Option(Some(inner)) => (**inner).clone(),
             _ => panic!("{}", s(&a, 1, f)),
@@ -1279,9 +1285,8 @@ pub fn call(interp: &mut Interpreter, name: &str, a: Vec<Value>) -> Value {
         },
         "map_get_or" => match &a[0] {
             Value::HashMap(entries) => entries
-                .iter()
-                .find(|(k, _)| *k == a[1])
-                .map(|(_, v)| v.clone())
+                .get(&a[1])
+                .cloned()
                 .unwrap_or_else(|| a[2].clone()),
             _ => panic!("map_get_or() expects a map"),
         },

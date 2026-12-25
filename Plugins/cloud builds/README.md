@@ -1,110 +1,169 @@
-# Cloud Builds
+# Fusion Cloud Builds
 
-This plugin provides an integration point for remote Fusion builds.
-The goal is not simply to "run the compiler on a server".
-A cloud build system should understand Fusion's build graph and provide
-reproducible remote execution.
+Fusion Cloud Builds provides a reproducible local executor and an authenticated
+remote-worker protocol. It is still an early implementation: use dedicated
+workers and do not expose the worker directly to the public internet.
 
-CLOUD BUILDS COULD BECOME VITAL AS THEY ENABLE FUSION DEVELOPERS TO AVOID INSTALLING MANY LOCAL ECOSYSTEM PLUGINS.
-Instead the server has the ecosystem plugins, the developer just installs fusion(basic/vanilla) + cloud builds. 
-The developer may download or write millions of lines of foreign code and let's the server handle the ecosystem plugins.
+## Implemented
 
+### Build inputs and provenance
 
-# Fusion Cloud Builds Plugin
+- Stable SHA-256 source-tree hashing and tar source packages.
+- Source packaging excludes `.git`, `target`, and `.fusion-cache`; symlinks are
+  rejected. Worker extraction rejects absolute paths, parent traversal, and
+  symlink/hard-link entries.
+- Serializable build graph model (`build_graph::BuildGraph`) with node IDs,
+  dependency edges, declared input/output paths, dependency metadata, cycle
+  detection, and exact declared-output resolution.
+- Reproducible build keys include source content, target, language, optimization,
+  toolchain identity, build environment, selected Cargo targets, and sandbox
+  image policy.
+- A `build.lock.json` provenance record is written next to cache manifests.
+  Rust package name/version/source/checksum data is read from `Cargo.lock`.
+  Non-Rust dependency resolution is not automatic; declare and vendor those
+  dependencies in the project/toolchain image.
 
-The Cloud Builds plugin enables Fusion projects to delegate heavy foreign compilation tasks (such as C/C++, Rust, or Swift toolchains) to isolated, managed remote build servers. 
+### Sandboxing and resource controls
 
-## Features
-- **Zero Local Footprint:** Eliminates the need to install heavy SDKs, compilers, or platform linkers locally.
-- **Orchestrator Integration:** Automatically hooked into Foundry's build pipeline via the toolchain manager.
-- **Reproducible Artifacts:** Guarantees consistent build outputs across different developer environments.
+Enable sandbox mode by supplying an immutable container image digest. The
+executor wraps compiler execution in Docker/Podman with:
 
-## Potential architecture
+- `--network=none`, read-only container root, and a single writable workspace;
+- dropped Linux capabilities and `no-new-privileges`;
+- CPU, memory, PID, and temporary-filesystem limits;
+- a non-root container user matching the workspace owner;
+- image digest included in the build key.
 
-    Fusion project
-         |
-         v
-       Foundry
-         |
-         v
-    Build graph
-         |
-         v
-    Remote executor
-         |
-         v
-    Build worker
-         |
-         v
-    Artifacts
-         |
-         v
-    Fusion project
+A temporary directory by itself is not a sandbox. The worker refuses builds
+without sandbox mode and a digest-pinned image. The container runtime and host
+kernel remain part of the trust boundary; disk quotas, custom seccomp profiles,
+VM isolation, and protection from runtime/kernel vulnerabilities are not
+implemented here. Keep workers unprivileged and disposable.
 
-## Potential responsibilities
+Example local sandbox invocation:
 
-- package build inputs
-- identify dependencies
-- select workers
-- upload source/artifacts
-- execute build tasks
-- cache build inputs
-- stream logs
-- collect diagnostics
-- retrieve artifacts
-- verify artifacts
-- support reproducible builds
+```sh
+cloud-build --language c --target x86_64-unknown-linux-gnu \
+  --sandbox-image 'registry.example/toolchains/clang@sha256:YOUR_IMAGE_DIGEST' \
+  ./native-project
+```
 
-## Content-addressed caching
+The image must already be present locally (the runtime uses `--pull=never`) and contain the requested compiler/toolchain and its target sysroot.
+For Rust builds, dependencies must already be available in the image/cache or
+vendored; sandbox network access is disabled.
 
-A future implementation could use content-addressed inputs and outputs.
+### Artifacts and Cargo target selection
 
-For example:
+- C, C++, and Swift produce one shared-library artifact.
+- Rust Cargo JSON messages are inspected and all supported produced targets
+  (shared/static libraries and binaries) are collected as separate artifacts.
+- Repeat `--artifact-target NAME` to select Rust Cargo target names. With no
+  selectors, all supported target artifacts reported by Cargo are collected.
+- Every artifact has its own SHA-256, cache entry, and result metadata.
+- Declared graph outputs can be resolved and checked with
+  `BuildGraph::resolve_outputs`; graph scheduling and dependency execution are
+  not yet wired into the local executor.
 
-    source hash
-        +
-    dependency hashes
-        +
-    toolchain hash
-        |
-        v
-    reproducible build key
+### Cache and attestations
 
-This can make remote build caching substantially more reliable.
+- Local content-addressed cache validates each artifact hash before reuse.
+- Remote cache blob endpoints accept only blobs whose SHA-256 matches the URL
+  digest. The client exposes upload/download helpers. Remote cache lookup is
+  not yet automatically integrated into `LocalExecutor` build dispatch.
+- Workers produce HMAC-SHA256 attestations for the primary artifact. This is a
+  shared-secret MAC, not a public-key signature. Use a distinct high-entropy
+  attestation key and distribute it securely; asymmetric signatures/KMS-backed
+  signing and multi-artifact attestations are future work.
 
-## Security
+### Remote worker protocol
 
-Cloud builds introduce an important security boundary.
+The worker API supports:
 
-The system needs to consider:
+- `POST /v1/builds`: upload a tar source package and receive a job ID;
+- `GET /v1/builds/:id`: poll build status/result;
+- `GET /v1/builds/:id/events`: receive Server-Sent Events for live stdout/stderr
+  lines, diagnostics, and completion;
+- `GET /v1/builds/:id/artifact`: download the primary artifact;
+- `GET /v1/builds/:id/artifacts/:name`: download a named artifact;
+- `GET/PUT /v1/cache/:sha256`: share verified content-addressed cache blobs.
 
-- untrusted source code
-- malicious build scripts
-- credentials
-- secrets
-- worker isolation
-- network access
-- artifact verification
-- source privacy
-- dependency provenance
+All endpoints require a bearer token. Authentication comparison is
+constant-time. Use HTTPS through a reverse proxy; the worker binary defaults to
+loopback binding and does not terminate TLS itself. Source packages are limited
+to 256 MiB by default. Job history is in memory and is lost on worker restart;
+persistent job storage, retention/garbage collection, per-tenant quotas, and
+worker scheduling are not implemented.
 
-Secrets should never be placed directly into project manifests.
+Start a worker (set two different random secrets, each at least 32 characters):
 
-## Local/remote parity
+```sh
+export FUSION_WORKER_TOKEN='REPLACE_WITH_RANDOM_BEARER_SECRET'
+export FUSION_WORKER_ATTESTATION_KEY='REPLACE_WITH_DIFFERENT_RANDOM_SIGNING_SECRET'
+export FUSION_WORKER_BIND='127.0.0.1:8787'
+cargo run --bin cloud-build-worker
+```
 
-A cloud build should produce the same result as the corresponding local build
-whenever the build is declared reproducible.
+Place a TLS reverse proxy in front of the worker for remote access. The worker
+also requires a working Docker or Podman runtime and digest-pinned compiler
+images. Set `FUSION_WORKER_ID` to identify the worker in attestations.
 
-The build graph should therefore be shared between local and remote execution.
+Client usage (Rust API):
 
-## Initial milestone
+```rust
+use fusion_plugin_cloud_builds::{
+    remote::RemoteBuildClient, sandbox::SandboxPolicy, CloudBuildConfig,
+};
+use std::{collections::BTreeMap, path::PathBuf};
 
-First define a local executor interface.
+let config = CloudBuildConfig {
+    target_architecture: "x86_64-unknown-linux-gnu".into(),
+    language_plugin: "rust".into(),
+    source_path: PathBuf::from("./project"),
+    optimization_level: 2,
+    timeout_seconds: Some(900),
+    environment: BTreeMap::new(),
+    sandbox: SandboxPolicy {
+        enabled: true,
+        image: Some("registry.example/rust@sha256:YOUR_IMAGE_DIGEST".into()),
+        ..Default::default()
+    },
+    artifact_targets: vec![],
+};
 
-Then build a reproducible local sandbox.
+let client = RemoteBuildClient::new("https://worker.example", "BEARER_SECRET")?
+    .with_attestation_key("ATTESTATION_SECRET");
+let job_id = client.submit(&config).await?;
+// Subscribe to client.events(&job_id) for SSE log/diagnostic events.
+// Poll client.status(&job_id) until complete, then call download_artifacts.
+```
 
-Only after that should remote workers be introduced.
+The client exposes `events()` as a streaming HTTP response; the caller is
+responsible for parsing SSE frames and stopping after `complete` or `error`.
+After completion, call `download_artifacts()` to download and SHA-256 verify all
+artifacts. Verify the worker's `JobStatus.attestation` with
+`client.verify_attestation()`.
 
-## Status
+## Remaining limitations
 
-Scaffold only.
+- No automatic remote-worker selection, load balancing, retries, or distributed
+  scheduling.
+- Remote cache is a verified blob store, not yet a transparent build-key cache.
+- Rust lockfile provenance is recorded, but dependency resolution is not
+  performed by the plugin. C/C++/Swift dependency manifests are not interpreted.
+- Graph nodes and declared outputs are modeled and validated, but the graph is
+  not yet executed as a multi-node DAG.
+- HMAC attestations cover the primary artifact only; they are not independently
+  verifiable without the shared secret.
+- Job state is memory-only; worker restart loses status/events.
+- Container sandboxing is defense-in-depth, not a formal hermetic/VM sandbox.
+
+## Build and test
+
+```sh
+cargo test
+cargo build --release
+```
+
+The source package intentionally omits `Cargo.lock`; Cargo will resolve the
+manifest's dependencies and create a fresh lockfile in the checkout. Review and
+commit that generated lockfile for reproducible plugin releases.

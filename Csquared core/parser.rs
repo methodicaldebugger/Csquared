@@ -25,6 +25,32 @@ use crate::lexer::Token;
 use crate::span::{Span, Spanned};
 use crate::type_expr::TypeExpr;
 
+/// A `match` used as an expression: `pattern [if guard] => value` arms.
+struct PendingMatch {
+    scrutinee: Expression,
+    arms: Vec<PendingArm>,
+    span: Span,
+}
+
+/// A loop with a label (`outer: for ...`), tracked while its body is parsed. `break outer` and
+/// `continue outer` from a nested loop are compiled to flag variables (see `parse_loop_jump`).
+#[derive(Clone)]
+struct LoopLabel {
+    name: String,
+    break_flag: String,
+    continue_flag: String,
+    /// `loop_depth` inside this loop's body.
+    depth: usize,
+    function_depth: usize,
+}
+
+struct PendingArm {
+    pattern: Pattern,
+    guard: Option<Expression>,
+    value: Expression,
+    span: Span,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockStyle {
     Unknown,
@@ -51,6 +77,14 @@ pub struct Parser {
     lambda_counter: usize,
     /// Numbers the temporaries introduced by the `?` operator.
     try_counter: usize,
+    /// While true, `name {` is not read as a struct constructor: the `{` opens the block that
+    /// follows (a `match` scrutinee in brace style).
+    no_struct_literal: bool,
+    /// The labelled loops enclosing the code being parsed, innermost last.
+    loop_labels: Vec<LoopLabel>,
+    /// Match expressions parsed but not yet hoisted into statements, keyed by the id carried by
+    /// their `__match("id")` marker (see `hoist_match`).
+    match_table: std::collections::HashMap<String, PendingMatch>,
 }
 
 fn collect_expression_identifiers(expression: &Expression, output: &mut Vec<String>) {
@@ -138,6 +172,9 @@ impl Parser {
             top_level_function_names,
             lambda_counter: 0,
             try_counter: 0,
+            no_struct_literal: false,
+            loop_labels: Vec::new(),
+            match_table: std::collections::HashMap::new(),
         }
     }
 
@@ -570,9 +607,196 @@ impl Parser {
             return Ok(Some(self.pending_statements.remove(0)));
         }
         match self.parse_statement_inner()? {
-            Some(statement) => Ok(Some(self.desugar_try_statement(statement))),
+            Some(statement) => {
+                let is_loop = matches!(
+                    statement,
+                    Statement::While { .. } | Statement::For { .. } | Statement::ForEach { .. }
+                );
+                let statement = self.desugar_try_statement(statement);
+                if is_loop && !self.loop_labels.is_empty() {
+                    let checks = self.after_loop_checks(statement.span());
+                    for (index, check) in checks.into_iter().enumerate() {
+                        self.pending_statements.insert(index, check);
+                    }
+                }
+                Ok(Some(statement))
+            }
             None => Ok(None),
         }
+    }
+
+    fn labelled_loop_follows(&self) -> bool {
+        matches!(
+            (
+                self.peek_at(self.position + 1),
+                self.peek_at(self.position + 2)
+            ),
+            (Some(Token::Colon), Some(Token::While)) | (Some(Token::Colon), Some(Token::For))
+        )
+    }
+
+    /// `label: while ...` / `label: for ...`.
+    ///
+    /// `break label` and `continue label` from a *nested* loop cannot jump over the loops in
+    /// between, so they are compiled to two flag variables owned by the labelled loop:
+    ///
+    /// ```text
+    /// outer: for i in 0..3:                 __break_0 = false
+    ///     for j in 0..3:                    __continue_1 = false
+    ///         if bad(i, j):         ==>     for i in 0..3:
+    ///             break outer                   for j in 0..3:
+    ///                                               if bad(i, j):
+    ///                                                   __break_0 = true
+    ///                                                   break
+    ///                                           if __break_0:          // after each nested loop
+    ///                                               break
+    /// ```
+    ///
+    /// After every loop nested inside a labelled loop, the flags are checked: `break` propagates
+    /// outwards one loop at a time, and at the labelled loop's own body `continue` resets its flag
+    /// and continues. A jump whose target is the innermost loop needs no flag.
+    fn parse_labelled_loop(&mut self) -> Result<Statement, ParseError> {
+        let start = self.current_span().start;
+        let name = match self.current() {
+            Token::Identifier(name) => name.clone(),
+            _ => return self.error("Expected a loop label"),
+        };
+        if self
+            .loop_labels
+            .iter()
+            .any(|label| label.name == name && label.function_depth == self.function_depth)
+        {
+            return self.error(format!("The loop label '{}' is already in use", name));
+        }
+        self.advance();
+        self.advance();
+
+        let break_flag = self.next_temporary("break");
+        let continue_flag = self.next_temporary("continue");
+        self.loop_labels.push(LoopLabel {
+            name,
+            break_flag: break_flag.clone(),
+            continue_flag: continue_flag.clone(),
+            depth: self.loop_depth + 1,
+            function_depth: self.function_depth,
+        });
+        let parsed = self.parse_statement_inner();
+        self.loop_labels.pop();
+        let loop_statement = match parsed? {
+            Some(statement) => statement,
+            None => return self.error("Expected a loop after the label"),
+        };
+
+        let span = self.span_from(start);
+        let initialise = |flag: &String| Statement::Assignment {
+            target: Expression::Identifier {
+                name: flag.clone(),
+                span,
+            },
+            value: Expression::Boolean { value: false, span },
+            span,
+        };
+        let mut queued = vec![initialise(&continue_flag), loop_statement];
+        queued.extend(self.after_loop_checks(span));
+        for (index, statement) in queued.into_iter().enumerate() {
+            self.pending_statements.insert(index, statement);
+        }
+        Ok(initialise(&break_flag))
+    }
+
+    /// The flag checks that follow a loop parsed inside labelled loops.
+    fn after_loop_checks(&self, span: Span) -> Vec<Statement> {
+        let mut checks = Vec::new();
+        for label in self
+            .loop_labels
+            .iter()
+            .filter(|label| label.function_depth == self.function_depth)
+        {
+            let flag = |name: &String| Expression::Identifier {
+                name: name.clone(),
+                span,
+            };
+            checks.push(Statement::If {
+                condition: flag(&label.break_flag),
+                body: vec![Statement::Break { span }],
+                else_body: None,
+                span,
+            });
+            let on_continue = if self.loop_depth == label.depth {
+                // The loop just parsed is a direct child of the labelled loop's body.
+                vec![
+                    Statement::Assignment {
+                        target: flag(&label.continue_flag),
+                        value: Expression::Boolean { value: false, span },
+                        span,
+                    },
+                    Statement::Continue { span },
+                ]
+            } else {
+                vec![Statement::Break { span }]
+            };
+            checks.push(Statement::If {
+                condition: flag(&label.continue_flag),
+                body: on_continue,
+                else_body: None,
+                span,
+            });
+        }
+        checks
+    }
+
+    /// `break`, `continue`, `break label`, `continue label`.
+    fn parse_loop_jump(&mut self, is_break: bool) -> Result<Option<Statement>, ParseError> {
+        let keyword = if is_break { "break" } else { "continue" };
+        if self.loop_depth == 0 {
+            return self.error(format!("'{}' is only valid inside a loop", keyword));
+        }
+        let start = self.current_span().start;
+        self.advance();
+
+        let target = match self.current() {
+            Token::Identifier(name) => self
+                .loop_labels
+                .iter()
+                .rev()
+                .find(|label| label.name == *name && label.function_depth == self.function_depth)
+                .cloned(),
+            _ => None,
+        };
+
+        let Some(label) = target else {
+            let span = self.span_from(start);
+            return Ok(Some(if is_break {
+                Statement::Break { span }
+            } else {
+                Statement::Continue { span }
+            }));
+        };
+
+        self.advance();
+        let span = self.span_from(start);
+        let plain = if is_break {
+            Statement::Break { span }
+        } else {
+            Statement::Continue { span }
+        };
+        if label.depth == self.loop_depth {
+            // The label names the innermost loop: an ordinary jump.
+            return Ok(Some(plain));
+        }
+        let flag = if is_break {
+            label.break_flag
+        } else {
+            label.continue_flag
+        };
+        // Either jump leaves the innermost loop; the flag checks that follow each enclosing
+        // loop then break out further or, at the labelled loop's body, continue it.
+        self.pending_statements.insert(0, Statement::Break { span });
+        Ok(Some(Statement::Assignment {
+            target: Expression::Identifier { name: flag, span },
+            value: Expression::Boolean { value: true, span },
+            span,
+        }))
     }
 
     fn is_mut_borrow(expression: &Expression) -> bool {
@@ -699,8 +923,82 @@ impl Parser {
         }
     }
 
+    fn is_match_marker(expression: &Expression) -> bool {
+        matches!(expression, Expression::Call { name, arguments, .. }
+            if name == "__match" && arguments.len() == 1)
+    }
+
+    /// Turns a pending `match` expression into statements:
+    ///
+    /// ```text
+    /// let label = match n:            __match_0 = __match_pending()
+    ///     1 => "one"           ==>    match n:
+    ///     _ => "many"                     1 => __match_0 = "one"
+    ///                                     _ => __match_0 = "many"
+    ///                                 let label = __match_0
+    /// ```
+    ///
+    /// The scrutinee and each arm's value are hoisted like any other operand (so `?` and `&mut`
+    /// calls inside them work), and arm values are only evaluated when their arm is chosen.
+    fn hoist_match(&mut self, expression: &mut Expression, prelude: &mut Vec<Statement>) {
+        let id = match expression {
+            Expression::Call { arguments, .. } => match arguments.first() {
+                Some(Expression::String { value, .. }) => value.clone(),
+                _ => return,
+            },
+            _ => return,
+        };
+        let Some(pending) = self.match_table.remove(&id) else {
+            return;
+        };
+        let span = pending.span;
+        let result = self.next_temporary("match");
+        let identifier = |name: &String| Expression::Identifier {
+            name: name.clone(),
+            span,
+        };
+
+        let mut scrutinee = pending.scrutinee;
+        self.hoist_tries(&mut scrutinee, prelude);
+
+        prelude.push(Statement::Assignment {
+            target: identifier(&result),
+            value: Expression::Call {
+                name: "__match_pending".to_string(),
+                arguments: Vec::new(),
+                generic_arguments: Vec::new(),
+                span,
+            },
+            span,
+        });
+
+        let mut arms = Vec::new();
+        for arm in pending.arms {
+            let mut body: Vec<Statement> = Vec::new();
+            let mut value = arm.value;
+            self.hoist_tries(&mut value, &mut body);
+            body.push(Statement::Assignment {
+                target: identifier(&result),
+                value,
+                span: arm.span,
+            });
+            arms.push(MatchArm {
+                pattern: arm.pattern,
+                guard: arm.guard,
+                body,
+                span: arm.span,
+            });
+        }
+        prelude.push(Statement::Match {
+            expression: scrutinee,
+            arms,
+            span,
+        });
+        *expression = identifier(&result);
+    }
+
     fn contains_try(expression: &Expression) -> bool {
-        if Self::is_mut_borrow(expression) {
+        if Self::is_mut_borrow(expression) || Self::is_match_marker(expression) {
             return true;
         }
         match expression {
@@ -763,6 +1061,10 @@ impl Parser {
     /// conditional, so a `?` there is left as a marker for the type checker to reject.
     fn hoist_tries(&mut self, expression: &mut Expression, prelude: &mut Vec<Statement>) {
         if !Self::contains_try(expression) {
+            return;
+        }
+        if Self::is_match_marker(expression) {
+            self.hoist_match(expression, prelude);
             return;
         }
         if Self::has_borrow_arguments(expression) {
@@ -1118,29 +1420,9 @@ impl Parser {
                 }))
             }
 
-            Token::Break => {
-                if self.loop_depth == 0 {
-                    return self.error("'break' is only valid inside a loop");
-                }
-                let start = self.current_span().start;
-                self.advance();
+            Token::Break => self.parse_loop_jump(true),
 
-                Ok(Some(Statement::Break {
-                    span: self.span_from(start),
-                }))
-            }
-
-            Token::Continue => {
-                if self.loop_depth == 0 {
-                    return self.error("'continue' is only valid inside a loop");
-                }
-                let start = self.current_span().start;
-                self.advance();
-
-                Ok(Some(Statement::Continue {
-                    span: self.span_from(start),
-                }))
-            }
+            Token::Continue => self.parse_loop_jump(false),
 
             Token::Const => Ok(Some(self.parse_const()?)),
 
@@ -1159,6 +1441,10 @@ impl Parser {
                     return self.error("Foreign declarations are only allowed at the top level");
                 }
                 Ok(Some(self.parse_foreign_block()?))
+            }
+
+            Token::Identifier(_) if self.labelled_loop_follows() => {
+                Ok(Some(self.parse_labelled_loop()?))
             }
 
             Token::Identifier(name) if name == "static" && self.static_declaration_follows() => {
@@ -2514,7 +2800,11 @@ impl Parser {
         let start = self.current_span().start;
         self.advance();
 
-        let expression = self.parse_expression()?;
+        let outer_no_struct_literal = self.no_struct_literal;
+        self.no_struct_literal = true;
+        let expression = self.parse_expression();
+        self.no_struct_literal = outer_no_struct_literal;
+        let expression = expression?;
 
         let style = match self.current() {
             Token::Colon => {
@@ -2542,6 +2832,112 @@ impl Parser {
         Ok(Statement::Match {
             expression,
             arms,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `match` in expression position: every arm is `pattern [if guard] => expression`. It is
+    /// parsed into a marker call `__match("id")`; `hoist_match` later turns it into a `match`
+    /// statement that assigns each arm's value to a temporary, so the expression's value is that
+    /// temporary. Because of that, the value's static type is not tracked (it is `Unknown`).
+    fn parse_match_expression(&mut self) -> Result<Expression, ParseError> {
+        let start = self.current_span().start;
+        self.advance();
+
+        let outer_no_struct_literal = self.no_struct_literal;
+        self.no_struct_literal = true;
+        let scrutinee = self.parse_expression();
+        self.no_struct_literal = outer_no_struct_literal;
+        let scrutinee = scrutinee?;
+
+        let style = match self.current() {
+            Token::Colon => {
+                self.advance();
+                BlockStyle::Indentation
+            }
+            Token::LeftBrace => BlockStyle::Braces,
+            _ => {
+                return self.error("Expected ':' or '{' after match expression");
+            }
+        };
+        self.use_block_style(style)?;
+
+        let mut arms = Vec::new();
+        match style {
+            BlockStyle::Indentation => {
+                self.skip_newlines();
+                if !self.consume(&Token::Indent) {
+                    return self.error("Expected indentation after match");
+                }
+                while self.current() != &Token::Dedent && self.current() != &Token::Eof {
+                    if self.current() == &Token::NewLine {
+                        self.advance();
+                        continue;
+                    }
+                    arms.push(self.parse_match_expression_arm()?);
+                    self.skip_newlines();
+                }
+                if self.current() == &Token::Dedent {
+                    self.advance();
+                }
+            }
+            BlockStyle::Braces => {
+                if !self.consume(&Token::LeftBrace) {
+                    return self.error("Expected '{' after match expression");
+                }
+                self.skip_newlines();
+                while self.current() != &Token::RightBrace && self.current() != &Token::Eof {
+                    arms.push(self.parse_match_expression_arm()?);
+                    if self.current() == &Token::Comma {
+                        self.advance();
+                    }
+                    self.skip_newlines();
+                }
+                if !self.consume(&Token::RightBrace) {
+                    return self.error("Expected '}' after match arms");
+                }
+            }
+            BlockStyle::Unknown => unreachable!(),
+        }
+
+        if arms.is_empty() {
+            return self.error("A match expression needs at least one arm");
+        }
+
+        let span = self.span_from(start);
+        let id = self.next_temporary("matchid");
+        self.match_table.insert(
+            id.clone(),
+            PendingMatch {
+                scrutinee,
+                arms,
+                span,
+            },
+        );
+        Ok(Expression::Call {
+            name: "__match".to_string(),
+            arguments: vec![Expression::String { value: id, span }],
+            generic_arguments: Vec::new(),
+            span,
+        })
+    }
+
+    fn parse_match_expression_arm(&mut self) -> Result<PendingArm, ParseError> {
+        let start = self.current_span().start;
+        let pattern = self.parse_pattern()?;
+        let guard = if self.consume(&Token::If) {
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+        if !self.consume(&Token::FatArrow) {
+            return self.error("Expected '=>' after a match expression pattern");
+        }
+        let value = self.parse_expression()?;
+        Ok(PendingArm {
+            pattern,
+            guard,
+            value,
             span: self.span_from(start),
         })
     }
@@ -4090,6 +4486,8 @@ captures.retain(|capture| !parameter_names.contains(capture));
 
     fn parse_primary(&mut self) -> Result<Expression, ParseError> {
         let mut expression = match self.current() {
+            Token::Match => self.parse_match_expression()?,
+
             Token::Identifier(name) => {
                 let start = self.current_span().start;
                 let name = name.clone();
@@ -4117,14 +4515,14 @@ captures.retain(|capture| !parameter_names.contains(capture));
                 }
                 if had_dot
                     && self.current() != &Token::DoubleColon
-                    && self.current() != &Token::LeftBrace
+                    && (self.current() != &Token::LeftBrace || self.no_struct_literal)
                     && !(self.current() == &Token::LeftParen
                         && self.looks_like_named_struct_constructor())
                 {
                     self.position = saved_position;
                 }
 
-                if had_dot && self.current() == &Token::LeftBrace {
+                if had_dot && self.current() == &Token::LeftBrace && !self.no_struct_literal {
                     let fields = self.parse_named_struct_fields_braced()?;
                     Expression::StructConstructor {
                         name: qualified_enum,
@@ -4141,7 +4539,7 @@ captures.retain(|capture| !parameter_names.contains(capture));
                         fields,
                         span: self.span_from(start),
                     }
-                } else if self.current() == &Token::LeftBrace {
+                } else if self.current() == &Token::LeftBrace && !self.no_struct_literal {
                     let fields = self.parse_named_struct_fields_braced()?;
                     Expression::StructConstructor {
                         name,

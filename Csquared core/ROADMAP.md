@@ -15,8 +15,9 @@ Authoritative documents: [`docs/phase-b1-memory-runtime-contract.md`](docs/phase
 - [x] **B1.1 — Close the contract.** Contract written; the approved decisions are recorded (B1.3 Appendix A). Items still marked *proposed* in B1.3 §14 need explicit approval before B2.
 - [x] **B1.2 — Allocation and layout inventory.** [`docs/memory-allocation-inventory.md`](docs/memory-allocation-inventory.md) plus the `docs/B1.2-*` source audits (allocation sites, stack and root liveness, generated calls, foreign boundaries and global roots).
 - [~] **B1.3 — Roots and foreign boundaries.** Memory API and root frames implemented and reported in [`docs/B1.3a-Memory-API-Implementation-Report.md`](docs/B1.3a-Memory-API-Implementation-Report.md); typed tuple/array layouts, closure/enum verification, foreign boundary enforcement and the finalizer lifecycle (B1.3c–f) remain.
-- [ ] **B1.4 — `defer` semantics and conformance requirements.** Cleanup on every scope exit (return, `?`, `break`/`continue`, panic); the cleanup-CFG the native backend lacks (`defer requires cleanup CFG lowering`).
-- [ ] **Cross-backend conformance suite:** the same programs on the interpreter and native, compared output; a defined integer-overflow policy (the interpreter promotes to wide integers, native `i64` wraps).
+- [x] **B1.4 design — `defer` and integer arithmetic decisions.** Normative contracts: [`docs/defer-semantics.md`](docs/defer-semantics.md) and [`docs/integer-overflow-policy.md`](docs/integer-overflow-policy.md).
+- [ ] **B1.4 implementation — `defer` conformance.** Implement all specified scope exits and cleanup-failure behavior; native lowering still requires cleanup CFG (`defer requires cleanup CFG lowering`).
+- [ ] **Cross-backend conformance suite:** execute identical fixtures on interpreter and native and compare results/failure categories for checked integer arithmetic and `defer` behavior. The current interpreter `WideInt` fallback and native integer lowering must be reconciled with the selected checked policy.
 
 **Exit:** the B1 acceptance criteria in the contract are met and the conformance harness runs. No GC in the build by default.
 
@@ -54,7 +55,7 @@ Implements the Phase B1 contract.
 - [ ] **Rooting:** stacks, globals and closures visible to the collector; thread registration for tasks.
 - [ ] **LLVM integration:** generated programs use the same runtime as the interpreter.
 - [ ] **Finalization rules** as specified; foreign handles cleaned up deterministically, not by GC timing.
-- [ ] **`defer`:** cleanup-CFG lowering in the native backend, matching the interpreter.
+- [ ] **`defer`:** implement the [`defer-semantics.md`](docs/defer-semantics.md) contract, including cleanup-CFG lowering in the native backend.
 - [ ] **Migration:** move ordinary aggregates and closures off manual retain/release and clone-on-pass, gradually.
 - [ ] **Hardening:** cyclic-graph leak tests, stress and long-running tests, memory-growth checks.
 

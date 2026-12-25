@@ -264,10 +264,11 @@ unordered finalization.
 - Finalizers must be registered at most once per allocation/callback policy and must claim their
   destructor atomically if explicit cleanup can also invoke it.
 - `fusion_mem_free` on BDWGC storage does not promise immediate reclamation.
-- `defer` is independent of collection and must run on lexical exits including fallthrough,
-  `return`, `break`, `continue`, and `?` propagation. Its expressions execute LIFO within a scope.
-- Panic/unwind cleanup behavior must be specified consistently by the language before `defer` is
-  considered complete. GC finalizers are not a fallback for skipped `defer` execution.
+- `defer` is independent of collection. Its normative registration, LIFO, exactly-once, scope-exit,
+  and cleanup-failure rules are specified in [`defer-semantics.md`](defer-semantics.md).
+- The selected panic/unwind policy attempts all remaining actions and treats a cleanup failure
+  during an existing unwind as fatal after the cleanup sequence. GC finalizers are never a fallback
+  for skipped `defer` execution.
 
 ## 7. Current implementation gaps
 
@@ -303,7 +304,8 @@ Phase B1 is complete when:
 - [ ] Stack/register, global, closure, task, and foreign root requirements are documented.
 - [ ] Foreign pointer ownership and finalizer restrictions are consistent with the existing
   `ForeignPointerContract` model.
-- [ ] `defer` exit and panic/unwind semantics are decided.
+- [x] `defer` exit and panic/unwind semantics are specified in [`defer-semantics.md`](defer-semantics.md).
+- [x] The fixed-width integer-overflow policy is specified in [`integer-overflow-policy.md`](integer-overflow-policy.md).
 - [ ] The cross-backend conformance suite and collector-specific stress suite are clearly separated.
 
 B1 is an architecture phase. It does not claim that B2 runtime integration is complete.
