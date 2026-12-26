@@ -44,3 +44,24 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
 pub fn cache_entry(cache_root: &Path, key: &str) -> PathBuf {
     cache_root.join(key)
 }
+
+
+#[derive(Clone, Debug)]
+pub struct RemoteCacheConfig { pub base_url: String, pub token: String }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RemoteCacheIndex {
+    pub schema_version: u32,
+    pub build_key: String,
+    pub manifest: crate::BuildManifest,
+}
+
+
+pub fn remote_cache_client(value: &str) -> Result<reqwest::Client, Box<dyn std::error::Error + Send + Sync>> {
+    let parsed = reqwest::Url::parse(value)?;
+    let local_http = parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if parsed.scheme() != "https" && !local_http {
+        return Err("Remote cache URLs must use HTTPS (HTTP is allowed only for loopback testing)".into());
+    }
+    Ok(reqwest::Client::builder().https_only(!local_http).build()?)
+}

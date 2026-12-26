@@ -12,6 +12,7 @@ pub mod package;
 pub mod sandbox;
 pub mod attestation;
 pub mod remote;
+pub mod dependency;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

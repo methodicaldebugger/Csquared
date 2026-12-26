@@ -1,6 +1,6 @@
 [package]
 name = "fusion-plugin-cloud-builds"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Reproducible local and remote-ready build execution for Fusion"
 
@@ -28,13 +28,13 @@ tempfile = "3.8"
 tokio = { version = "1.0", features = ["full"] }
 walkdir = "2.5"
 tar = "0.4"
-hmac = "0.12"
 hex = "0.4"
 bytes = "1"
 subtle = "2"
 uuid = { version = "1", features = ["v4"] }
 async-stream = "0.3"
 toml = "0.8"
+ed25519-dalek = "2.1"
 
 [dev-dependencies]
 tempfile = "3.8"

@@ -27,12 +27,26 @@ pub struct WorkerState {
     workspace_dir: PathBuf,
     max_upload_bytes: usize,
     semaphore: Arc<tokio::sync::Semaphore>,
+    persistence_dir: Option<PathBuf>,
+    job_retention_seconds: u64,
+    require_vm_isolation: bool,
 }
 struct Job {
+    created_unix_seconds: u64,
     events: broadcast::Sender<WorkerEvent>,
     history: std::sync::Mutex<Vec<WorkerEvent>>,
     result: RwLock<Option<BuildResult>>,
     attestation: RwLock<Option<crate::attestation::SignedAttestation>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedJob {
+    schema_version: u32,
+    job_id: String,
+    created_unix_seconds: u64,
+    events: Vec<WorkerEvent>,
+    result: Option<BuildResult>,
+    attestation: Option<crate::attestation::SignedAttestation>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerEvent { pub kind: String, pub message: String }
@@ -44,11 +58,104 @@ pub struct JobStatus { pub job_id: String, pub complete: bool, pub result: Optio
 impl WorkerState {
     pub fn new(executor: LocalExecutor, token: impl Into<String>, cache_dir: impl Into<PathBuf>, workspace_dir: impl Into<PathBuf>) -> Self {
         Self { executor, token: Arc::new(token.into()), attestation_key: Arc::new(String::new()), jobs: Arc::new(RwLock::new(HashMap::new())),
-            cache_dir: cache_dir.into(), workspace_dir: workspace_dir.into(), max_upload_bytes: 256 * 1024 * 1024, semaphore: Arc::new(tokio::sync::Semaphore::new(2)) }
+            cache_dir: cache_dir.into(), workspace_dir: workspace_dir.into(), max_upload_bytes: 256 * 1024 * 1024,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(2)), persistence_dir: None, job_retention_seconds: 7 * 24 * 60 * 60, require_vm_isolation: true }
     }
     pub fn with_upload_limit(mut self, bytes: usize) -> Self { self.max_upload_bytes = bytes; self }
-    pub fn with_attestation_key(mut self, key: impl Into<String>) -> Self { self.attestation_key = Arc::new(key.into()); self }
+    pub fn with_signing_key(mut self, key: impl Into<String>) -> Self { self.attestation_key = Arc::new(key.into()); self }
+    /// Compatibility alias; this is a private Ed25519 signing seed.
+    pub fn with_attestation_key(self, key: impl Into<String>) -> Self { self.with_signing_key(key) }
     pub fn with_max_concurrent(mut self, count: usize) -> Self { self.semaphore = Arc::new(tokio::sync::Semaphore::new(count.max(1))); self }
+    pub fn with_persistence_dir(mut self, path: impl Into<PathBuf>) -> Self { self.persistence_dir = Some(path.into()); self }
+    pub fn with_job_retention(mut self, seconds: u64) -> Self { self.job_retention_seconds = seconds.max(60); self }
+    pub fn with_require_vm_isolation(mut self, required: bool) -> Self { self.require_vm_isolation = required; self }
+
+    /// Restore persisted job records. Jobs interrupted by a worker restart are
+    /// marked failed rather than being incorrectly reported as still running.
+    pub async fn restore_persisted_jobs(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(dir) = &self.persistence_dir else { return Ok(()); };
+        tokio::fs::create_dir_all(dir).await?;
+        let mut entries = tokio::fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|v| v.to_str()) != Some("json") { continue; }
+            let bytes = match tokio::fs::read(&path).await { Ok(v) => v, Err(_) => continue };
+            let mut record: PersistedJob = match serde_json::from_slice::<PersistedJob>(&bytes) {
+    Ok(v) if v.schema_version == 1 => v,
+    _ => continue
+};
+            if record.job_id.is_empty() || record.job_id.contains('/') || record.job_id.contains('\\') { continue; }
+            if record.result.is_none() {
+                record.result = Some(BuildResult { success: false, artifacts: vec![], artifact_path: None, artifact_sha256: None,
+                    cache_hit: false, build_key: String::new(), logs: "Worker restarted before this job completed; the interrupted job was not automatically retried.".into(),
+                    diagnostics: vec![], execution_time_ms: 0, toolchain: String::new() });
+                record.events.push(WorkerEvent { kind: "error".into(), message: "worker restarted; job interrupted".into() });
+                let _ = tokio::fs::write(&path, serde_json::to_vec_pretty(&record)?).await;
+            }
+            let (events, _) = broadcast::channel(128);
+            let job = Arc::new(Job { created_unix_seconds: record.created_unix_seconds, events,
+                history: std::sync::Mutex::new(record.events), result: RwLock::new(record.result), attestation: RwLock::new(record.attestation) });
+            self.jobs.write().await.insert(record.job_id, job);
+        }
+        Ok(())
+    }
+
+    pub fn start_garbage_collector(self) {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            loop { interval.tick().await; let _ = self.collect_expired_jobs().await; }
+        });
+    }
+
+    async fn collect_expired_jobs(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let now = unix_now();
+        let mut jobs = self.jobs.write().await;
+        let expired: Vec<String> = jobs.iter().filter_map(|(id, job)| {
+            let complete = job.result.try_read().map(|r| r.is_some()).unwrap_or(false);
+            let age = self.persistence_dir.as_ref()
+                .and_then(|dir| std::fs::metadata(dir.join(format!("job-{id}.json")).as_path()).ok())
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_else(|| now.saturating_sub(job.created_unix_seconds));
+            if complete && age > self.job_retention_seconds { Some(id.clone()) } else { None }
+        }).collect();
+        for id in expired {
+            if let Some(job) = jobs.remove(&id) {
+                if let Some(result) = job.result.read().await.clone() {
+                    for artifact in result.artifacts {
+                        if let (Ok(root), Ok(path)) = (std::fs::canonicalize(&self.executor.artifact_dir), std::fs::canonicalize(&artifact.path)) {
+                            let referenced_elsewhere = jobs.values().any(|other| match other.result.try_read() {
+                                Ok(other_result) => other_result.as_ref().map(|r| r.artifacts.iter().any(|a| std::fs::canonicalize(&a.path).map(|other_path| other_path == path).unwrap_or(false))).unwrap_or(false),
+                                Err(_) => true, // conservatively retain while another job is being updated
+                            });
+                            if path.starts_with(&root) && !referenced_elsewhere { let _ = tokio::fs::remove_file(path).await; }
+                        }
+                    }
+                }
+                if let Some(dir) = &self.persistence_dir { let _ = tokio::fs::remove_file(dir.join(format!("job-{id}.json"))).await; }
+            }
+        }
+        drop(jobs);
+        // Expire old content blobs and cache indexes by last modification time.
+        let mut cache_entries = match tokio::fs::read_dir(&self.cache_dir).await { Ok(v) => v, Err(_) => return Ok(()) };
+        while let Some(entry) = cache_entries.next_entry().await? {
+            let path = entry.path();
+            let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
+            let metadata = match entry.metadata().await { Ok(v) => v, Err(_) => continue };
+            let age = if metadata.is_dir() && name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                tokio::fs::metadata(path.join(".last-used")).await.ok().and_then(|m| m.modified().ok())
+                    .or_else(|| metadata.modified().ok()).and_then(|m| m.elapsed().ok()).map(|e| e.as_secs())
+            } else if name.ends_with(".blob") || name.starts_with("index-") && name.ends_with(".json") {
+                metadata.modified().ok().and_then(|m| m.elapsed().ok()).map(|e| e.as_secs())
+            } else { None };
+            if age.map(|seconds| seconds > self.job_retention_seconds).unwrap_or(false) {
+                if metadata.is_dir() { let _ = tokio::fs::remove_dir_all(path).await; }
+                else { let _ = tokio::fs::remove_file(path).await; }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn worker_router(state: WorkerState) -> Router {
@@ -60,6 +167,7 @@ pub fn worker_router(state: WorkerState) -> Router {
         .route("/v1/builds/:id/artifact", get(download_artifact))
         .route("/v1/builds/:id/artifacts/:name", get(download_named_artifact))
         .route("/v1/cache/:key", get(cache_get).put(cache_put))
+        .route("/v1/cache/index/:key", get(cache_index_get).put(cache_index_put))
         .with_state(state)
         .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
 }
@@ -74,6 +182,9 @@ fn unauthorized() -> Response { (StatusCode::UNAUTHORIZED, "invalid bearer token
 
 async fn submit_build(State(state): State<WorkerState>, headers: HeaderMap, body: Bytes) -> Response {
     if !authorized(&headers, &state.token) { return unauthorized(); }
+    if crate::attestation::public_key_hex(state.attestation_key.as_bytes()).is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "worker Ed25519 signing key is not configured").into_response();
+    }
     if body.len() > state.max_upload_bytes { return (StatusCode::PAYLOAD_TOO_LARGE, "source package exceeds worker limit").into_response(); }
     let permit = match state.semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
@@ -82,12 +193,26 @@ async fn submit_build(State(state): State<WorkerState>, headers: HeaderMap, body
     let job_id = Uuid::new_v4().to_string();
     if let Err(e) = tokio::fs::create_dir_all(&state.workspace_dir).await { return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(); }
     let workspace = match tempfile::tempdir_in(&state.workspace_dir) { Ok(v) => v, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response() };
-    let config = match package::unpack_project(&body, workspace.path()) { Ok(v) => v, Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response() };
+    let (config, graph) = match package::unpack_project_with_graph(&body, workspace.path()) { Ok(v) => v, Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response() };
     if !config.sandbox.enabled { return (StatusCode::FORBIDDEN, "remote workers require an enabled container sandbox").into_response(); }
-    if !config.sandbox.image.as_deref().unwrap_or_default().contains("@sha256:") { return (StatusCode::BAD_REQUEST, "worker sandbox image must be pinned by sha256 digest").into_response(); }
+    if state.require_vm_isolation && (!config.sandbox.vm_isolation || config.sandbox.disk_quota_mb.is_none()) {
+        return (StatusCode::FORBIDDEN, "worker policy requires VM isolation and an explicit disk_quota_mb").into_response();
+    }
+    if !config.sandbox.image.as_deref().map(crate::sandbox::is_digest_pinned).unwrap_or(false) {
+        return (StatusCode::BAD_REQUEST, "worker sandbox image must be pinned as image@sha256:<64-hex-digest>").into_response();
+    }
     let (events, _) = broadcast::channel(128);
-    let job = Arc::new(Job { events, history: std::sync::Mutex::new(Vec::new()), result: RwLock::new(None), attestation: RwLock::new(None) });
+    let created_unix_seconds = unix_now();
+    let job = Arc::new(Job { created_unix_seconds, events, history: std::sync::Mutex::new(Vec::new()), result: RwLock::new(None), attestation: RwLock::new(None) });
     state.jobs.write().await.insert(job_id.clone(), job.clone());
+    if let Some(dir) = &state.persistence_dir {
+        if let Err(error) = persist_job(dir, &job_id, &job).await {
+            state.jobs.write().await.remove(&job_id);
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    }
+    let persistence_dir = state.persistence_dir.clone();
+    let persistence_id = job_id.clone();
     let executor = state.executor.clone();
     let attestation_key = (*state.attestation_key).clone();
     let job_for_task = job.clone();
@@ -102,7 +227,11 @@ async fn submit_build(State(state): State<WorkerState>, headers: HeaderMap, body
                 emit_event(&job_for_logs, WorkerEvent { kind: "log".into(), message });
             }
         });
-        let result = executor.execute_with_log_sender(&config, Some(log_tx)).await;
+        let result = if let Some(graph) = graph {
+            executor.execute_graph_with_log_sender(&config, &graph, Some(log_tx)).await
+        } else {
+            executor.execute_with_log_sender(&config, Some(log_tx)).await
+        };
         let _ = log_forwarder.await;
         match result {
             Ok(result) => {
@@ -110,24 +239,41 @@ async fn submit_build(State(state): State<WorkerState>, headers: HeaderMap, body
                 if result.success {
                     if let Some(hash) = result.artifact_sha256.clone() {
                         let completed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                        let attestation = crate::attestation::BuildAttestation { schema_version: 1, build_key: result.build_key.clone(),
-                            artifact_sha256: hash, worker_id: std::env::var("FUSION_WORKER_ID").unwrap_or_else(|_| "unidentified-worker".into()),
-                            toolchain: result.toolchain.clone(), completed_unix_seconds: completed };
+                        let artifacts = result.artifacts.iter().map(|a| crate::attestation::AttestedArtifact { name: a.name.clone(), sha256: a.sha256.clone() }).collect();
+                        let attestation = crate::attestation::BuildAttestation { schema_version: 2, build_key: result.build_key.clone(),
+                            artifact_sha256: hash, artifacts, worker_id: std::env::var("FUSION_WORKER_ID").unwrap_or_else(|_| "unidentified-worker".into()),
+                            toolchain: result.toolchain.clone(), cache_hit: result.cache_hit, completed_unix_seconds: completed };
                         if let Ok(signed) = crate::attestation::sign(attestation, attestation_key.as_bytes()) { *job_for_task.attestation.write().await = Some(signed); }
                     }
                 }
                 *job_for_task.result.write().await = Some(result.clone());
                 emit_event(&job_for_task, WorkerEvent { kind: "complete".into(), message: if result.success { "success" } else { "failed" }.into() });
+                if let Some(dir) = &persistence_dir { let _ = persist_job(dir, &persistence_id, &job_for_task).await; }
             }
             Err(error) => {
                 let result = BuildResult { success: false, artifacts: vec![], artifact_path: None, artifact_sha256: None, cache_hit: false,
                     build_key: String::new(), logs: error.to_string(), diagnostics: vec![], execution_time_ms: 0, toolchain: String::new() };
                 *job_for_task.result.write().await = Some(result);
                 emit_event(&job_for_task, WorkerEvent { kind: "error".into(), message: error.to_string() });
+                if let Some(dir) = &persistence_dir { let _ = persist_job(dir, &persistence_id, &job_for_task).await; }
             }
         }
     });
     (StatusCode::ACCEPTED, Json(SubmitResponse { job_id })).into_response()
+}
+
+fn unix_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() }
+
+async fn persist_job(dir: &std::path::Path, id: &str, job: &Arc<Job>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    tokio::fs::create_dir_all(dir).await?;
+    let events = job.history.lock().map_err(|_| "job event history lock poisoned")?.clone();
+    let record = PersistedJob { schema_version: 1, job_id: id.to_string(), created_unix_seconds: job.created_unix_seconds,
+        events, result: job.result.read().await.clone(), attestation: job.attestation.read().await.clone() };
+    let bytes = serde_json::to_vec_pretty(&record)?;
+    let temp = dir.join(format!("job-{id}.{}.tmp", Uuid::new_v4()));
+    tokio::fs::write(&temp, bytes).await?;
+    tokio::fs::rename(temp, dir.join(format!("job-{id}.json"))).await?;
+    Ok(())
 }
 
 fn emit_event(job: &Job, event: WorkerEvent) {
@@ -207,9 +353,50 @@ async fn cache_put(State(state): State<WorkerState>, headers: HeaderMap, Path(ke
     if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return StatusCode::BAD_REQUEST.into_response(); }
     if crate::cache::hash_bytes(&body) != key { return (StatusCode::BAD_REQUEST, "cache blob digest does not match key").into_response(); }
     if let Err(e) = tokio::fs::create_dir_all(&state.cache_dir).await { return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(); }
-    match tokio::fs::write(state.cache_dir.join(format!("{key}.blob")), body).await {
-        Ok(()) => StatusCode::CREATED.into_response(), Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let destination = state.cache_dir.join(format!("{key}.blob"));
+    let temporary = state.cache_dir.join(format!("{key}.{}.tmp", Uuid::new_v4()));
+    if let Err(error) = tokio::fs::write(&temporary, body).await { return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(); }
+    match tokio::fs::rename(&temporary, &destination).await {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(error) => { let _ = tokio::fs::remove_file(temporary).await; (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response() }
     }
+}
+
+async fn cache_index_get(State(state): State<WorkerState>, headers: HeaderMap, Path(key): Path<String>) -> Response {
+    if !authorized(&headers, &state.token) { return unauthorized(); }
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return StatusCode::BAD_REQUEST.into_response(); }
+    match tokio::fs::read(state.cache_dir.join(format!("index-{key}.json"))).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn cache_index_put(State(state): State<WorkerState>, headers: HeaderMap, Path(key): Path<String>, Json(index): Json<crate::cache::RemoteCacheIndex>) -> Response {
+    if !authorized(&headers, &state.token) { return unauthorized(); }
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) || index.schema_version != 1
+        || index.build_key != key || index.manifest.build_key != key || index.manifest.schema_version != 3 || index.manifest.artifacts.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut artifact_names = std::collections::BTreeSet::new();
+    if index.manifest.artifacts.first().map(|a| a.sha256.as_str()) != Some(index.manifest.artifact_sha256.as_str()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    for artifact in &index.manifest.artifacts {
+        if !artifact_names.insert(artifact.file_name.clone()) || artifact.sha256.len() != 64 || !artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || artifact.file_name.is_empty() || artifact.file_name.contains("..")
+            || !artifact.file_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        if !state.cache_dir.join(format!("{}.blob", artifact.sha256)).is_file() {
+            return (StatusCode::CONFLICT, "cache index references an artifact blob that has not been uploaded").into_response();
+        }
+    }
+    if let Err(e) = tokio::fs::create_dir_all(&state.cache_dir).await { return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(); }
+    let bytes = match serde_json::to_vec(&index) { Ok(v) => v, Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response() };
+    let path = state.cache_dir.join(format!("index-{key}.json"));
+    let temp = state.cache_dir.join(format!("index-{key}.{}.tmp", Uuid::new_v4()));
+    if let Err(e) = tokio::fs::write(&temp, bytes).await { return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(); }
+    match tokio::fs::rename(temp, path).await { Ok(()) => StatusCode::CREATED.into_response(), Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response() }
 }
 
 #[derive(Clone)]
@@ -222,9 +409,19 @@ impl RemoteBuildClient {
         if parsed.scheme() != "https" && !local_http { return Err("Remote worker URLs must use HTTPS (HTTP is allowed only for loopback testing)".into()); }
         Ok(Self { base_url, token: token.into(), attestation_key: None, client: reqwest::Client::builder().https_only(!local_http).build()? })
     }
-    pub fn with_attestation_key(mut self, key: impl Into<String>) -> Self { self.attestation_key = Some(key.into()); self }
+    /// Configure the trusted Ed25519 public key as 64 hexadecimal characters.
+    pub fn with_attestation_public_key(mut self, key: impl Into<String>) -> Self { self.attestation_key = Some(key.into()); self }
+    /// Backwards-compatible method name; the value is now a public key, never a shared secret.
+    pub fn with_attestation_key(self, key: impl Into<String>) -> Self { self.with_attestation_public_key(key) }
     pub async fn submit(&self, config: &crate::CloudBuildConfig) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let package = package::pack_project(config)?;
+        self.submit_package(package).await
+    }
+    pub async fn submit_graph(&self, config: &crate::CloudBuildConfig, graph: &crate::build_graph::BuildGraph) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let package = package::pack_project_with_graph(config, graph)?;
+        self.submit_package(package).await
+    }
+    async fn submit_package(&self, package: Vec<u8>) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let response = self.client.post(format!("{}/v1/builds", self.base_url)).bearer_auth(&self.token)
             .header("content-type", "application/x-tar").body(package).send().await?.error_for_status()?;
         Ok(response.json::<SubmitResponse>().await?.job_id)
@@ -246,6 +443,24 @@ impl RemoteBuildClient {
         }
         Ok(())
     }
+    /// Verify the worker's Ed25519 signature and the complete artifact list
+    /// before downloading any artifact bytes.
+    pub async fn download_attested_artifacts(&self, job_id: &str, destination_dir: &std::path::Path)
+        -> Result<Vec<std::path::PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+        let status = self.status(job_id).await?;
+        let result = status.result.as_ref().ok_or("Build result is not available yet")?;
+        let signed = status.attestation.as_ref().ok_or("Worker did not provide a signed attestation")?;
+        self.verify_attestation(signed).map_err(|e| format!("Attestation verification failed: {e}"))?;
+        if signed.attestation.build_key != result.build_key || result.artifact_sha256.as_deref() != Some(signed.attestation.artifact_sha256.as_str()) {
+            return Err("Attestation build key or primary artifact digest does not match the job result".into());
+        }
+        let mut attested: Vec<(String, String)> = signed.attestation.artifacts.iter().map(|a| (a.name.clone(), a.sha256.clone())).collect();
+        let mut reported: Vec<(String, String)> = result.artifacts.iter().map(|a| (a.name.clone(), a.sha256.clone())).collect();
+        attested.sort(); reported.sort();
+        if attested != reported { return Err("Attested artifact list does not match the worker build result".into()); }
+        self.download_artifacts(job_id, destination_dir).await
+    }
+
     pub async fn download_artifacts(&self, job_id: &str, destination_dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
         let status = self.status(job_id).await?;
         let result = status.result.ok_or("Build result is not available yet")?;
@@ -265,7 +480,7 @@ impl RemoteBuildClient {
         Ok(paths)
     }
     pub fn verify_attestation(&self, signed: &crate::attestation::SignedAttestation) -> Result<(), String> {
-        let key = self.attestation_key.as_deref().ok_or("No worker attestation verification key configured")?;
+        let key = self.attestation_key.as_deref().ok_or("No worker attestation public key configured")?;
         crate::attestation::verify(signed, key.as_bytes())
     }
     pub async fn upload_cache_blob(&self, key: &str, bytes: Vec<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

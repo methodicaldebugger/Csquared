@@ -13,6 +13,16 @@ impl OrchestratorBridge {
         Self { executor: LocalExecutor::new(cache_dir, artifact_dir) }
     }
 
+    pub fn with_remote_cache(mut self, base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        self.executor = self.executor.with_remote_cache(base_url, token);
+        self
+    }
+
+    pub async fn dispatch_graph(&self, config: &CloudBuildConfig, graph: &crate::build_graph::BuildGraph)
+        -> Result<BuildResult, Box<dyn Error + Send + Sync>> {
+        self.executor.execute_graph(config, graph).await
+    }
+
     pub async fn dispatch_build(&self, source_dir: &Path, target_arch: &str, lang: &str,
         opt_level: u8, output_dest: &Path) -> Result<BuildResult, Box<dyn Error + Send + Sync>> {
         let config = CloudBuildConfig {

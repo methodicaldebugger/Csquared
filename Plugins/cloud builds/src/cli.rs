@@ -19,6 +19,15 @@ pub struct CloudBuildCli {
     /// Immutable container image, e.g. toolchain@sha256:<digest>; enables sandbox mode.
     #[arg(long)]
     pub sandbox_image: Option<String>,
+    /// Require a VM-backed OCI runtime (Kata Containers).
+    #[arg(long, requires = "sandbox_image")]
+    pub vm_isolation: bool,
+    /// Host workspace disk quota in MiB; requires FUSION_DISK_QUOTA_HELPER.
+    #[arg(long)]
+    pub disk_quota_mb: Option<u32>,
+    /// JSON BuildGraph to schedule instead of a single build.
+    #[arg(long)]
+    pub graph: Option<PathBuf>,
     /// Select Cargo target names (repeatable). Empty selects all supported targets.
     #[arg(long = "artifact-target")]
     pub artifact_targets: Vec<String>,
