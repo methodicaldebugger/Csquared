@@ -17,6 +17,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let jobs_dir = PathBuf::from(env::var("FUSION_WORKER_JOBS").unwrap_or_else(|_| "worker-jobs".into()));
     let retention = env::var("FUSION_WORKER_JOB_RETENTION_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(7 * 24 * 60 * 60);
     let require_vm = env::var("FUSION_WORKER_REQUIRE_VM").map(|v| v != "0" && !v.eq_ignore_ascii_case("false")).unwrap_or(true);
+    let worker_id = env::var("FUSION_WORKER_ID").unwrap_or_else(|_| format!("worker-{}", std::process::id()));
+    let max_concurrent = env::var("FUSION_WORKER_MAX_CONCURRENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1);
     if require_vm && env::var("FUSION_DISK_QUOTA_HELPER").is_err() {
         return Err("FUSION_WORKER_REQUIRE_VM is enabled but FUSION_DISK_QUOTA_HELPER is not configured".into());
     }
@@ -30,12 +32,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let state = WorkerState::new(executor, token, cache_dir.clone(), workspaces.clone())
         .with_signing_key(attestation_key).with_persistence_dir(jobs_dir).with_job_retention(retention)
-        .with_require_vm_isolation(require_vm);
+        .with_require_vm_isolation(require_vm).with_worker_id(worker_id).with_max_concurrent(max_concurrent);
     state.restore_persisted_jobs().await?;
     state.clone().start_garbage_collector();
     let app = worker_router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    eprintln!("Fusion Cloud Build worker listening on {bind}; deploy behind TLS/reverse proxy");
+    eprintln!("Fusion Cloud Build worker '{}' listening on {bind} (capacity {max_concurrent}); deploy behind TLS/reverse proxy", env::var("FUSION_WORKER_ID").unwrap_or_else(|_| format!("worker-{}", std::process::id())));
     axum::serve(listener, app).await?;
     Ok(())
 }

@@ -248,6 +248,7 @@ impl LocalExecutor {
             effective_environment.insert("CARGO_PROFILE_RELEASE_OPT_LEVEL".into(), config.optimization_level.to_string());
         }
         if config.sandbox.vm_isolation && !config.sandbox.enabled { return Err("VM isolation requires sandbox.enabled=true".into()); }
+        crate::sandbox::verify_vm_runtime(&config.sandbox).await.map_err(|e| format!("VM isolation preflight failed: {e}"))?;
         crate::sandbox::apply_disk_quota(workspace.path(), &config.sandbox).await.map_err(|e| format!("Disk quota setup failed: {e}"))?;
         let command_spec = match crate::sandbox::wrap_in_container(&program, &args, workspace.path(), &config.sandbox, &effective_environment) {
             Ok(spec) => spec,

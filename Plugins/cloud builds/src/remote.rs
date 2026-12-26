@@ -30,6 +30,8 @@ pub struct WorkerState {
     persistence_dir: Option<PathBuf>,
     job_retention_seconds: u64,
     require_vm_isolation: bool,
+    worker_id: String,
+    capacity: usize,
 }
 struct Job {
     created_unix_seconds: u64,
@@ -59,13 +61,15 @@ impl WorkerState {
     pub fn new(executor: LocalExecutor, token: impl Into<String>, cache_dir: impl Into<PathBuf>, workspace_dir: impl Into<PathBuf>) -> Self {
         Self { executor, token: Arc::new(token.into()), attestation_key: Arc::new(String::new()), jobs: Arc::new(RwLock::new(HashMap::new())),
             cache_dir: cache_dir.into(), workspace_dir: workspace_dir.into(), max_upload_bytes: 256 * 1024 * 1024,
-            semaphore: Arc::new(tokio::sync::Semaphore::new(2)), persistence_dir: None, job_retention_seconds: 7 * 24 * 60 * 60, require_vm_isolation: true }
+            semaphore: Arc::new(tokio::sync::Semaphore::new(2)), persistence_dir: None, job_retention_seconds: 7 * 24 * 60 * 60,
+            require_vm_isolation: true, worker_id: std::env::var("FUSION_WORKER_ID").unwrap_or_else(|_| format!("worker-{}", Uuid::new_v4())), capacity: 2 }
     }
     pub fn with_upload_limit(mut self, bytes: usize) -> Self { self.max_upload_bytes = bytes; self }
     pub fn with_signing_key(mut self, key: impl Into<String>) -> Self { self.attestation_key = Arc::new(key.into()); self }
     /// Compatibility alias; this is a private Ed25519 signing seed.
     pub fn with_attestation_key(self, key: impl Into<String>) -> Self { self.with_signing_key(key) }
-    pub fn with_max_concurrent(mut self, count: usize) -> Self { self.semaphore = Arc::new(tokio::sync::Semaphore::new(count.max(1))); self }
+    pub fn with_max_concurrent(mut self, count: usize) -> Self { self.capacity = count.max(1); self.semaphore = Arc::new(tokio::sync::Semaphore::new(self.capacity)); self }
+    pub fn with_worker_id(mut self, id: impl Into<String>) -> Self { self.worker_id = id.into(); self }
     pub fn with_persistence_dir(mut self, path: impl Into<PathBuf>) -> Self { self.persistence_dir = Some(path.into()); self }
     pub fn with_job_retention(mut self, seconds: u64) -> Self { self.job_retention_seconds = seconds.max(60); self }
     pub fn with_require_vm_isolation(mut self, required: bool) -> Self { self.require_vm_isolation = required; self }
@@ -80,10 +84,7 @@ impl WorkerState {
             let path = entry.path();
             if path.extension().and_then(|v| v.to_str()) != Some("json") { continue; }
             let bytes = match tokio::fs::read(&path).await { Ok(v) => v, Err(_) => continue };
-            let mut record: PersistedJob = match serde_json::from_slice::<PersistedJob>(&bytes) {
-    Ok(v) if v.schema_version == 1 => v,
-    _ => continue
-};
+            let mut record: PersistedJob = match serde_json::from_slice::<PersistedJob>(&bytes) { Ok(v) if v.schema_version == 1 => v, _ => continue };
             if record.job_id.is_empty() || record.job_id.contains('/') || record.job_id.contains('\\') { continue; }
             if record.result.is_none() {
                 record.result = Some(BuildResult { success: false, artifacts: vec![], artifact_path: None, artifact_sha256: None,
@@ -158,9 +159,31 @@ impl WorkerState {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerInfo {
+    pub worker_id: String,
+    pub active_jobs: usize,
+    pub capacity: usize,
+    pub vm_isolation_required: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerHealth { pub status: String }
+
+async fn worker_health() -> Json<WorkerHealth> { Json(WorkerHealth { status: "ok".into() }) }
+
+async fn worker_info(State(state): State<WorkerState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) { return unauthorized(); }
+    let available = state.semaphore.available_permits();
+    Json(WorkerInfo { worker_id: state.worker_id.clone(), active_jobs: state.capacity.saturating_sub(available),
+        capacity: state.capacity, vm_isolation_required: state.require_vm_isolation }).into_response()
+}
+
 pub fn worker_router(state: WorkerState) -> Router {
     let upload_limit = state.max_upload_bytes;
     Router::new()
+        .route("/v1/health", get(worker_health))
+        .route("/v1/worker", get(worker_info))
         .route("/v1/builds", post(submit_build))
         .route("/v1/builds/:id", get(job_status))
         .route("/v1/builds/:id/events", get(job_events))
@@ -215,6 +238,7 @@ async fn submit_build(State(state): State<WorkerState>, headers: HeaderMap, body
     let persistence_id = job_id.clone();
     let executor = state.executor.clone();
     let attestation_key = (*state.attestation_key).clone();
+    let worker_id = state.worker_id.clone();
     let job_for_task = job.clone();
     tokio::spawn(async move {
         let _permit = permit;
@@ -241,7 +265,7 @@ async fn submit_build(State(state): State<WorkerState>, headers: HeaderMap, body
                         let completed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                         let artifacts = result.artifacts.iter().map(|a| crate::attestation::AttestedArtifact { name: a.name.clone(), sha256: a.sha256.clone() }).collect();
                         let attestation = crate::attestation::BuildAttestation { schema_version: 2, build_key: result.build_key.clone(),
-                            artifact_sha256: hash, artifacts, worker_id: std::env::var("FUSION_WORKER_ID").unwrap_or_else(|_| "unidentified-worker".into()),
+                            artifact_sha256: hash, artifacts, worker_id: worker_id.clone(),
                             toolchain: result.toolchain.clone(), cache_hit: result.cache_hit, completed_unix_seconds: completed };
                         if let Ok(signed) = crate::attestation::sign(attestation, attestation_key.as_bytes()) { *job_for_task.attestation.write().await = Some(signed); }
                     }
@@ -358,7 +382,15 @@ async fn cache_put(State(state): State<WorkerState>, headers: HeaderMap, Path(ke
     if let Err(error) = tokio::fs::write(&temporary, body).await { return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(); }
     match tokio::fs::rename(&temporary, &destination).await {
         Ok(()) => StatusCode::CREATED.into_response(),
-        Err(error) => { let _ = tokio::fs::remove_file(temporary).await; (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response() }
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            // Concurrent writers may race to publish the same content-addressed
+            // blob. Treat an already-published, digest-valid blob as success.
+            match tokio::fs::read(&destination).await {
+                Ok(existing) if crate::cache::hash_bytes(&existing) == key => StatusCode::OK.into_response(),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+            }
+        }
     }
 }
 
@@ -396,7 +428,17 @@ async fn cache_index_put(State(state): State<WorkerState>, headers: HeaderMap, P
     let path = state.cache_dir.join(format!("index-{key}.json"));
     let temp = state.cache_dir.join(format!("index-{key}.{}.tmp", Uuid::new_v4()));
     if let Err(e) = tokio::fs::write(&temp, bytes).await { return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(); }
-    match tokio::fs::rename(temp, path).await { Ok(()) => StatusCode::CREATED.into_response(), Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response() }
+    match tokio::fs::rename(&temp, &path).await {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            match tokio::fs::read(&path).await.and_then(|bytes| serde_json::from_slice::<crate::cache::RemoteCacheIndex>(&bytes)
+                .map_err(|parse_error| std::io::Error::new(std::io::ErrorKind::InvalidData, parse_error))) {
+                Ok(existing) if existing.build_key == index.build_key && existing.manifest.build_key == index.manifest.build_key && existing.manifest.artifacts.len() == index.manifest.artifacts.len() && existing.manifest.artifacts.iter().zip(index.manifest.artifacts.iter()).all(|(a, b)| a.file_name == b.file_name && a.sha256 == b.sha256) => StatusCode::OK.into_response(),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -428,6 +470,13 @@ impl RemoteBuildClient {
     }
     pub async fn status(&self, job_id: &str) -> Result<JobStatus, Box<dyn std::error::Error + Send + Sync>> {
         Ok(self.client.get(format!("{}/v1/builds/{job_id}", self.base_url)).bearer_auth(&self.token).send().await?.error_for_status()?.json().await?)
+    }
+    pub async fn worker_info(&self) -> Result<WorkerInfo, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.client.get(format!("{}/v1/worker", self.base_url)).bearer_auth(&self.token)
+            .send().await?.error_for_status()?.json().await?)
+    }
+    pub async fn health(&self) -> Result<WorkerHealth, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.client.get(format!("{}/v1/health", self.base_url)).send().await?.error_for_status()?.json().await?)
     }
     pub async fn events(&self, job_id: &str) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
         Ok(self.client.get(format!("{}/v1/builds/{job_id}/events", self.base_url)).bearer_auth(&self.token).send().await?.error_for_status()?)
@@ -479,6 +528,31 @@ impl RemoteBuildClient {
         }
         Ok(paths)
     }
+    pub async fn upload_cache_index(&self, index: &crate::cache::RemoteCacheIndex)
+        -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let key = &index.build_key;
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) || index.schema_version != 1
+            || index.manifest.build_key.as_str() != key.as_str() || index.manifest.schema_version != 3 || index.manifest.artifacts.is_empty() {
+            return Err("Invalid remote cache index metadata".into());
+        }
+        self.client.put(format!("{}/v1/cache/index/{key}", self.base_url)).bearer_auth(&self.token)
+            .json(index).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn download_cache_index(&self, build_key: &str)
+        -> Result<Option<crate::cache::RemoteCacheIndex>, Box<dyn std::error::Error + Send + Sync>> {
+        if build_key.len() != 64 || !build_key.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("Invalid build cache key".into()); }
+        let response = self.client.get(format!("{}/v1/cache/index/{build_key}", self.base_url)).bearer_auth(&self.token).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        let index: crate::cache::RemoteCacheIndex = response.error_for_status()?.json().await?;
+        if index.schema_version != 1 || index.build_key != build_key || index.manifest.build_key != build_key
+            || index.manifest.schema_version != 3 || index.manifest.artifacts.is_empty() {
+            return Err("Remote cache index failed metadata validation".into());
+        }
+        Ok(Some(index))
+    }
+
     pub fn verify_attestation(&self, signed: &crate::attestation::SignedAttestation) -> Result<(), String> {
         let key = self.attestation_key.as_deref().ok_or("No worker attestation public key configured")?;
         crate::attestation::verify(signed, key.as_bytes())
@@ -494,5 +568,226 @@ impl RemoteBuildClient {
         let bytes = response.error_for_status()?.bytes().await?.to_vec();
         if crate::cache::hash_bytes(&bytes) != key { return Err("Remote cache blob failed SHA-256 verification".into()); }
         Ok(Some(bytes))
+    }
+}
+
+
+/// A small coordinator-side worker pool. It discovers live workers through the
+/// authenticated /v1/worker endpoint and places each new job on the least-loaded
+/// worker. It intentionally does not retry an ambiguous POST failure because a
+/// worker may have accepted the job before the network connection was lost.
+#[derive(Clone)]
+pub struct RemoteBuildPool {
+    workers: Vec<RemoteBuildClient>,
+    tie_breaker: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+pub struct RemoteJobHandle {
+    pub worker_id: String,
+    pub job_id: String,
+    client: RemoteBuildClient,
+}
+
+impl RemoteJobHandle {
+    pub async fn status(&self) -> Result<JobStatus, Box<dyn std::error::Error + Send + Sync>> {
+        self.client.status(&self.job_id).await
+    }
+    pub async fn events(&self) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
+        self.client.events(&self.job_id).await
+    }
+    pub async fn download_attested_artifacts(&self, destination: &std::path::Path)
+        -> Result<Vec<std::path::PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+        self.client.download_attested_artifacts(&self.job_id, destination).await
+    }
+}
+
+impl RemoteBuildPool {
+    pub fn new(workers: Vec<RemoteBuildClient>) -> Result<Self, String> {
+        if workers.is_empty() { return Err("Remote build pool requires at least one worker".into()); }
+        Ok(Self { workers, tie_breaker: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)) })
+    }
+
+    async fn choose_worker(&self, request_requires_vm: bool) -> Result<(RemoteBuildClient, WorkerInfo), Box<dyn std::error::Error + Send + Sync>> {
+        let start = self.tie_breaker.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.workers.len();
+        let mut candidates: Vec<(usize, WorkerInfo)> = Vec::new();
+        let mut failures = Vec::new();
+        for offset in 0..self.workers.len() {
+            let index = (start + offset) % self.workers.len();
+            match self.workers[index].worker_info().await {
+                Ok(info) if info.capacity > 0 && info.active_jobs < info.capacity && (!info.vm_isolation_required || request_requires_vm) => candidates.push((index, info)),
+                Ok(info) if info.vm_isolation_required && !request_requires_vm => failures.push(format!("{} requires VM isolation but this build request does not enable it", info.worker_id)),
+                Ok(info) => failures.push(format!("{} is at capacity ({}/{})", info.worker_id, info.active_jobs, info.capacity)),
+                Err(error) => failures.push(format!("worker {index} unavailable: {error}")),
+            }
+        }
+        candidates.sort_by(|(left_index, left), (right_index, right)| {
+            let left_load = (left.active_jobs as u128) * (right.capacity as u128);
+            let right_load = (right.active_jobs as u128) * (left.capacity as u128);
+            left_load.cmp(&right_load).then_with(|| {
+                let left_rank = (*left_index + self.workers.len() - start) % self.workers.len();
+                let right_rank = (*right_index + self.workers.len() - start) % self.workers.len();
+                left_rank.cmp(&right_rank)
+            })
+        });
+        let Some((index, info)) = candidates.into_iter().next() else {
+            return Err(format!("No available remote build workers: {}", failures.join("; ")).into());
+        };
+        Ok((self.workers[index].clone(), info))
+    }
+
+    pub async fn submit(&self, config: &crate::CloudBuildConfig)
+        -> Result<RemoteJobHandle, Box<dyn std::error::Error + Send + Sync>> {
+        let package = package::pack_project(config)?;
+        self.submit_package(package, config.sandbox.vm_isolation).await
+    }
+
+    pub async fn submit_graph(&self, config: &crate::CloudBuildConfig, graph: &crate::build_graph::BuildGraph)
+        -> Result<RemoteJobHandle, Box<dyn std::error::Error + Send + Sync>> {
+        let package = package::pack_project_with_graph(config, graph)?;
+        self.submit_package(package, config.sandbox.vm_isolation).await
+    }
+
+    async fn submit_package(&self, package: Vec<u8>, request_requires_vm: bool)
+        -> Result<RemoteJobHandle, Box<dyn std::error::Error + Send + Sync>> {
+        let (client, info) = self.choose_worker(request_requires_vm).await?;
+        let job_id = client.submit_package(package).await?;
+        Ok(RemoteJobHandle { worker_id: info.worker_id, job_id, client })
+    }
+}
+
+#[cfg(test)]
+mod remote_protocol_tests {
+    use super::*;
+
+    async fn start_test_worker(temp: &tempfile::TempDir) -> (String, tokio::task::JoinHandle<()>) {
+        let executor = LocalExecutor::new(temp.path().join("cache"), temp.path().join("artifacts"));
+        let state = WorkerState::new(executor, "integration-test-token-0123456789", temp.path().join("cache"), temp.path().join("workspaces"))
+            .with_signing_key(hex::encode([11u8; 32]))
+            .with_worker_id("integration-worker")
+            .with_require_vm_isolation(false)
+            .with_max_concurrent(3);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, worker_router(state)).await; });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn worker_health_auth_and_remote_cache_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, server) = start_test_worker(&temp).await;
+        let client = RemoteBuildClient::new(url.clone(), "integration-test-token-0123456789").unwrap();
+        let health = client.health().await.unwrap();
+        assert_eq!(health.status, "ok");
+        let info = client.worker_info().await.unwrap();
+        assert_eq!(info.worker_id, "integration-worker");
+        assert_eq!(info.capacity, 3);
+        assert_eq!(info.active_jobs, 0);
+
+        let payload = b"verified remote cache integration payload".to_vec();
+        let key = crate::cache::hash_bytes(&payload);
+        client.upload_cache_blob(&key, payload.clone()).await.unwrap();
+        assert_eq!(client.download_cache_blob(&key).await.unwrap().unwrap(), payload);
+        let build_key = crate::cache::hash_bytes(b"integration build key");
+        let index = crate::cache::RemoteCacheIndex { schema_version: 1, build_key: build_key.clone(), manifest: crate::BuildManifest {
+            schema_version: 3, build_key: build_key.clone(), target_architecture: "x86_64-unknown-linux-gnu".into(),
+            language_plugin: "c".into(), optimization_level: 0, toolchain: "clang test".into(), artifact_sha256: key.clone(),
+            artifacts: vec![crate::ArtifactManifest { name: "probe".into(), file_name: "probe.so".into(), sha256: key.clone() }],
+        }};
+        client.upload_cache_index(&index).await.unwrap();
+        let restored = client.download_cache_index(&build_key).await.unwrap().unwrap();
+        assert_eq!(restored.manifest.artifacts[0].sha256, key);
+
+        let wrong_credentials = RemoteBuildClient::new(url.clone(), "incorrect-token-that-is-long-enough").unwrap();
+        assert!(wrong_credentials.worker_info().await.is_err());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_cache_blob_uploads_are_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, server) = start_test_worker(&temp).await;
+        let client = RemoteBuildClient::new(url.clone(), "integration-test-token-0123456789").unwrap();
+        let payload = b"same content uploaded concurrently".to_vec();
+        let key = crate::cache::hash_bytes(&payload);
+        let mut uploads = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let client = client.clone();
+            let payload = payload.clone();
+            let key = key.clone();
+            uploads.spawn(async move { client.upload_cache_blob(&key, payload).await });
+        }
+        while let Some(result) = uploads.join_next().await { result.unwrap().unwrap(); }
+        assert_eq!(client.download_cache_blob(&key).await.unwrap().unwrap(), payload);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn remote_cache_blob_survives_worker_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, server) = start_test_worker(&temp).await;
+        let client = RemoteBuildClient::new(url.clone(), "integration-test-token-0123456789").unwrap();
+        let payload = b"persisted cache payload".to_vec();
+        let key = crate::cache::hash_bytes(&payload);
+        client.upload_cache_blob(&key, payload.clone()).await.unwrap();
+        server.abort();
+        let _ = server.await;
+        let (url, server) = start_test_worker(&temp).await;
+        let restarted = RemoteBuildClient::new(url.clone(), "integration-test-token-0123456789").unwrap();
+        assert_eq!(restarted.download_cache_blob(&key).await.unwrap().unwrap(), payload);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn worker_pool_rotates_equal_load_across_workers() {
+        let temp_a = tempfile::tempdir().unwrap();
+        let temp_b = tempfile::tempdir().unwrap();
+        let state_a = WorkerState::new(LocalExecutor::new(temp_a.path().join("cache"), temp_a.path().join("artifacts")),
+            "integration-test-token-0123456789", temp_a.path().join("cache"), temp_a.path().join("workspaces"))
+            .with_signing_key(hex::encode([21u8; 32])).with_worker_id("worker-a").with_require_vm_isolation(false);
+        let state_b = WorkerState::new(LocalExecutor::new(temp_b.path().join("cache"), temp_b.path().join("artifacts")),
+            "integration-test-token-0123456789", temp_b.path().join("cache"), temp_b.path().join("workspaces"))
+            .with_signing_key(hex::encode([22u8; 32])).with_worker_id("worker-b").with_require_vm_isolation(false);
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address_a = listener_a.local_addr().unwrap();
+        let address_b = listener_b.local_addr().unwrap();
+        let server_a = tokio::spawn(async move { let _ = axum::serve(listener_a, worker_router(state_a)).await; });
+        let server_b = tokio::spawn(async move { let _ = axum::serve(listener_b, worker_router(state_b)).await; });
+        let client_a = RemoteBuildClient::new(format!("http://{address_a}"), "integration-test-token-0123456789").unwrap();
+        let client_b = RemoteBuildClient::new(format!("http://{address_b}"), "integration-test-token-0123456789").unwrap();
+        let pool = RemoteBuildPool::new(vec![client_a, client_b]).unwrap();
+        let (_, first) = pool.choose_worker(false).await.unwrap();
+        let (_, second) = pool.choose_worker(false).await.unwrap();
+        assert_ne!(first.worker_id, second.worker_id);
+        server_a.abort();
+        server_b.abort();
+        let _ = server_a.await;
+        let _ = server_b.await;
+    }
+
+    #[tokio::test]
+    async fn worker_pool_filters_workers_that_require_vm_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let executor = LocalExecutor::new(temp.path().join("cache"), temp.path().join("artifacts"));
+        let state = WorkerState::new(executor, "integration-test-token-0123456789", temp.path().join("cache"), temp.path().join("workspaces"))
+            .with_signing_key(hex::encode([12u8; 32])).with_worker_id("vm-worker").with_require_vm_isolation(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, worker_router(state)).await; });
+        let client = RemoteBuildClient::new(format!("http://{address}"), "integration-test-token-0123456789").unwrap();
+        let pool = RemoteBuildPool::new(vec![client]).unwrap();
+        assert!(pool.choose_worker(false).await.is_err());
+        assert!(pool.choose_worker(true).await.is_ok());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn remote_pool_rejects_an_empty_worker_list() {
+        assert!(RemoteBuildPool::new(Vec::new()).is_err());
     }
 }

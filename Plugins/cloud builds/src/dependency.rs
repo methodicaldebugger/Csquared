@@ -83,15 +83,18 @@ pub fn resolve_locked(language: &str, root: &Path, target: &str, environment: &B
                 let parsed: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| format!("Invalid Package.resolved: {e}"))?;
                 let pins = parsed.get("pins").and_then(|v| v.as_array())
                     .or_else(|| parsed.get("object").and_then(|v| v.get("pins")).and_then(|v| v.as_array()));
-                if let Some(pins) = pins {
-                    for pin in pins {
-                        let identity = pin.get("identity").or_else(|| pin.get("package")).and_then(|v| v.as_str()).unwrap_or("unknown");
-                        let location = pin.get("location").or_else(|| pin.get("repositoryURL")).and_then(|v| v.as_str()).unwrap_or("unknown-source");
-                        let state = pin.get("state").unwrap_or(pin);
-                        let revision = state.get("revision").and_then(|v| v.as_str()).unwrap_or("");
-                        let version = state.get("version").and_then(|v| v.as_str()).unwrap_or("branch-or-revision");
-                        dependencies.insert(identity.to_string(), format!("{location} {version} {revision}"));
+                let pins = pins.ok_or("Package.resolved does not contain a valid pins array")?;
+                if has_packages && pins.is_empty() { return Err("Package.swift declares dependencies but Package.resolved contains no pins".into()); }
+                for pin in pins {
+                    let identity = pin.get("identity").or_else(|| pin.get("package")).and_then(|v| v.as_str()).ok_or("Package.resolved pin is missing identity")?;
+                    let location = pin.get("location").or_else(|| pin.get("repositoryURL")).and_then(|v| v.as_str()).ok_or_else(|| format!("Package.resolved pin '{identity}' is missing its source location"))?;
+                    let state = pin.get("state").unwrap_or(pin);
+                    let revision = state.get("revision").and_then(|v| v.as_str()).unwrap_or("");
+                    let version = state.get("version").and_then(|v| v.as_str()).unwrap_or("branch-or-revision");
+                    if revision.is_empty() && version == "branch-or-revision" {
+                        return Err(format!("Package.resolved pin '{identity}' has neither a version nor a revision"));
                     }
+                    dependencies.insert(identity.to_string(), format!("{location} {version} {revision}"));
                 }
                 dependencies.insert("Package.resolved.sha256".into(), crate::cache::hash_file(path).map_err(|e| e.to_string())?);
             }
@@ -121,5 +124,37 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("Cargo.toml"), "[package]\nname='x'\nversion='0.1.0'\nedition='2021'\n").unwrap();
         assert!(resolve_locked("rust", d.path(), "x86_64-unknown-linux-gnu", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn vcpkg_manifest_requires_every_direct_dependency_in_lockfile() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vcpkg.json"), r#"{"name":"sample","version-string":"1","dependencies":["fmt"]}"#).unwrap();
+        std::fs::write(d.path().join("vcpkg-lock.json"), r#"{"dependencies":[]}"#).unwrap();
+        assert!(resolve_locked("cpp", d.path(), "x86_64-unknown-linux-gnu", &BTreeMap::new()).unwrap_err().contains("does not contain declared dependency"));
+    }
+
+    #[test]
+    fn vcpkg_lock_and_preinstalled_triplet_are_required_and_reported() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vcpkg.json"), r#"{"name":"sample","version-string":"1","dependencies":["fmt"]}"#).unwrap();
+        std::fs::write(d.path().join("vcpkg-lock.json"), r#"{"dependencies":[{"name":"fmt","version":"10.2.1","port-version":0}]}"#).unwrap();
+        let triplet = d.path().join("vcpkg_installed/x64-linux");
+        std::fs::create_dir_all(triplet.join("include")).unwrap();
+        std::fs::create_dir_all(triplet.join("lib")).unwrap();
+        let resolved = resolve_locked("cpp", d.path(), "x86_64-unknown-linux-gnu", &BTreeMap::new()).unwrap();
+        assert_eq!(resolved.dependencies.get("fmt").unwrap(), "10.2.1#0");
+        assert_eq!(resolved.include_dirs, vec![triplet.join("include")]);
+    }
+
+    #[test]
+    fn swift_package_dependencies_require_real_lock_pins() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Package.swift"), "// swift-tools-version: 5.9\nlet package = Package(dependencies: [.package(url: \"https://example.invalid/a\", from: \"1.0.0\")])\n").unwrap();
+        std::fs::write(d.path().join("Package.resolved"), r#"{"pins":[]}"#).unwrap();
+        assert!(resolve_locked("swift", d.path(), "arm64-apple-macosx", &BTreeMap::new()).unwrap_err().contains("contains no pins"));
+        std::fs::write(d.path().join("Package.resolved"), r#"{"pins":[{"identity":"a","location":"https://example.invalid/a","state":{"version":"1.2.3","revision":"abc"}}]}"#).unwrap();
+        let resolved = resolve_locked("swift", d.path(), "arm64-apple-macosx", &BTreeMap::new()).unwrap();
+        assert!(resolved.dependencies.contains_key("a"));
     }
 }

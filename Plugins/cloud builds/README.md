@@ -1,9 +1,68 @@
-# Fusion Cloud Builds 0.4.0
+# Fusion Cloud Builds 0.5.0
 
 Fusion Cloud Builds provides deterministic local builds and authenticated remote
 workers. The worker is intended to run on a dedicated, unprivileged host behind
 TLS. Remote builds are untrusted workloads: enable the VM-backed sandbox policy
 and host disk quotas before accepting jobs from other users.
+
+## Multi-worker coordinator (0.5.0)
+
+Workers now expose `GET /v1/health` for liveness and authenticated `GET /v1/worker`
+for scheduler metadata (`worker_id`, active jobs, capacity and VM-isolation policy).
+Set `FUSION_WORKER_ID` to a stable identifier and `FUSION_WORKER_MAX_CONCURRENT`
+to advertise the worker's configured build capacity.
+
+A client can build a least-loaded worker pool:
+
+```rust
+use fusion_plugin_cloud_builds::remote::{RemoteBuildClient, RemoteBuildPool};
+
+let pool = RemoteBuildPool::new(vec![
+    RemoteBuildClient::new("https://worker-a.example", token_a)?
+        .with_attestation_public_key(public_key_a),
+    RemoteBuildClient::new("https://worker-b.example", token_b)?
+        .with_attestation_public_key(public_key_b),
+])?;
+let job = pool.submit(&config).await?;
+println!("scheduled job {} on {}", job.job_id, job.worker_id);
+let status = job.status().await?;
+// Once complete, verify the worker signature and every artifact digest:
+let files = job.download_attested_artifacts(std::path::Path::new("./artifacts")).await?;
+```
+
+The pool probes its statically configured worker endpoints before placement and
+chooses the lowest active/capacity ratio, rotating ties. This is worker discovery
+and load-aware placement within a configured list, not automatic service
+registration or cluster membership. It does not automatically retry an ambiguous submission
+network failure: retrying a POST without an idempotency key could create duplicate
+builds. The pool is a single-coordinator scheduler; it does not yet provide
+consensus, durable coordinator state, cross-region failover or distributed DAG
+node placement. Configure TLS and provision each worker's public signing key
+through a trusted channel.
+
+### Integration and compatibility tests
+
+The default test suite now exercises authenticated worker discovery, remote cache
+blob upload/download (including concurrent writes and restart recovery), lockfile
+validation for vcpkg and SwiftPM, worker discovery/load placement, and worker
+protocol behavior. Unix test hosts also exercise the quota-helper and mocked VM
+runtime integrations. GitHub Actions checks and tests on Windows, Linux and macOS.
+
+A real remote build test is included but ignored by default because it requires a
+live Kata-backed worker. Configure `FUSION_E2E_WORKER_URL`, `FUSION_E2E_TOKEN`,
+`FUSION_E2E_PUBLIC_KEY`, `FUSION_E2E_SANDBOX_IMAGE` (digest-pinned), and optionally
+`FUSION_E2E_TARGET`, then run:
+
+```sh
+cargo test --test remote_worker_e2e -- --ignored --nocapture
+```
+
+VM preflight now queries the configured OCI runtime and refuses to proceed unless
+the requested Kata runtime is advertised. This is a useful readiness check, not
+proof of a VM security boundary; validate the host runtime and guest isolation
+operationally. The quota-helper integration test uses a mock helper; production
+quota enforcement still depends on a correctly implemented host helper and
+filesystem project quotas.
 
 ## Build graph scheduling and execution
 
@@ -225,6 +284,8 @@ root filesystem, or the host quota helper for you.
 export FUSION_WORKER_TOKEN='REPLACE_WITH_RANDOM_BEARER_SECRET'
 export FUSION_WORKER_SIGNING_KEY='64_HEX_ED25519_PRIVATE_SEED'
 export FUSION_WORKER_BIND='127.0.0.1:8787'
+export FUSION_WORKER_ID='worker-eu-west-01'
+export FUSION_WORKER_MAX_CONCURRENT='4'
 export FUSION_WORKER_CACHE='worker-cache'
 export FUSION_WORKER_ARTIFACTS='worker-artifacts'
 export FUSION_WORKER_WORKSPACES='worker-workspaces'
@@ -240,8 +301,8 @@ for a trusted development worker.
 
 ## Still outstanding / operational requirements
 
-- Cross-worker scheduling, worker discovery, load balancing, retries and
-  resource-aware placement.
+- Durable coordinator state, idempotent submissions, automatic retry policies,
+  resource-aware placement (CPU/RAM/toolchain labels), and distributed DAG node placement.
 - Full dependency acquisition/lockfile support for Conan, CMake/vcpkg variants,
   SwiftPM registry mirrors and custom CSquared packages.
 - Per-tenant cache namespaces, quotas and authorization.

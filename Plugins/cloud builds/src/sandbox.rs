@@ -79,6 +79,27 @@ pub fn container_runtime() -> String {
     std::env::var("FUSION_CONTAINER_RUNTIME").unwrap_or_else(|_| if cfg!(windows) { "docker".into() } else { "podman".into() })
 }
 
+/// Verify that the configured OCI runtime advertises the requested VM runtime.
+/// This is a preflight check, not a cryptographic proof of guest isolation; host
+/// operators must still validate the runtime configuration and guest boundary.
+pub async fn verify_vm_runtime(policy: &SandboxPolicy) -> Result<(), String> {
+    if !policy.vm_isolation { return Ok(()); }
+    let runtime = container_runtime();
+    let requested = std::env::var("FUSION_KATA_RUNTIME").unwrap_or_else(|_| "kata".into());
+    let output = tokio::process::Command::new(&runtime)
+        .args(["info", "--format", "{{json .Runtimes}}"])
+        .output().await
+        .map_err(|e| format!("Could not query OCI runtime '{runtime}' for VM runtime '{requested}': {e}"))?;
+    if !output.status.success() {
+        return Err(format!("OCI runtime '{runtime}' info failed while checking VM runtime '{requested}': {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let details = String::from_utf8_lossy(&output.stdout);
+    if !details.contains(&requested) {
+        return Err(format!("OCI runtime '{runtime}' does not advertise requested VM runtime '{requested}'. Refusing to run a VM-isolated build without a registered runtime."));
+    }
+    Ok(())
+}
+
 
 /// Apply a host filesystem/project quota before the sandbox starts. A helper is
 /// required because quota support is filesystem-specific (XFS, ext4 project
@@ -112,4 +133,63 @@ mod tests {
         assert!(!is_digest_pinned("toolchain:latest"));
         assert!(!is_digest_pinned("toolchain@sha256:abcd"));
     }
+
+    #[test]
+    fn default_policy_does_not_claim_isolation() {
+        let policy = SandboxPolicy::default();
+        assert!(!policy.enabled);
+        assert!(!policy.vm_isolation);
+        assert!(policy.disk_quota_mb.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_quota_helper_apply_and_release_are_invoked() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("quota-helper.sh");
+        let log = temp.path().join("calls.log");
+        std::fs::write(&helper, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+        let previous_helper = std::env::var_os("FUSION_DISK_QUOTA_HELPER");
+        std::env::set_var("FUSION_DISK_QUOTA_HELPER", &helper);
+        let policy = SandboxPolicy { disk_quota_mb: Some(128), ..Default::default() };
+        apply_disk_quota(temp.path(), &policy).await.unwrap();
+        release_disk_quota(temp.path(), &policy).await;
+        if let Some(value) = previous_helper { std::env::set_var("FUSION_DISK_QUOTA_HELPER", value); }
+        else { std::env::remove_var("FUSION_DISK_QUOTA_HELPER"); }
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("apply --path"));
+        assert!(calls.contains("--size-mb 128"));
+        assert!(calls.contains("remove --path"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vm_preflight_requires_runtime_to_advertise_kata() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("fake-oci-runtime.sh");
+        std::fs::write(&runtime, r##"#!/bin/sh
+echo '{"kata":{}}'
+"##).unwrap();
+        let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&runtime, permissions).unwrap();
+        let old_runtime = std::env::var_os("FUSION_CONTAINER_RUNTIME");
+        let old_kata = std::env::var_os("FUSION_KATA_RUNTIME");
+        std::env::set_var("FUSION_CONTAINER_RUNTIME", &runtime);
+        std::env::set_var("FUSION_KATA_RUNTIME", "kata");
+        let policy = SandboxPolicy { enabled: true, vm_isolation: true, ..Default::default() };
+        assert!(verify_vm_runtime(&policy).await.is_ok());
+        std::env::set_var("FUSION_KATA_RUNTIME", "missing-runtime");
+        assert!(verify_vm_runtime(&policy).await.is_err());
+        if let Some(value) = old_runtime { std::env::set_var("FUSION_CONTAINER_RUNTIME", value); }
+        else { std::env::remove_var("FUSION_CONTAINER_RUNTIME"); }
+        if let Some(value) = old_kata { std::env::set_var("FUSION_KATA_RUNTIME", value); }
+        else { std::env::remove_var("FUSION_KATA_RUNTIME"); }
+    }
+
 }
