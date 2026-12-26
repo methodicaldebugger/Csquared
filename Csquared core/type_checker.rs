@@ -341,6 +341,50 @@ impl TypeChecker {
         None
     }
 
+    fn set_variable_type(&mut self, name: &str, ty: Type) {
+        for scope in self.environment.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(name) {
+                info.ty = ty;
+                return;
+            }
+        }
+    }
+
+    /// The type of a `match` expression's result: the arms' value types unified. `Unknown` (for
+    /// example from a `?`) adopts the other arm's type, `Option`/`Array`/`Result` unify their
+    /// element types, and otherwise one arm type must be assignable to the other. `None` means
+    /// the arms disagree.
+    fn unify_match_arm_types(&self, current: &Type, arm: &Type) -> Option<Type> {
+        if *current == Type::Unknown {
+            return Some(arm.clone());
+        }
+        if *arm == Type::Unknown || current == arm {
+            return Some(current.clone());
+        }
+        match (current, arm) {
+            (Type::Option(a), Type::Option(b)) => self
+                .unify_match_arm_types(a, b)
+                .map(|inner| Type::Option(Box::new(inner))),
+            (Type::Array(a), Type::Array(b)) => self
+                .unify_match_arm_types(a, b)
+                .map(|inner| Type::Array(Box::new(inner))),
+            (Type::Result(ok_a, err_a), Type::Result(ok_b, err_b)) => {
+                let ok = self.unify_match_arm_types(ok_a, ok_b)?;
+                let err = self.unify_match_arm_types(err_a, err_b)?;
+                Some(Type::Result(Box::new(ok), Box::new(err)))
+            }
+            _ => {
+                if self.types_compatible(current, arm) {
+                    Some(current.clone())
+                } else if self.types_compatible(arm, current) {
+                    Some(arm.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Refine an inferred HashMap local after its first concrete insertion.
     /// Empty `hashmap()` values begin as `HashMap<Unknown, Unknown>`; the
     /// first insertion supplies the structural key/value types, including
@@ -3662,6 +3706,25 @@ impl TypeChecker {
                             name: name.clone(),
                             span: *target_span,
                         });
+                    }
+
+                    // `__match_N` holds the value of a `match` expression and is assigned once
+                    // per arm: its type is the arms' types unified, not the first arm's alone.
+                    if name.starts_with("__match_") {
+                        return match self.unify_match_arm_types(&variable.ty, &value_type) {
+                            Some(unified) => {
+                                self.set_variable_type(name, unified);
+                                Ok(())
+                            }
+                            None => Err(FusionError::Syntax {
+                                message: format!(
+                                    "The arms of a match expression have different types: {} and {}",
+                                    variable.ty.name(),
+                                    value_type.name()
+                                ),
+                                span: value.span(),
+                            }),
+                        };
                     }
 
                     if !self.types_compatible(&variable.ty, &value_type) {

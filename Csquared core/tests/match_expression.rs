@@ -190,3 +190,101 @@ main {
     .expect_err("a match expression in the right operand of && cannot be hoisted");
     assert!(error.contains("match expression"), "{error}");
 }
+
+// ------------------------------------------------------------- typed results
+
+#[test]
+fn a_match_expression_has_the_type_of_its_arms() {
+    // The result is a number, so it satisfies a `num` declaration...
+    let output = run(
+        "fn size(n: num) -> num:
+    let value: num = match n:
+        1 => 10
+        _ => 20
+    return value
+
+main:
+    print(size(1))
+    print(size(2))
+",
+    );
+    assert_eq!(output, vec!["10", "20"]);
+
+    // ...and a string result does not.
+    let error = fusion::compile_source(
+        "fn bad(n: num) -> num:
+    let value: num = match n:
+        1 => \"one\"
+        _ => \"many\"
+    return value
+
+main:
+    print(1)
+",
+    )
+    .expect_err("a string result cannot initialise a num");
+    assert!(error.to_lowercase().contains("mismatch") || error.contains("string"), "{error}");
+}
+
+#[test]
+fn arms_with_different_types_are_rejected() {
+    let error = fusion::compile_source(
+        "fn bad(n: num) -> string:
+    let value = match n:
+        1 => \"one\"
+        _ => 2
+    return \"x\"
+
+main:
+    print(1)
+",
+    )
+    .expect_err("arms of different types must be rejected");
+    assert!(error.contains("arms of a match expression"), "{error}");
+}
+
+#[test]
+fn unknown_and_optional_arm_types_unify() {
+    let output = run(
+        "fn pick(n: num) -> Option<num>:
+    let result: Option<num> = match n:
+        1 => Some(5)
+        _ => None
+    return result
+
+fn parse(text: string) -> Result<num, string>:
+    return Ok(7)
+
+fn load(n: num) -> Result<num, string>:
+    let value: num = match n:
+        1 => parse(\"x\")?
+        _ => 0
+    return Ok(value)
+
+main:
+    print(pick(1).unwrap())
+    print(pick(2).is_none())
+    print(load(1).unwrap())
+    print(load(2).unwrap())
+",
+    );
+    assert_eq!(output, vec!["5", "true", "7", "0"]);
+}
+
+#[test]
+fn the_result_type_flows_into_later_checks() {
+    // `word` is a string, so a numeric operation on it is now caught.
+    let error = fusion::compile_source(
+        "fn bad(n: num) -> num:
+    let word = match n:
+        1 => \"one\"
+        _ => \"two\"
+    return word * 2
+
+main:
+    print(1)
+",
+    )
+    .expect_err("a string cannot be multiplied");
+    assert!(!error.is_empty());
+}
