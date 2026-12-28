@@ -131,6 +131,9 @@ pub struct LLVMBackend {
     /// refcounted aggregate that the container must retain and later release.
     hir_aggregate_locals: HashSet<crate::hir::HirLocalId>,
     locals: HashMap<String, (LlType, String)>,
+    /// Fixed-width integer annotations retained while values use the i64 native carrier.
+    integer_types_by_local: HashMap<String, String>,
+    current_ret_integer_type: Option<String>,
     /// AST-emitted callable locals that own a reference and must be released
     /// when reassigned or when the function exits. HIR emission tracks this
     /// separately with per-local ownership flags.
@@ -390,6 +393,8 @@ impl LLVMBackend {
             next_tuple_drop: 0,
             hir_aggregate_locals: HashSet::new(),
             locals: HashMap::new(),
+            integer_types_by_local: HashMap::new(),
+            current_ret_integer_type: None,
             ast_owned_callable_locals: HashSet::new(),
             nominal_types_by_local: HashMap::new(),
             loop_targets: Vec::new(),
@@ -2033,12 +2038,65 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
         self.next_temp = 0;
         self.next_block = 0;
         self.locals.clear();
+        self.integer_types_by_local.clear();
+        self.current_ret_integer_type = None;
         self.ast_owned_callable_locals.clear();
         self.callable_signatures_by_local.clear();
         self.nominal_types_by_local.clear();
         self.tuple_types.clear();
         self.array_types.clear();
         self.current_ret = ret;
+    }
+
+    /// Trap when an i64-carried value is outside a narrower fixed-width integer type.
+    /// Fusion currently keeps integer values in i64 slots; source-width constraints are
+    /// therefore enforced at typed boundaries instead of changing the native storage ABI.
+    fn emit_integer_range_check(
+        &mut self,
+        integer_type: &str,
+        value: &str,
+        out: &mut String,
+    ) {
+        let (lower, upper, unsigned) = match integer_type {
+            "i8" => (Some("-128"), "127", false),
+            "i16" => (Some("-32768"), "32767", false),
+            "i32" => (Some("-2147483648"), "2147483647", false),
+            "u8" => (None, "255", true),
+            "u16" => (None, "65535", true),
+            "u32" => (None, "4294967295", true),
+            // These have the native 64-bit range in the current ABI. i128/u128
+            // are not narrower than the i64 carrier and need a separate wide ABI.
+            _ => return,
+        };
+
+        let too_low = lower.map(|bound| {
+            let condition = self.temp();
+            writeln!(out, "  {} = icmp slt i64 {}, {}", condition, value, bound).unwrap();
+            condition
+        });
+        let too_high = self.temp();
+        let predicate = if unsigned { "ugt" } else { "sgt" };
+        writeln!(
+            out,
+            "  {} = icmp {} i64 {}, {}",
+            too_high, predicate, value, upper
+        )
+        .unwrap();
+
+        let invalid = if let Some(too_low) = too_low {
+            let combined = self.temp();
+            writeln!(out, "  {} = or i1 {}, {}", combined, too_low, too_high).unwrap();
+            combined
+        } else {
+            too_high
+        };
+        let trap = self.block("int.range.trap");
+        let valid = self.block("int.range.ok");
+        writeln!(out, "  br i1 {}, label %{}, label %{}", invalid, trap, valid).unwrap();
+        writeln!(out, "{}:", trap).unwrap();
+        writeln!(out, "  call void @llvm.trap()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "{}:", valid).unwrap();
     }
 
     /// `left <op> right` on `i64` with overflow detection: the result when it fits, otherwise the
@@ -3317,7 +3375,7 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
         owner_identity: Option<&crate::hir::HirDefinitionId>,
     ) -> Result<(), FusionError> {
         let Statement::Function {
-            parameters, body, ..
+            parameters, body, return_type, ..
         } = stmt
         else {
             return Ok(());
@@ -3385,6 +3443,10 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
             }
         }
         self.reset_function_state(sig.ret);
+        self.current_ret_integer_type = return_type
+            .as_deref()
+            .filter(|name| matches!(*name, "i8" | "i16" | "i32" | "u8" | "u16" | "u32"))
+            .map(str::to_string);
         if let Some(body) = hir_body.as_ref() {
             // Source-preserving AST emission is still used for indirect calls.
             // Carry the authoritative structural signatures of callable
@@ -3412,6 +3474,12 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
             let ty = sig.params[argument_index];
             let slot = format!("%local_{}", sanitize_symbol(&p.name));
             writeln!(b, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
+            if let Some(integer_type) = p.type_name.as_deref() {
+                self.emit_integer_range_check(integer_type, &format!("%arg{}", argument_index), &mut b);
+                if matches!(integer_type, "i8" | "i16" | "i32" | "u8" | "u16" | "u32") {
+                    self.integer_types_by_local.insert(p.name.clone(), integer_type.to_string());
+                }
+            }
             writeln!(
                 b,
                 "  store {} %arg{}, ptr {}",
@@ -3833,6 +3901,9 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                         .as_deref()
                         .map(|x| self.llvm_type_name(x))
                         .unwrap_or(ty);
+                    if let Some(integer_type) = d.declared_type.as_deref() {
+                        self.emit_integer_range_check(integer_type, &value, out);
+                    }
                     let slot = format!("%local_{}_{}", sanitize_symbol(&d.name), self.next_temp);
                     writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
                     if let Some(source) = d.value.as_ref() {
@@ -3840,6 +3911,11 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                     }
                     writeln!(out, "  store {} {}, ptr {}", ty.text(), value, slot).unwrap();
                     self.locals.insert(d.name.clone(), (ty, slot));
+                    if let Some(integer_type) = d.declared_type.as_deref() {
+                        if matches!(integer_type, "i8" | "i16" | "i32" | "u8" | "u16" | "u32") {
+                            self.integer_types_by_local.insert(d.name.clone(), integer_type.to_string());
+                        }
+                    }
                     if ty == LlType::Callable {
                         self.ast_owned_callable_locals.insert(d.name.clone());
                     }
@@ -3899,11 +3975,19 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                     .map(|x| self.llvm_type_name(x))
                     .unwrap_or_else(|| self.expr_type(value));
                 let emitted_value = self.emit_expr(value, out)?;
+                if let Some(integer_type) = declared_type.as_deref() {
+                    self.emit_integer_range_check(integer_type, &emitted_value, out);
+                }
                 self.emit_callable_retain_for_ast_copy(value, &emitted_value, out);
                 let slot = format!("%local_{}_{}", sanitize_symbol(name), self.next_temp);
                 writeln!(out, "  {} = alloca {}, align 8", slot, ty.text()).unwrap();
                 writeln!(out, "  store {} {}, ptr {}", ty.text(), emitted_value, slot).unwrap();
                 self.locals.insert(name.clone(), (ty, slot));
+                if let Some(integer_type) = declared_type.as_deref() {
+                    if matches!(integer_type, "i8" | "i16" | "i32" | "u8" | "u16" | "u32") {
+                        self.integer_types_by_local.insert(name.clone(), integer_type.to_string());
+                    }
+                }
                 if ty == LlType::Callable {
                     self.ast_owned_callable_locals.insert(name.clone());
                     self.remember_callable_signature_for_local(name, value);
@@ -3964,6 +4048,9 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                 if let Some((ty, slot)) = self.locals.get(name).cloned() {
                     // Existing variable: evaluate the new value and store it.
                     let v = self.emit_expr(value, out)?;
+                    if let Some(integer_type) = self.integer_types_by_local.get(name).cloned() {
+                        self.emit_integer_range_check(&integer_type, &v, out);
+                    }
                     self.emit_callable_retain_for_ast_copy(value, &v, out);
                     if ty == LlType::Callable {
                         if self.ast_owned_callable_locals.contains(name) {
@@ -4043,6 +4130,9 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                 }
                 if let Some(v) = value {
                     let x = self.emit_expr(v, out)?;
+                    if let Some(integer_type) = self.current_ret_integer_type.clone() {
+                        self.emit_integer_range_check(&integer_type, &x, out);
+                    }
                     self.emit_callable_retain_for_ast_copy(v, &x, out);
                     // Callers own what a function returns, so returning an existing
                     // aggregate (a parameter, local, field, or element) must hand

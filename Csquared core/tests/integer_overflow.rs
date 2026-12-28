@@ -98,3 +98,49 @@ main:
     assert!(ir.contains("-9223372036854775808"), "missing the division overflow check");
     assert!(ir.contains("call void @llvm.trap()"));
 }
+
+
+#[test]
+fn native_narrow_integer_types_emit_range_checks_at_typed_boundaries() {
+    let program = fusion::compile_source(
+        r#"fn narrow_parameter(value: i8) -> i8:
+    let local: i16 = value
+    return local
+
+main:
+    let signed: i8 = 127
+    let unsigned: u16 = 65535
+    print(narrow_parameter(1))
+"#,
+    )
+    .expect("narrow integer program should compile");
+    let ir = LLVMBackend::new()
+        .emit_program(&program)
+        .expect("narrow integer program should lower");
+
+    // Signed i8/i16 bounds and unsigned u16 upper bound are checked while
+    // values remain in i64 slots. The parameter and return boundaries are
+    // checked as well as local initialization.
+    assert!(ir.contains("icmp slt i64"), "missing signed lower-bound check");
+    assert!(ir.contains("icmp sgt i64"), "missing signed upper-bound check");
+    assert!(ir.contains("icmp ugt i64"), "missing unsigned upper-bound check");
+    assert!(ir.matches("call void @llvm.trap()").count() >= 4);
+}
+
+#[test]
+fn native_narrow_integer_assignment_rechecks_the_declared_local_type() {
+    let program = fusion::compile_source(
+        r#"main:
+    let value: u8 = 1
+    value = 256
+    print(value)
+"#,
+    )
+    .expect("narrow integer assignment should compile");
+    let ir = LLVMBackend::new()
+        .emit_program(&program)
+        .expect("narrow integer assignment should lower");
+
+    assert!(ir.contains("icmp ugt i64"), "assignment must check the u8 upper bound");
+    assert!(ir.contains("255"), "u8 maximum must be encoded in the range check");
+}
