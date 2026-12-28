@@ -1092,6 +1092,9 @@ impl LLVMBackend {
             out.push_str("declare void @fusion_mem_register_finalizer(ptr, ptr)\n");
         }
         out.push_str("declare void @llvm.trap()\n");
+        out.push_str("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n");
+        out.push_str("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n");
+        out.push_str("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n");
         let runtime_ir = r#"
 @fusion_tuple_head = global ptr null
 @fusion_heap_head = global ptr null
@@ -2036,6 +2039,61 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
         self.tuple_types.clear();
         self.array_types.clear();
         self.current_ret = ret;
+    }
+
+    /// `left <op> right` on `i64` with overflow detection: the result when it fits, otherwise the
+    /// program traps. `operation` is `sadd`, `ssub` or `smul`. Native integer arithmetic never
+    /// wraps silently (see the integer overflow policy in `docs/integer-overflow-policy.md`).
+    fn emit_checked_i64_arithmetic(
+        &mut self,
+        operation: &str,
+        left: &str,
+        right: &str,
+        out: &mut String,
+    ) -> String {
+        let pair = self.temp();
+        writeln!(
+            out,
+            "  {} = call {{ i64, i1 }} @llvm.{}.with.overflow.i64(i64 {}, i64 {})",
+            pair, operation, left, right
+        )
+        .unwrap();
+        let value = self.temp();
+        writeln!(out, "  {} = extractvalue {{ i64, i1 }} {}, 0", value, pair).unwrap();
+        let overflowed = self.temp();
+        writeln!(out, "  {} = extractvalue {{ i64, i1 }} {}, 1", overflowed, pair).unwrap();
+        let overflow = self.block("int.overflow");
+        let fits = self.block("int.fits");
+        writeln!(out, "  br i1 {}, label %{}, label %{}", overflowed, overflow, fits).unwrap();
+        writeln!(out, "{}:", overflow).unwrap();
+        writeln!(out, "  call void @llvm.trap()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "{}:", fits).unwrap();
+        value
+    }
+
+    /// Signed division that traps on a zero divisor and on `i64::MIN / -1`.
+    fn emit_checked_i64_division(&mut self, left: &str, right: &str, out: &mut String) -> String {
+        let zero = self.temp();
+        writeln!(out, "  {} = icmp eq i64 {}, 0", zero, right).unwrap();
+        let minus_one = self.temp();
+        writeln!(out, "  {} = icmp eq i64 {}, -1", minus_one, right).unwrap();
+        let minimum = self.temp();
+        writeln!(out, "  {} = icmp eq i64 {}, -9223372036854775808", minimum, left).unwrap();
+        let overflow = self.temp();
+        writeln!(out, "  {} = and i1 {}, {}", overflow, minus_one, minimum).unwrap();
+        let bad = self.temp();
+        writeln!(out, "  {} = or i1 {}, {}", bad, zero, overflow).unwrap();
+        let trap = self.block("int.divide.trap");
+        let fits = self.block("int.divide.ok");
+        writeln!(out, "  br i1 {}, label %{}, label %{}", bad, trap, fits).unwrap();
+        writeln!(out, "{}:", trap).unwrap();
+        writeln!(out, "  call void @llvm.trap()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "{}:", fits).unwrap();
+        let quotient = self.temp();
+        writeln!(out, "  {} = sdiv i64 {}, {}", quotient, left, right).unwrap();
+        quotient
     }
 
     fn temp(&mut self) -> String {
@@ -3088,6 +3146,17 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                 let l = self.emit_hir_scalar_expr(left, &lp, refs, calls, slots, out)?;
                 let r = self.emit_hir_scalar_expr(right, &rp, refs, calls, slots, out)?;
                 let ty = hir_expr_scalar_type(left, &lp, refs, calls, slots).unwrap_or(LlType::I64);
+                if matches!(ty, LlType::I64) {
+                    match operator {
+                        O::Plus => return Ok(self.emit_checked_i64_arithmetic("sadd", &l, &r, out)),
+                        O::Minus => return Ok(self.emit_checked_i64_arithmetic("ssub", &l, &r, out)),
+                        O::Multiply => {
+                            return Ok(self.emit_checked_i64_arithmetic("smul", &l, &r, out))
+                        }
+                        O::Divide => return Ok(self.emit_checked_i64_division(&l, &r, out)),
+                        _ => {}
+                    }
+                }
                 let op = match (operator, ty) {
                     (O::Plus, LlType::I64) => format!("add i64 {}, {}", l, r),
                     (O::Minus, LlType::I64) => format!("sub i64 {}, {}", l, r),
@@ -3115,6 +3184,9 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                 child.push(0);
                 let value =
                     self.emit_hir_scalar_expr(expression, &child, refs, calls, slots, out)?;
+                if matches!(operator, U::Negate) {
+                    return Ok(self.emit_checked_i64_arithmetic("ssub", "0", &value, out));
+                }
                 let temp = self.temp();
                 match operator {
                     U::Negate => writeln!(out, "  {} = sub i64 0, {}", temp, value).unwrap(),
@@ -5735,6 +5807,23 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
                 let l = self.emit_expr(left, out)?;
                 let r = self.emit_expr(right, out)?;
                 let ty = self.expr_type(left);
+                if matches!(ty, LlType::I64) {
+                    match operator {
+                        Operator::Plus => {
+                            return Ok(self.emit_checked_i64_arithmetic("sadd", &l, &r, out))
+                        }
+                        Operator::Minus => {
+                            return Ok(self.emit_checked_i64_arithmetic("ssub", &l, &r, out))
+                        }
+                        Operator::Multiply => {
+                            return Ok(self.emit_checked_i64_arithmetic("smul", &l, &r, out))
+                        }
+                        Operator::Divide => {
+                            return Ok(self.emit_checked_i64_division(&l, &r, out))
+                        }
+                        _ => {}
+                    }
+                }
                 let t = self.temp();
                 match (operator, ty) {
                     (Operator::Plus, LlType::I64) => {
@@ -5816,6 +5905,9 @@ if let Ok(annotation) = crate::ast::TypeAnnotation::parse(n) {
             } => {
                 let x = self.emit_expr(expression, out)?;
                 let ty = self.expr_type(expression);
+                if matches!(ty, LlType::I64) && matches!(operator, UnaryOperator::Negate) {
+                    return Ok(self.emit_checked_i64_arithmetic("ssub", "0", &x, out));
+                }
                 let t = self.temp();
                 match (operator, ty) {
                     (UnaryOperator::Negate, LlType::I64) => {
@@ -10612,7 +10704,9 @@ entry:
             .unwrap();
         assert!(ir.contains("%hir_local_0 = alloca i64"));
         assert!(ir.contains("load i64, ptr %hir_local_0"));
-        assert!(ir.contains("add i64"));
+        // `value + 1` is overflow-checked: an intrinsic call plus a trap block, not a bare `add`.
+        assert!(ir.contains("call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 "));
+        assert!(ir.contains("call void @llvm.trap()"));
         assert!(ir.contains("ret i64"));
         assert!(ir.contains("br i1 true, label %hir_bb_1, label %hir_bb_2"));
     }

@@ -1,97 +1,22 @@
-# Csquared Integer Overflow and Arithmetic Policy
+# Integer overflow policy
 
-**Status:** Language design decision  
-**Scope:** Integer operators and cross-backend observable behavior  
-**Related:** [`memory-architecture.md`](memory-architecture.md), [`Consolidated-Memory-Runtime-Contract.md`](Consolidated-Memory-Runtime-Contract.md)
+**Arithmetic never wraps silently.** Each backend either computes the exact result or fails loudly,
+and wrapping or saturating behavior is always requested by name.
 
-## 1. Goals
+| | interpreter | native backend |
+|---|---|---|
+| `a + b`, `a - b`, `a * b`, `-a` on `num` | exact (promotes beyond 64 bits, up to the 128-bit range); a `num`-typed slot rejects a result outside `i64` | `i64` arithmetic with overflow detection: **traps** on overflow |
+| `a / b` | panics on a zero divisor; promotes `i64::MIN / -1` | **traps** on a zero divisor and on `i64::MIN / -1` |
+| beyond 128 bits (wide types) | panics (`Integer overflow in ...`) | not supported yet |
 
-Integer arithmetic must have deterministic, backend-independent behavior. The interpreter and native backend must agree on result values and on whether an operation fails.
+Explicit operations (64-bit semantics, available everywhere builtins run): `checked_add/sub/mul`
+(an `Option<num>`, `None` on overflow), `wrapping_add/sub/mul` (two's complement wraparound) and
+`saturating_add/sub/mul` (clamp to the `i64` range).
 
-Csquared has fixed-width signed and unsigned integer types: `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, and `usize`. `isize` and `usize` are 64-bit in the current language ABI.
+Consequences: any program that stays within `i64` behaves identically in both backends. A program
+that overflows `i64` either gets an exact wide value in the interpreter (when untyped) or a range
+error at a typed `num` boundary, and in the native backend a trap. The conformance suite compares
+backends only on programs that stay within `i64`, and asserts the trap separately.
 
-## 2. Chosen policy: checked arithmetic
-
-Ordinary arithmetic on a fixed-width integer type is **checked**, not implicitly wrapping and not saturating.
-
-For `+`, `-`, `*`, unary negation, and `/`:
-
-- Compute the mathematical result.
-- If the result is representable in the operand/result integer type, produce that result.
-- If it is outside the type's range, raise the language's integer-overflow failure.
-- Division by zero raises the language's division-by-zero failure.
-- Signed minimum divided by `-1` is overflow.
-- Unsigned negation is invalid unless the language's typing rules explicitly define an operation for it; it must not silently wrap.
-- No operation may rely on LLVM's undefined or poison-producing overflow assumptions.
-
-The checked rule applies at the declared fixed-width type. It is not acceptable for one backend to widen an operation and return a value that the other backend wraps or rejects.
-
-### Examples
-
-For `i8`:
-
-```rust
-let a: i8 = 127;
-let b = a + 1; // integer-overflow failure; does not become -128
-```
-
-For `u8`:
-
-```rust
-let a: u8 = 255;
-let b = a + 1; // integer-overflow failure; does not become 0
-```
-
-For signed division:
-
-```rust
-let a: i32 = -2147483648;
-let b = a / -1; // integer-overflow failure
-```
-
-## 3. Wider intermediate arithmetic
-
-An implementation may use a wider intermediate representation to detect overflow, but the observable result must still be checked against the declared integer type before it is committed.
-
-The interpreter's current `WideInt` support is an implementation technique for exact intermediate calculations and literal representation; it does not authorize fixed-width values to grow beyond their declared type during ordinary arithmetic.
-
-Untyped integer literal inference and the range accepted for a literal are governed by the type-inference rules. This document does not define a new default integer type. Once an expression has a fixed-width integer type, the checked rule above applies.
-
-## 4. Explicit wrapping and saturating operations
-
-Ordinary operators never wrap or saturate.
-
-If the standard library later exposes explicit operations such as `wrapping_add`, `checked_add`, or `saturating_add`, each must be named explicitly and documented with the relevant integer type. Such APIs are separate from the semantics of `+`, `-`, `*`, and `/`.
-
-## 5. Other arithmetic operators
-
-This decision directly specifies addition, subtraction, multiplication, unary negation, and division. Remainder must follow the same zero-divisor and signed-minimum/negative-one overflow rules as division. Shift operators, if/when introduced, require a separate rule for negative or out-of-range shift counts and must not be inferred from LLVM defaults.
-
-Comparisons do not overflow. Bitwise operations operate on the fixed-width bit pattern and do not raise arithmetic-overflow failures.
-
-## 6. Failure behavior
-
-Integer overflow and division by zero are language runtime failures, not silent wraparound and not compiler-process undefined behavior. Their exact diagnostic text may vary by backend, but the failure category and process/result behavior must match in conformance tests.
-
-The native backend must emit checks before operations whose LLVM instruction could otherwise wrap, become poison, or trigger undefined behavior. A backend may use LLVM overflow intrinsics or equivalent explicit range checks. It must not attach `nsw`/`nuw` promises unless it has already proved the operation cannot overflow.
-
-The interpreter must apply the same fixed-width range check. Promoting an intermediate to `WideInt` is permitted only as a means to detect overflow or to preserve an integer literal before its concrete type is selected.
-
-## 7. Conformance cases
-
-At minimum, run identical fixtures on the interpreter and native backend for:
-
-- maximum plus one and minimum minus one for every signed width;
-- zero minus one and maximum plus one for every unsigned width;
-- multiplication overflow and non-overflow boundary cases;
-- signed minimum divided by `-1`;
-- division and remainder by zero;
-- unary negation of the signed minimum;
-- values that fit in `i128`/`u128` but not `i64`;
-- comparisons and bitwise operations at boundary values.
-
-Tests must compare both successful results and failure categories. Tests must not depend on backend-specific panic wording.
-
-## 8. Implementation status
-
-This is the selected language policy, not a claim that the current implementation conforms. The interpreter currently uses `WideInt` fallback when `i64` operations overflow, while the native backend's integer operations have historically used LLVM-width arithmetic. Both paths must be audited and brought into conformance with this checked policy before the feature is considered complete.
+Not yet done: native lowering of the explicit operations, and range checks for narrower fixed-width
+types (`i8`..`u32`) in native code, which are still lowered as `i64`.
