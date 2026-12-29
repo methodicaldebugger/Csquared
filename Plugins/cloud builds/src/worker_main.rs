@@ -30,9 +30,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let (Ok(url), Ok(cache_token)) = (env::var("FUSION_REMOTE_CACHE_URL"), env::var("FUSION_REMOTE_CACHE_TOKEN")) {
         executor = executor.with_remote_cache(url, cache_token);
     }
+    let tenant_tokens = env::var("FUSION_WORKER_TENANT_TOKENS_JSON").ok()
+        .map(|value| serde_json::from_str::<std::collections::HashMap<String, String>>(&value))
+        .transpose()?.unwrap_or_default();
+    let cpu_slots = env::var("FUSION_WORKER_CPU_SLOTS").ok().and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1));
+    let memory_mb = env::var("FUSION_WORKER_MEMORY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let toolchains = env::var("FUSION_WORKER_TOOLCHAINS").unwrap_or_default().split(',')
+        .filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_ascii_lowercase()).collect();
+    let labels = env::var("FUSION_WORKER_LABELS").unwrap_or_default().split(',')
+        .filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_string()).collect();
     let state = WorkerState::new(executor, token, cache_dir.clone(), workspaces.clone())
         .with_signing_key(attestation_key).with_persistence_dir(jobs_dir).with_job_retention(retention)
-        .with_require_vm_isolation(require_vm).with_worker_id(worker_id).with_max_concurrent(max_concurrent);
+        .with_require_vm_isolation(require_vm).with_worker_id(worker_id).with_max_concurrent(max_concurrent)
+        .with_resources(cpu_slots, memory_mb, toolchains, labels).with_tenant_tokens(tenant_tokens);
     state.restore_persisted_jobs().await?;
     state.clone().start_garbage_collector();
     let app = worker_router(state);

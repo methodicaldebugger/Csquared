@@ -1,6 +1,6 @@
 [package]
 name = "fusion-plugin-cloud-builds"
-version = "0.5.0"
+version = "0.7.0"
 edition = "2021"
 description = "Reproducible local and remote-ready build execution for Fusion"
 

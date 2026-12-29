@@ -18,21 +18,27 @@ fn pack_project_internal(config: &CloudBuildConfig, graph: Option<&crate::build_
     let mut bytes = Vec::new();
     {
         let mut tar = Builder::new(&mut bytes);
-        let request = serde_json::to_vec(config)?;
+        // The source path is a coordinator-local temporary directory and must
+        // not affect package identity or idempotency across coordinator restarts.
+        let mut portable_config = config.clone();
+        portable_config.source_path = Path::new("source").to_path_buf();
+        let request = serde_json::to_vec(&portable_config)?;
         append_bytes(&mut tar, "build-request.json", &request)?;
         if let Some(graph) = graph { append_bytes(&mut tar, "build-graph.json", &serde_json::to_vec(graph)?)?; }
+        let mut entries = Vec::new();
         for entry in walkdir::WalkDir::new(&config.source_path).follow_links(false) {
             let entry = entry?;
             let relative = entry.path().strip_prefix(&config.source_path)?;
             if relative.as_os_str().is_empty() { continue; }
             if relative.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".fusion-cache"))) { continue; }
             if entry.file_type().is_symlink() { return Err(format!("Symlink not permitted in source package: {}", entry.path().display()).into()); }
+            if entry.file_type().is_dir() || entry.file_type().is_file() { entries.push((entry.path().to_path_buf(), relative.to_path_buf(), entry.file_type().is_dir())); }
+        }
+        entries.sort_by(|a, b| a.1.cmp(&b.1));
+        for (source, relative, is_dir) in entries {
             let name = Path::new("source").join(relative);
-            if entry.file_type().is_dir() {
-                tar.append_dir(&name, entry.path())?;
-            } else if entry.file_type().is_file() {
-                tar.append_path_with_name(entry.path(), &name)?;
-            }
+            if is_dir { append_directory(&mut tar, &name)?; }
+            else { append_file(&mut tar, &source, &name)?; }
         }
         tar.finish()?;
     }
@@ -85,10 +91,68 @@ fn validate_archive_path(path: &Path) -> Result<(), Box<dyn std::error::Error + 
     Ok(())
 }
 
+fn append_directory<W: std::io::Write>(tar: &mut Builder<W>, name: &Path) -> std::io::Result<()> {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_path(name)?;
+    header.set_cksum();
+    tar.append(&header, Cursor::new(Vec::<u8>::new()))
+}
+
+fn append_file<W: std::io::Write>(tar: &mut Builder<W>, source: &Path, name: &Path) -> std::io::Result<()> {
+    let metadata = fs::metadata(source)?;
+    let mut header = Header::new_gnu();
+    header.set_size(metadata.len());
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    header.set_mode(mode);
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_path(name)?;
+    header.set_cksum();
+    tar.append(&header, fs::File::open(source)?)
+}
+
 fn append_bytes<W: std::io::Write>(tar: &mut Builder<W>, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let mut header = Header::new_gnu();
     header.set_size(bytes.len() as u64);
     header.set_mode(0o600);
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
     header.set_cksum();
     tar.append_data(&mut header, name, Cursor::new(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_package_is_stable_across_different_local_source_paths() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("input.c"), b"int main(void) { return 0; }\n").unwrap();
+        std::fs::write(second.path().join("input.c"), b"int main(void) { return 0; }\n").unwrap();
+        let make_config = |source_path: &Path| CloudBuildConfig {
+            target_architecture: "x86_64-unknown-linux-gnu".into(),
+            language_plugin: "c".into(), source_path: source_path.to_path_buf(),
+            optimization_level: 0, timeout_seconds: None, environment: Default::default(),
+            sandbox: Default::default(), artifact_targets: Vec::new(),
+        };
+        let a = pack_project(&make_config(first.path())).unwrap();
+        let b = pack_project(&make_config(second.path())).unwrap();
+        assert_eq!(crate::cache::hash_bytes(&a), crate::cache::hash_bytes(&b));
+    }
 }

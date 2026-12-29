@@ -10,10 +10,6 @@ When to switch to another language within Csquared? Only when you need capabilit
 Csquared source code stays Csquared. Foreign source code stays in its original files.
 No rewrite is necessary or installing foreign programming languages. Csquared's tooling handles the foreign side.
 
-Evergreen Technologies(me basically)
-Evergreen Technologies provides professional services that support organizations building software at scale:
-hosted cloud builds, enterprise collaboration features, managed package registries, commercial IDE features, long-term support subscriptions. These services are commercial, while the core Csquared language and ecosystem remain open.
-
 # plugins
 A beginner will install Csquared(the "Csquared core" folder), including foundry the package manager(foundry is similar to cargo and bazel the build system).
 This is Csquared vanilla/basic(everything else is a plugin). This will keep the initial install small. Users can also create third-party plugins, for which I am not responsible.

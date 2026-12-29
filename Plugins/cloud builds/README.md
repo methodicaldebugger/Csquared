@@ -1,4 +1,4 @@
-# Fusion Cloud Builds 0.5.0
+# Fusion Cloud Builds 0.7.0
 
 Fusion Cloud Builds provides deterministic local builds and authenticated remote
 workers. The worker is intended to run on a dedicated, unprivileged host behind
@@ -301,11 +301,11 @@ for a trusted development worker.
 
 ## Still outstanding / operational requirements
 
-- Durable coordinator state, idempotent submissions, automatic retry policies,
-  resource-aware placement (CPU/RAM/toolchain labels), and distributed DAG node placement.
+- Automatic failover/retry from permanently lost workers, replicated coordinator
+  journal/HA leader election, and graph-level aggregate attestations.
 - Full dependency acquisition/lockfile support for Conan, CMake/vcpkg variants,
   SwiftPM registry mirrors and custom CSquared packages.
-- Per-tenant cache namespaces, quotas and authorization.
+- Per-tenant cache quotas, eviction and billing.
 - A production quota-helper implementation and automated verification that the
   configured OCI runtime really launches Kata VMs.
 - KMS/HSM-backed Ed25519 signing, key rotation/revocation and signed toolchain
@@ -323,3 +323,153 @@ cargo build --release
 ```
 
 Review and commit `Cargo.lock` for reproducible plugin releases.
+
+
+## Coordinator durability and idempotent submissions (0.6.0)
+
+`RemoteBuildPool` can be attached to a durable coordinator journal:
+
+```rust
+use fusion_plugin_cloud_builds::{
+    coordinator::CoordinatorJournal,
+    remote::{RemoteBuildClient, RemoteBuildPool},
+};
+
+let journal = CoordinatorJournal::open("./coordinator-state/jobs.json").await?;
+let pool = RemoteBuildPool::new(vec![
+    RemoteBuildClient::new("https://worker-a.example", token_a)?,
+    RemoteBuildClient::new("https://worker-b.example", token_b)?,
+])?.with_journal(journal);
+
+let handle = pool.submit(&config).await?;
+```
+
+The coordinator reserves a SHA-256 idempotency key and worker identity before
+submitting. Worker submissions carry `Idempotency-Key`; the worker persists the
+key-to-job mapping when `FUSION_WORKER_JOBS` is configured. A repeated submission
+of identical package bytes is routed to the original worker and returns the
+original job rather than intentionally starting a duplicate. This protects
+against client retries and coordinator restarts, provided the journal directory
+and worker job state are durable and the original worker remains in the pool.
+It is a single-coordinator journal, not a consensus/HA coordinator cluster.
+A journal is scoped to the credential set configured in one pool; use separate
+pools and journals for separate tenants. Back up the journal and restrict write
+access to it.
+
+## Resource-aware worker selection
+
+Workers advertise capacity and capabilities through authenticated `GET /v1/worker`.
+Configure:
+
+```sh
+export FUSION_WORKER_CPU_SLOTS=8
+export FUSION_WORKER_MEMORY_MB=32768
+export FUSION_WORKER_TOOLCHAINS='c,cpp,rust,swift'
+export FUSION_WORKER_LABELS='linux,x86_64,eu-west'
+```
+
+`RemoteBuildPool::submit_with_requirements` accepts `ResourceRequirements` for
+minimum CPU slots, memory, toolchains and labels. Older workers that do not
+advertise the new optional fields remain compatible for ordinary submissions,
+but cannot satisfy explicit capability requirements they do not report.
+
+## Multi-tenant remote cache isolation
+
+The remote cache API now namespaces blobs and indexes by the authenticated
+tenant credential. Additional tenant tokens must be at least 32 characters long. The primary `FUSION_WORKER_TOKEN` is the `default` tenant.
+Additional tenant credentials can be supplied as a JSON object mapping stable
+tenant names to bearer tokens:
+
+```sh
+export FUSION_WORKER_TENANT_TOKENS_JSON='{"team-a":"LONG_RANDOM_TOKEN_A","team-b":"LONG_RANDOM_TOKEN_B"}'
+```
+
+Each tenant gets a separate cache namespace and job ownership boundary even when
+two tenants submit identical source or upload identical content digests. Job
+status, event streams and artifact endpoints return not-found across tenant
+boundaries. Use long random tokens, TLS, and secret management.
+This is namespace isolation, not a complete quota/billing system; per-tenant
+capacity limits, cache eviction policy and administrative tenant lifecycle
+remain operational work.
+
+## Attestation key rotation and revocation
+
+Clients can trust a set of Ed25519 public keys during a controlled rotation:
+
+```rust
+let client = RemoteBuildClient::new("https://worker.example", bearer_token)?
+    .with_trusted_attestation_keys([
+        "OLD_TRUSTED_PUBLIC_KEY_HEX",
+        "NEW_TRUSTED_PUBLIC_KEY_HEX",
+    ]);
+```
+
+After all workers have rotated, remove the old key from the configured set to
+revoke trust in signatures made by that key. This provides client-side trust
+rotation; private-key custody through a cloud KMS/HSM, automated key rollover,
+revocation distribution and signed toolchain image provenance still require a
+deployment-specific signer/provider integration.
+
+## Cross-worker DAG placement plan
+
+`RemoteBuildPool::plan_graph(&graph)` validates a graph and returns a deterministic
+`DistributedDagPlan` assigning each node to a currently discoverable worker that
+advertises the node's language toolchain and has capacity. Capacity is accounted
+for within each dependency level, and the next level can reuse released capacity.
+
+**Important:** 0.6.0 adds cross-worker placement planning, not distributed node
+execution. The current worker build protocol still accepts a complete source
+package/graph and executes that graph within one worker. To execute nodes on
+different workers safely, a subsequent protocol must stage only declared inputs,
+transfer and verify dependency artifacts between workers, preserve graph-wide
+build provenance, and sign a coordinator-level multi-worker attestation. Do not
+treat a placement plan as proof that nodes have run.
+
+## 0.6.0 verification scope and remaining work
+
+New tests cover coordinator journal restart/reuse, duplicate idempotency keys,
+resource filtering, DAG placement, and cache isolation between tenant tokens.
+Run:
+
+```sh
+cargo check --all-targets
+cargo test --all-targets
+cargo build --release --bins
+```
+
+Still requiring further implementation/operations:
+
+- Automatic failover/retry from permanently lost workers and graph-level aggregate attestations.
+- HA coordinator consensus/leader election and journal replication.
+- KMS/HSM signing-provider integration, key rotation/revocation and signed toolchain provenance.
+- A production filesystem-specific quota helper and runtime verification on real Kata hosts.
+- Per-tenant cache quotas, eviction and billing.
+- Live multi-worker end-to-end testing with VM-backed workers.
+
+## Distributed DAG execution (0.7.0)
+
+`RemoteBuildPool::execute_graph_distributed` submits each DAG node as an
+independent worker job. Independent nodes in a dependency level run concurrently.
+The coordinator waits for each job, verifies the worker Ed25519 attestation and
+all artifact SHA-256 digests, then materializes declared outputs before submitting
+dependent nodes. A failed node prevents downstream levels from running.
+
+```rust
+let result = pool.execute_graph_distributed(
+    &config,
+    &graph,
+    std::path::Path::new("./distributed-artifacts"),
+).await?;
+if !result.success {
+    eprintln!("Distributed graph failed: {}", result.logs);
+}
+```
+
+For coordinator restart recovery, configure the pool with a durable
+`CoordinatorJournal`. Source packages use normalized paths and deterministic tar
+metadata, allowing identical node submissions to retain their idempotency keys.
+Each worker client must be configured with the public attestation key(s) trusted
+for that worker. The coordinator currently resumes by replaying the graph and
+reusing idempotent worker submissions; automatic failover from a permanently lost
+worker is not yet implemented.
+
