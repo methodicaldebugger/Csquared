@@ -1,4 +1,4 @@
-# Fusion Cloud Builds 0.7.0
+# Fusion Cloud Builds 0.8.0
 
 Fusion Cloud Builds provides deterministic local builds and authenticated remote
 workers. The worker is intended to run on a dedicated, unprivileged host behind
@@ -122,6 +122,53 @@ The graph scheduler is a wave-based DAG executor, not a distributed cluster
 scheduler: one worker process schedules its own nodes. Independent nodes on a
 wave run concurrently on that worker. Cross-worker placement, resource-aware
 scheduling and retry policies remain future work.
+
+
+## v0.8.0 coordinator fault-tolerance primitives
+
+Distributed DAG execution can now be paired with a separate durable node
+execution journal. This keeps node-level state (pending/running/succeeded/failed),
+attempt counts, worker/job identifiers, artifact digests and the most recent
+failure message independently of the existing package-submission journal.
+
+```rust
+use fusion_plugin_cloud_builds::{
+    execution_journal::NodeExecutionJournal,
+    remote::{RemoteBuildClient, RemoteBuildPool},
+};
+
+let node_journal = NodeExecutionJournal::open("./coordinator/node-execution.json").await?;
+
+// Call once when a coordinator process starts, before accepting new work.
+// This marks records left in `running` by the previous process as interrupted.
+node_journal.mark_interrupted().await?;
+
+let pool = RemoteBuildPool::new(vec![
+    RemoteBuildClient::new("https://worker-a.example", token_a)?
+        .with_attestation_public_key(public_key_a),
+    RemoteBuildClient::new("https://worker-b.example", token_b)?
+        .with_attestation_public_key(public_key_b),
+])?.with_execution_journal(node_journal);
+
+let result = pool.execute_graph_distributed(
+    &base_config, &graph, std::path::Path::new("./artifacts")
+).await?;
+```
+
+Node state is persisted as execution progresses. A node is marked `succeeded`
+only after its outputs have been checked and materialized. Status polling retries
+a small, bounded number of transient network failures and probes worker health;
+it deliberately does not blindly resubmit a job after an ambiguous connection
+failure, because that could duplicate remote work.
+
+The node journal is an execution audit/reconciliation primitive, not a
+transactional distributed scheduler. It does **not** yet automatically resume
+successful nodes from persisted artifact bytes, safely fail over an in-flight
+job to another worker, or provide replicated coordinator storage. Keep the
+journal on durable local storage, call `mark_interrupted()` once at coordinator
+startup, and reconcile interrupted remote jobs before manually retrying them.
+The coordinator currently assumes a single active process owns a given journal
+file; do not share one journal file between multiple coordinator instances.
 
 ## Automatic remote build cache
 

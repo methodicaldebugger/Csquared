@@ -13,6 +13,7 @@ pub mod sandbox;
 pub mod attestation;
 pub mod remote;
 pub mod coordinator;
+pub mod execution_journal;
 pub mod dependency;
 
 use serde::{Deserialize, Serialize};

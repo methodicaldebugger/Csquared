@@ -749,6 +749,7 @@ pub struct RemoteBuildPool {
     workers: Vec<RemoteBuildClient>,
     tie_breaker: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     journal: Option<crate::coordinator::CoordinatorJournal>,
+    execution_journal: Option<crate::execution_journal::NodeExecutionJournal>,
 }
 
 pub struct RemoteJobHandle {
@@ -787,11 +788,17 @@ pub struct DistributedDagPlan {
 impl RemoteBuildPool {
     pub fn new(workers: Vec<RemoteBuildClient>) -> Result<Self, String> {
         if workers.is_empty() { return Err("Remote build pool requires at least one worker".into()); }
-        Ok(Self { workers, tie_breaker: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), journal: None })
+        Ok(Self { workers, tie_breaker: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), journal: None, execution_journal: None })
     }
 
     pub fn with_journal(mut self, journal: crate::coordinator::CoordinatorJournal) -> Self {
         self.journal = Some(journal);
+        self
+    }
+
+    /// Attach durable per-node execution tracking on coordinator-local persistent storage.
+    pub fn with_execution_journal(mut self, journal: crate::execution_journal::NodeExecutionJournal) -> Self {
+        self.execution_journal = Some(journal);
         self
     }
 
@@ -950,6 +957,8 @@ impl RemoteBuildPool {
                 let source_snapshot = graph_root.clone();
                 let pool = self.clone();
                 let node_id = node.id.clone();
+                let graph_id = graph.graph_id.clone();
+                let execution_journal = self.execution_journal.clone();
                 tasks.spawn(async move {
                     let result: Result<DistributedNodeResult, String> = async {
                         let staged = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -964,11 +973,33 @@ impl RemoteBuildPool {
                         let handle = pool.submit_package_with_requirements(
                             package_bytes, node_config.sandbox.vm_isolation, requirements
                         ).await.map_err(|e| e.to_string())?;
+                        if let Some(journal) = &execution_journal {
+                            journal.record_started(&graph_id, &node.id, &handle.worker_id, &handle.job_id)
+                                .await.map_err(|e| format!("Could not persist node start: {e}"))?;
+                        }
                         let timeout = std::time::Duration::from_secs(node_config.timeout_seconds.unwrap_or(3600).max(1));
                         let deadline = tokio::time::Instant::now() + timeout;
+                        let mut consecutive_status_errors = 0u32;
                         let status = loop {
-                            let status = handle.status().await.map_err(|e| format!("worker {} job {} status: {e}", handle.worker_id, handle.job_id))?;
-                            if status.complete { break status; }
+                            match handle.status().await {
+                                Ok(status) => {
+                                    consecutive_status_errors = 0;
+                                    if status.complete { break status; }
+                                }
+                                Err(error) => {
+                                    consecutive_status_errors += 1;
+                                    let health = handle.client.health().await;
+                                    if consecutive_status_errors >= 4 {
+                                        let health_note = match health {
+                                            Ok(value) => format!("worker health reports {}", value.status),
+                                            Err(health_error) => format!("worker health probe also failed: {health_error}"),
+                                        };
+                                        return Err(format!("DAG node {} lost reliable status access on worker {} after {} attempts: {}; {}",
+                                            node.id, handle.worker_id, consecutive_status_errors, error, health_note));
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(200 * (1u64 << (consecutive_status_errors - 1)))).await;
+                                }
+                            }
                             if tokio::time::Instant::now() >= deadline {
                                 return Err(format!("DAG node {} timed out on worker {}", node.id, handle.worker_id));
                             }
@@ -1008,11 +1039,20 @@ impl RemoteBuildPool {
                         build_keys.push(format!("{node_id}:{}", result.build.build_key));
                         toolchains.push(format!("{node_id}:{}", result.build.toolchain));
                         cache_hit &= result.build.cache_hit;
-                        if !result.build.success { wave_failed = true; }
+                        if !result.build.success {
+                            wave_failed = true;
+                            if let Some(journal) = &self.execution_journal {
+                                let _ = journal.record_failed(&graph.graph_id, &node_id,
+                                    format!("Remote worker {} reported build failure", result.worker_id)).await;
+                            }
+                        }
                         wave_results.push(result);
                     }
                     Ok((node_id, Err(error))) => {
                         wave_failed = true;
+                        if let Some(journal) = &self.execution_journal {
+                            let _ = journal.record_failed(&graph.graph_id, &node_id, error.clone()).await;
+                        }
                         logs.push_str(&format!("\n===== distributed DAG node {node_id} failed =====\n{error}\n"));
                     }
                     Err(error) => {
@@ -1050,8 +1090,12 @@ impl RemoteBuildPool {
                     graph.resolve_outputs(&result.node.id, &graph_root)
                         .map_err(|e| format!("DAG output validation failed for {}: {e}", result.node.id))?;
                 }
+                let artifact_hashes: Vec<String> = result.artifacts.iter().map(|(artifact, _)| artifact.sha256.clone()).collect();
                 for (artifact, bytes) in result.artifacts {
                     completed_artifacts.push((result.node.id.clone(), artifact, bytes));
+                }
+                if let Some(journal) = &self.execution_journal {
+                    journal.record_succeeded(&graph.graph_id, &result.node.id, artifact_hashes).await?;
                 }
             }
             let _ = level_index; // retained for clear wave-oriented execution semantics
