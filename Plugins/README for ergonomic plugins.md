@@ -1,17 +1,17 @@
-# Fusion Platform Plugins
+# Csquared Platform Plugins
 
 This directory contains optional Foundry plugins for capabilities that extend
-Fusion beyond its basic compiler/runtime workflow.
+Csquared beyond its basic compiler/runtime workflow.
 
 These are deliberately separated from language plugins.
 
 Language plugins answer:
 
-    "How does Fusion interoperate with another programming ecosystem?"
+    "How does Csquared interoperate with another programming ecosystem?"
 
 Platform plugins answer:
 
-    "How does Fusion integrate with a particular execution environment,
+    "How does Csquared integrate with a particular execution environment,
      development workflow, library, concurrency model, UI system, or
      infrastructure?"
 
@@ -19,8 +19,7 @@ Platform plugins answer:
 
 These capabilities should remain optional.
 
-Fusion Basic should remain sufficient for writing and running ordinary Fusion
-programs.
+Csquared Basic should remain sufficient for writing and running ordinary Csquared programs.
 
 Additional functionality can be installed when a project needs it.
 

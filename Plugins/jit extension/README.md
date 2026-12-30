@@ -1,11 +1,11 @@
 # JIT extension
 
-This plugin provides a future integration point for Fusion execution backends.
+This plugin provides a future integration point for Csquared execution backends.
 It covers two major execution strategies:
 
 ## JIT
 
-Just-in-time compilation can compile Fusion code during execution.
+Just-in-time compilation can compile Csquared code during execution.
 
 Potential uses include:
 
@@ -20,7 +20,7 @@ For example, the Java Virtual Machine can detect that a function is called milli
 
 ## AOT
 
-Ahead-of-time compilation produces deployable artifacts before execution. Fusion is AOT by default, this plugin extends that to JIT
+Ahead-of-time compilation produces deployable artifacts before execution. Csquared is AOT by default, this plugin extends that to JIT
 
 Potential uses include:
 
@@ -36,7 +36,7 @@ AOT (Ahead-of-Time) compilation means compiling code into machine code before th
 
 Fast startup and predictable execution, native machine-code performance, the compiler can optimize code before execution.
 Easier deployment, a compiler can produce a native executable where users don't need anything installed.
-Many errors can be detected before execution. This is especially powerful when AOT compilation is combined with a statically typed language, as in fusion, Rust, C++, or Go. 
+Many errors can be detected before execution. This is especially powerful when AOT compilation is combined with a statically typed language, as in Csquared, Rust, C++, or Go. 
 Optimization for a specific target. The compiler can generate code for a particular CPU architecture and operating system.
 
 The trade-offs include:
@@ -48,10 +48,10 @@ The trade-offs include:
 
 A future architecture could look like:
 
-    Fusion source
+    Csquared source
          |
          v
-      Fusion IR
+      Csquared IR
          |
        +---+
        |   |

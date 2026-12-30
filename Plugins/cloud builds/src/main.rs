@@ -1,5 +1,5 @@
 use clap::Parser;
-use fusion_plugin_cloud_builds::{cli::CloudBuildCli, executor::LocalExecutor, CloudBuildConfig};
+use csquared_plugin_cloud_builds::{cli::CloudBuildCli, executor::LocalExecutor, CloudBuildConfig};
 use std::collections::BTreeMap;
 
 #[tokio::main]
@@ -12,7 +12,7 @@ async fn main() {
         optimization_level: cli.optimization,
         timeout_seconds: Some(cli.timeout),
         environment: BTreeMap::new(),
-        sandbox: fusion_plugin_cloud_builds::sandbox::SandboxPolicy {
+        sandbox: csquared_plugin_cloud_builds::sandbox::SandboxPolicy {
             enabled: cli.sandbox_image.is_some(), image: cli.sandbox_image,
             vm_isolation: cli.vm_isolation, disk_quota_mb: cli.disk_quota_mb, ..Default::default()
         },
@@ -22,12 +22,12 @@ async fn main() {
         cache_dir: cli.cache_dir,
         artifact_dir: cli.artifact_dir,
         default_timeout_seconds: cli.timeout,
-        remote_cache: std::env::var("FUSION_REMOTE_CACHE_URL").ok().zip(std::env::var("FUSION_REMOTE_CACHE_TOKEN").ok())
-            .map(|(base_url, token)| fusion_plugin_cloud_builds::cache::RemoteCacheConfig { base_url, token }),
+        remote_cache: std::env::var("CSQUARED_REMOTE_CACHE_URL").ok().zip(std::env::var("CSQUARED_REMOTE_CACHE_TOKEN").ok())
+            .map(|(base_url, token)| csquared_plugin_cloud_builds::cache::RemoteCacheConfig { base_url, token }),
     };
     let result = if let Some(graph_path) = cli.graph {
         match tokio::fs::read(&graph_path).await {
-            Ok(bytes) => match serde_json::from_slice::<fusion_plugin_cloud_builds::build_graph::BuildGraph>(&bytes) {
+            Ok(bytes) => match serde_json::from_slice::<csquared_plugin_cloud_builds::build_graph::BuildGraph>(&bytes) {
                 Ok(graph) => executor.execute_graph(&config, &graph).await,
                 Err(error) => { eprintln!("invalid build graph: {error}"); std::process::exit(2); }
             },

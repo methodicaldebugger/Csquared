@@ -1,11 +1,11 @@
 [package]
-name = "fusion-plugin-cloud-builds"
-version = "0.8.0"
+name = "csquared-plugin-cloud-builds"
+version = "0.9.0"
 edition = "2021"
-description = "Reproducible local and remote-ready build execution for Fusion"
+description = "Reproducible local and remote-ready build execution for csquared"
 
 [lib]
-name = "fusion_plugin_cloud_builds"
+name = "csquared_plugin_cloud_builds"
 path = "src/lib.rs"
 
 [[bin]]

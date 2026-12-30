@@ -1,6 +1,6 @@
 # Python Interoperability Plugin
 
-Python interoperability can give Fusion access to a broad ecosystem for AI,
+Python interoperability can give Csquared access to a broad ecosystem for AI,
 scientific computing, data processing, automation, and existing libraries.
 
 Unlike a native C ABI integration, Python libraries commonly depend on the
@@ -10,7 +10,7 @@ Python runtime, Python object model, and package environment.
 
 Prefer an explicit, managed CPython integration:
 
-    Fusion -> Python bridge -> CPython runtime -> Python package
+    Csquared -> Python bridge -> CPython runtime -> Python package
 
 Foundry should eventually manage the selected Python runtime, virtual
 environment, package dependencies, and reproducible build/run configuration.
@@ -27,9 +27,9 @@ A richer integration may need to account for:
 - CPython runtime initialization and shutdown
 - Python object reference counting
 - The Global Interpreter Lock (GIL), where applicable
-- Python exceptions and Fusion `Result` conversion
+- Python exceptions and Csquared `Result` conversion
 - Virtual environments and package resolution
-- Conversion between Python objects and Fusion types
+- Conversion between Python objects and Csquared types
 - Callbacks and asynchronous execution
 
 These concepts should not be treated as ordinary native ABI values. Runtime
@@ -38,7 +38,7 @@ and object lifetimes must be explicit at the interoperability boundary.
 ## Future direction
 
 A later Python-aware binding generator could read annotations or generated
-metadata to provide more ergonomic, typed Fusion APIs. Process-based or
+metadata to provide more ergonomic, typed Csquared APIs. Process-based or
 other runtime bridges may also be useful for isolation and dependency conflicts.
 
 ## Status

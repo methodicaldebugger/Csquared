@@ -311,6 +311,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "csquared-plugin-cloud-builds"
+version = "0.9.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "libloading",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
 name = "curve25519-dalek"
 version = "4.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -478,30 +502,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "fusion-plugin-cloud-builds"
-version = "0.8.0"
-dependencies = [
- "async-stream",
- "axum",
- "bytes",
- "clap",
- "ed25519-dalek",
- "hex",
- "libloading",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tar",
- "tempfile",
- "tokio",
- "toml",
- "uuid",
- "walkdir",
 ]
 
 [[package]]

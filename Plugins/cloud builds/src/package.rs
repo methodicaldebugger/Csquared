@@ -30,7 +30,7 @@ fn pack_project_internal(config: &CloudBuildConfig, graph: Option<&crate::build_
             let entry = entry?;
             let relative = entry.path().strip_prefix(&config.source_path)?;
             if relative.as_os_str().is_empty() { continue; }
-            if relative.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".fusion-cache"))) { continue; }
+            if relative.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".csquared-cache"))) { continue; }
             if entry.file_type().is_symlink() { return Err(format!("Symlink not permitted in source package: {}", entry.path().display()).into()); }
             if entry.file_type().is_dir() || entry.file_type().is_file() { entries.push((entry.path().to_path_buf(), relative.to_path_buf(), entry.file_type().is_dir())); }
         }

@@ -1,20 +1,20 @@
-# Fusion Language Interoperability
+# Csquared Language Interoperability
 
-This directory contains optional Foundry plugins for integrating Fusion with
+This directory contains optional Foundry plugins for integrating Csquared with
 existing programming-language ecosystems.
 
 The goal is not to rewrite existing software.
 
-A mature Fusion ecosystem should allow developers to keep substantial existing
-codebases—including very large Java, C++, C#, C, Rust, and other systems—and
-write new software in Fusion while consuming those existing systems.
+A mature Csquared ecosystem should allow developers to keep substantial existing
+codebases—including very large C#, C, Kotlin, python, swift and other systems—and
+write new software in Csquared while consuming those existing systems.
 
 For example:
 
 - Existing C libraries remain C.
 - Existing C# applications remain C#/.NET.
-- New application code can be written in Fusion.
-- Fusion can consume selected capabilities from those ecosystems through
+- New application code can be written in Csquared.
+- Csquared can consume selected capabilities from those ecosystems through
   explicit interoperability boundaries.
 
 The objective is a unified development experience, not a claim that every
@@ -22,29 +22,29 @@ language or library can magically interoperate without adapters.
 
 ## Transferable knowledge
 
-One of the larger goals of Fusion interoperability is to make knowledge
+One of the larger goals of Csquared interoperability is to make knowledge
 transferable across ecosystems.
 
 A tutorial explaining how to use a particular database, protocol, algorithm,
 API, or library should remain useful even when the application is written in
-Fusion rather than the language used by the original tutorial.
+Csquared rather than the language used by the original tutorial.
 
 Likewise, existing libraries should remain useful instead of requiring
-developers to rewrite them in Fusion.
+developers to rewrite them in Csquared.
 
 ## Plugin model
 
 Language integrations are optional Foundry plugins.
 
-They should not be bundled into Fusion Basic.
+They should not be bundled into Csquared Basic.
 
-A Fusion installation should contain the Fusion compiler/runtime, Foundry,
+A Csquared installation should contain the Csquared compiler/runtime, Foundry,
 the interop model, and plugin management infrastructure. Individual language
 integrations can be installed when a project needs them.
 
 For example:
 
-    fusion plugin install c
+    Csquared plugin install c
 
 or a project could eventually declare a dependency such as:
 
@@ -87,12 +87,12 @@ The plugin should choose the appropriate mechanism for its ecosystem.
 
 Foreign source code remains in its native ecosystem.
 
-Fusion should not require developers to put C, C++, Rust, Java, C#, or other
-foreign syntax directly inside `.fusion` files.
+Csquared should not require developers to put C, Kotlin, Swift, python, C#, or other
+foreign syntax directly inside `.cqd` files.
 
 Instead:
 
-    Fusion source
+    Csquared source
         |
         +--> generated bindings
         |
@@ -114,7 +114,7 @@ C# should be the second major target because .NET provides access to a huge
 managed ecosystem and represents an important class of runtime-based
 interoperability.
 
-After those, Fusion can expand into:
+After those, Csquared can expand into:
 
 - C#
 - python
@@ -162,7 +162,7 @@ to replace mature compilers and package managers.
 
 The intended relationship is roughly:
 
-    Fusion
+    Csquared
        |
        v
     Foundry
@@ -181,7 +181,7 @@ The intended relationship is roughly:
           Foreign Artifact
                  |
                  v
-             Fusion Program
+             Csquared Program
 
 The exact graph depends on the ecosystem.
 
@@ -189,7 +189,7 @@ The exact graph depends on the ecosystem.
 
 These folders are currently architectural scaffolds.
 
-The presence of a plugin directory does not mean Fusion already supports that
+The presence of a plugin directory does not mean Csquared already supports that
 language.
 
 A language should only be advertised as supported once its implementation,

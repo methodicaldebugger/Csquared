@@ -75,13 +75,13 @@ impl WorkerState {
             cache_dir: cache_dir.into(), workspace_dir: workspace_dir.into(), max_upload_bytes: 256 * 1024 * 1024,
             semaphore: Arc::new(tokio::sync::Semaphore::new(2)), persistence_dir: None, job_retention_seconds: 7 * 24 * 60 * 60,
             require_vm_isolation: true,
-            worker_id: std::env::var("FUSION_WORKER_ID").unwrap_or_else(|_| format!("worker-{}", Uuid::new_v4())),
+            worker_id: std::env::var("CSQUARED_WORKER_ID").unwrap_or_else(|_| format!("worker-{}", Uuid::new_v4())),
             capacity: 2,
-            cpu_slots: std::env::var("FUSION_WORKER_CPU_SLOTS").ok().and_then(|v| v.parse().ok())
+            cpu_slots: std::env::var("CSQUARED_WORKER_CPU_SLOTS").ok().and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1)),
-            memory_mb: std::env::var("FUSION_WORKER_MEMORY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
-            toolchains: std::env::var("FUSION_WORKER_TOOLCHAINS").unwrap_or_default().split(',').filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_ascii_lowercase()).collect(),
-            labels: std::env::var("FUSION_WORKER_LABELS").unwrap_or_default().split(',').filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_string()).collect(),
+            memory_mb: std::env::var("CSQUARED_WORKER_MEMORY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            toolchains: std::env::var("CSQUARED_WORKER_TOOLCHAINS").unwrap_or_default().split(',').filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_ascii_lowercase()).collect(),
+            labels: std::env::var("CSQUARED_WORKER_LABELS").unwrap_or_default().split(',').filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_string()).collect(),
             idempotency: Arc::new(tokio::sync::Mutex::new(HashMap::new())), tenant_tokens: Arc::new(HashMap::new()) }
     }
     pub fn with_upload_limit(mut self, bytes: usize) -> Self { self.max_upload_bytes = bytes; self }

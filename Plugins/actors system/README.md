@@ -1,6 +1,6 @@
 # Actors System
 
-This plugin explores an actor-based concurrency model for Fusion.
+This plugin explores an actor-based concurrency model for Csquared.
 
 Actors can provide:
 
@@ -13,13 +13,13 @@ Actors can provide:
 
 ## Relationship with async/await
 
-Fusion already intends to support async/await.
+Csquared already intends to support async/await.
 
 The actor system should complement async/await rather than replace it.
 
 A possible model is:
 
-    Fusion async tasks
+    Csquared async tasks
            |
            v
        Actor runtime

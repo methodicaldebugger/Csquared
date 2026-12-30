@@ -26,7 +26,7 @@ For example:
     C-compatible wrapper
        |
        v
-     Fusion
+     Csquared
 
 A richer direct Swift binding generator can be developed later.
 
@@ -34,7 +34,7 @@ A richer direct Swift binding generator can be developed later.
 
 Apple platform integration is a separate major concern.
 
-Fusion will eventually need to understand things such as:
+Csquared will eventually need to understand things such as:
 
 - SDK discovery
 - Xcode toolchains

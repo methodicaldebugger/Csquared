@@ -10,7 +10,7 @@ pub fn source_tree_hash(root: &Path) -> Result<String, Box<dyn std::error::Error
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
         let entry = entry?;
         let rel = entry.path().strip_prefix(root)?;
-        if rel.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".fusion-cache"))) {
+        if rel.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".csquared-cache"))) {
             continue;
         }
         if entry.file_type().is_symlink() {

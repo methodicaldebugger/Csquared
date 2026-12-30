@@ -5,7 +5,7 @@ simple native ABI problem.
 
 A possible architecture is:
 
-    Fusion
+    Csquared
        |
        v
     .NET runtime
@@ -15,7 +15,7 @@ A possible architecture is:
 
 Another possible architecture is:
 
-    Fusion
+    Csquared
        |
        v
     Generated C# adapter
@@ -44,7 +44,7 @@ The integration eventually needs to understand:
 
 Embedding or interoperating with the CLR is a major engineering project.
 
-Fusion should therefore avoid pretending that C# interoperability is simply
+Csquared should therefore avoid pretending that C# interoperability is simply
 another native library.
 
 The runtime boundary must explicitly define:
@@ -63,7 +63,7 @@ The runtime boundary must explicitly define:
 
 A future Foundry workflow could eventually support something conceptually like:
 
-    fusion add nuget:Some.Package
+    Csquared add nuget:Some.Package
 
 Foundry could then resolve the package and its dependencies and construct the
 appropriate .NET integration graph.

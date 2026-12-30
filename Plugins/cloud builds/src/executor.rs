@@ -198,7 +198,7 @@ impl LocalExecutor {
         effective_environment.insert("LANG".into(), "C".into());
         let source_hash = cache::source_tree_hash(&config.source_path)?;
         let key_material = format!(
-            "fusion-cloud-build-v3\n{}\n{}\n{}\n{}\n{}",
+            "csquared-cloud-build-v3\n{}\n{}\n{}\n{}\n{}",
             source_hash, config.target_architecture, config.language_plugin.to_ascii_lowercase(),
             config.optimization_level, version
         ) + &serde_json::to_string(&effective_environment).unwrap_or_default()
@@ -432,10 +432,10 @@ fn host_build_environment() -> std::collections::BTreeMap<String, String> {
 }
 
 fn artifact_filename(language: &str) -> &'static str {
-    if language.eq_ignore_ascii_case("rust") { "fusion_build_artifact.bin" }
-    else if cfg!(target_os = "windows") { "fusion_build.dll" }
-    else if cfg!(target_os = "macos") { "libfusion_build.dylib" }
-    else { "libfusion_build.so" }
+    if language.eq_ignore_ascii_case("rust") { "CSQUARED_build_artifact.bin" }
+    else if cfg!(target_os = "windows") { "CSQUARED_build.dll" }
+    else if cfg!(target_os = "macos") { "libCSQUARED_build.dylib" }
+    else { "libCSQUARED_build.so" }
 }
 
 fn find_swift_package_artifacts(workspace: &Path) -> Vec<(String, PathBuf)> {
@@ -624,7 +624,7 @@ fn stage_graph_inputs(source: &Path, inputs: &[String], destination: &Path) -> s
                 let entry = entry.map_err(std::io::Error::other)?;
                 if entry.file_type().is_symlink() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlink graph inputs are not permitted")); }
                 let rel = entry.path().strip_prefix(source).map_err(std::io::Error::other)?;
-                if rel.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".fusion-cache"))) { continue; }
+                if rel.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".csquared-cache"))) { continue; }
                 let target = destination.join(rel);
                 if entry.file_type().is_dir() { fs::create_dir_all(&target)?; }
                 else if entry.file_type().is_file() {
@@ -644,7 +644,7 @@ fn copy_project(source: &Path, destination: &Path) -> std::io::Result<()> {
     for entry in walkdir::WalkDir::new(source).follow_links(false) {
         let entry = entry.map_err(std::io::Error::other)?;
         let relative = entry.path().strip_prefix(source).map_err(std::io::Error::other)?;
-        if relative.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".fusion-cache"))) { continue; }
+        if relative.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "target" | ".csquared-cache"))) { continue; }
         if entry.file_type().is_symlink() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlinks are not allowed in build inputs"));
         }

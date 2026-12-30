@@ -1,12 +1,12 @@
 # REPL + Jupyter
 
-This plugin provides interactive Fusion execution.
+This plugin provides interactive Csquared execution.
 
 It has two related but distinct goals.
 
 ## REPL
 
-The Fusion REPL should support:
+The Csquared REPL should support:
 
 - incremental parsing
 - incremental type checking
@@ -19,11 +19,11 @@ The Fusion REPL should support:
 
 For example:
 
-    fusion repl
+    Csquared repl
 
 ## Jupyter
 
-A Jupyter kernel would allow Fusion programs to run inside notebooks.
+A Jupyter kernel would allow Csquared programs to run inside notebooks.
 
 The kernel would need to implement:
 
@@ -36,21 +36,21 @@ The kernel would need to implement:
 - interruption
 - kernel lifecycle
 
-The Jupyter protocol should remain separate from the Fusion evaluator.
+The Jupyter protocol should remain separate from the Csquared evaluator.
 
 Architecture:
 
     Jupyter
        |
        v
-    Fusion kernel adapter
+    Csquared kernel adapter
        |
        v
-    Fusion evaluator
+    Csquared evaluator
 
 ## Initial milestone
 
-Implement a simple line-oriented Fusion REPL first.
+Implement a simple line-oriented Csquared REPL first.
 
 Then build the Jupyter adapter around the same evaluation interface.
 

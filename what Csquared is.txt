@@ -141,11 +141,12 @@ Csquared has a easy to learn python-inspired syntax. Csquared has static typing 
 
 Similarly to rust, it has Algebraic Data Types, enums, match(It matches the structure, not just values, Exhaustiveness checking, It works with nested data, You can add conditions, Destructuring structs, Matching references safely, The compiler can optimize it, It replaces many language features), Pattern matching, loop iterators(like rust with zero cost abstractions), Option and Result is foundational: Option instead of null "Option<int>" This eliminates a huge class of null-pointer bugs. Result for errors "Result<T, E>" Instead of throwing exceptions everywhere, structs, impl + Traits (instead of interfaces). 
 
-We have many operations for growable arrays(many operations), standard library hash maps(many operations), iterators(operations)
-Csquared has rich error messages like rust and type conversion, generics, properties, modules, file I/O + defer, async/await.
+We have many operations for growable arrays and standard library hash maps, iterators(like in rust)
+Csquared has rich error messages and type conversion, generics, properties, modules, file I/O + defer, async/await.
 
 Csquared -> Csquared IR -> LLVM -> Machine code. LLVM is an existing compiler infrastructure used by many languages. Building my own optimizer and code generator from scratch would multiply the amount of work.
-make the IR a very deliberate boundary. foreign ecosystem becomes much easier to reason about if Csquared has a stable internal representation.
+
+Make the IR a very deliberate boundary. foreign ecosystem becomes much easier to reason about if Csquared has a stable internal representation.
 The foreign language doesn't necessarily need to become Csquared IR. It only needs to produce something that Csquared's linker/toolchain can consume.
 
 Csquared has: no classes, no inheritance, no user-visible raw pointers, no header files or preprocessor directives (you import files, modules or packages), no borrow checker, no lifetime annotations, no ownership in Csquared code (GC). The boundary level has explicit ownership annotations (borrowed / owned / out-param).
@@ -213,7 +214,7 @@ Csquared programming language: 1. Enums and exhaustive match: Model alternatives
 Keep these responsibilities separate:
 - Foundry determines which plugins a project requires.
 - The Registry stores and distributes plugin packages.
-- Evergreen handles commercial entitlements.
+- I handle commercial entitlements.
 - The Orchestrator provisions and executes toolchains.
 - Cloud infrastructure executes hosted builds.
 

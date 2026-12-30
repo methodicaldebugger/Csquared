@@ -1,4 +1,4 @@
-//! Fusion Cloud Builds: deterministic input hashing, a local executor, and
+//! CSquared Cloud Builds: deterministic input hashing, a local executor, and
 //! remote-ready result/diagnostic types. The local executor is deliberately
 //! separate from transport so the same build request can later run on workers.
 

@@ -26,10 +26,10 @@ The plugin may eventually coordinate:
 
 A possible model is:
 
-    Fusion UI code
+    Csquared UI code
           |
           v
-    Fusion UI abstraction
+    Csquared UI abstraction
           |
           v
       UI adapter

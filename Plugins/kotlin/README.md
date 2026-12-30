@@ -27,7 +27,7 @@ starting point.
 
 Kotlin/JVM is primarily a JVM integration:
 
-    Fusion
+    Csquared
        |
        v
     JVM bridge

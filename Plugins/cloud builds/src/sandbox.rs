@@ -15,7 +15,7 @@ pub struct SandboxPolicy {
     #[serde(default = "default_network")] pub network: String,
     /// Require a VM-backed OCI runtime such as Kata Containers.
     #[serde(default)] pub vm_isolation: bool,
-    /// Optional host filesystem quota in MiB. Requires FUSION_DISK_QUOTA_HELPER.
+    /// Optional host filesystem quota in MiB. Requires CSQUARED_DISK_QUOTA_HELPER.
     #[serde(default)] pub disk_quota_mb: Option<u32>,
 }
 fn default_memory() -> u32 { 2048 }
@@ -48,7 +48,7 @@ pub fn wrap_in_container(program: &str, args: &[String], workspace: &Path, polic
         if metadata.uid() == 0 { return Err("Do not run sandbox workers as root; use a dedicated unprivileged service account".into()); }
     }
     let runtime = container_runtime();
-    let container_name = format!("fusion-build-{}", workspace.file_name().and_then(|v| v.to_str()).unwrap_or("workspace"));
+    let container_name = format!("csquared-build-{}", workspace.file_name().and_then(|v| v.to_str()).unwrap_or("workspace"));
     let mut docker_args = vec!["run".into(), "--rm".into(), format!("--name={container_name}"), "--pull=never".into(), "--network=none".into(), "--read-only".into(),
         "--cap-drop=ALL".into(), "--security-opt=no-new-privileges".into(),
         format!("--memory={}m", policy.memory_mb), format!("--cpus={}", policy.cpus),
@@ -56,7 +56,7 @@ pub fn wrap_in_container(program: &str, args: &[String], workspace: &Path, polic
         "--mount".into(), format!("type=bind,src={},dst=/workspace,rw", workspace.display()),
         "--workdir=/workspace".into()];
     if policy.vm_isolation {
-        let kata_runtime = std::env::var("FUSION_KATA_RUNTIME").unwrap_or_else(|_| "kata".into());
+        let kata_runtime = std::env::var("CSQUARED_KATA_RUNTIME").unwrap_or_else(|_| "kata".into());
         docker_args.push(format!("--runtime={kata_runtime}"));
     }
     #[cfg(unix)] {
@@ -76,7 +76,7 @@ pub fn wrap_in_container(program: &str, args: &[String], workspace: &Path, polic
 }
 
 pub fn container_runtime() -> String {
-    std::env::var("FUSION_CONTAINER_RUNTIME").unwrap_or_else(|_| if cfg!(windows) { "docker".into() } else { "podman".into() })
+    std::env::var("CSQUARED_CONTAINER_RUNTIME").unwrap_or_else(|_| if cfg!(windows) { "docker".into() } else { "podman".into() })
 }
 
 /// Verify that the configured OCI runtime advertises the requested VM runtime.
@@ -85,7 +85,7 @@ pub fn container_runtime() -> String {
 pub async fn verify_vm_runtime(policy: &SandboxPolicy) -> Result<(), String> {
     if !policy.vm_isolation { return Ok(()); }
     let runtime = container_runtime();
-    let requested = std::env::var("FUSION_KATA_RUNTIME").unwrap_or_else(|_| "kata".into());
+    let requested = std::env::var("CSQUARED_KATA_RUNTIME").unwrap_or_else(|_| "kata".into());
     let output = tokio::process::Command::new(&runtime)
         .args(["info", "--format", "{{json .Runtimes}}"])
         .output().await
@@ -107,7 +107,7 @@ pub async fn verify_vm_runtime(policy: &SandboxPolicy) -> Result<(), String> {
 pub async fn apply_disk_quota(workspace: &Path, policy: &SandboxPolicy) -> Result<(), String> {
     let Some(limit) = policy.disk_quota_mb else { return Ok(()); };
     if limit < 64 { return Err("Disk quota must be at least 64 MiB".into()); }
-    let helper = std::env::var("FUSION_DISK_QUOTA_HELPER").map_err(|_| "disk_quota_mb requires FUSION_DISK_QUOTA_HELPER pointing to a host quota helper")?;
+    let helper = std::env::var("CSQUARED_DISK_QUOTA_HELPER").map_err(|_| "disk_quota_mb requires CSQUARED_DISK_QUOTA_HELPER pointing to a host quota helper")?;
     let workspace_text = workspace.to_string_lossy().to_string();
     let limit_text = limit.to_string();
     let status = tokio::process::Command::new(&helper).args(["apply", "--path", workspace_text.as_str(), "--size-mb", limit_text.as_str()])
@@ -118,7 +118,7 @@ pub async fn apply_disk_quota(workspace: &Path, policy: &SandboxPolicy) -> Resul
 
 pub async fn release_disk_quota(workspace: &Path, policy: &SandboxPolicy) {
     if policy.disk_quota_mb.is_none() { return; }
-    if let Ok(helper) = std::env::var("FUSION_DISK_QUOTA_HELPER") {
+    if let Ok(helper) = std::env::var("CSQUARED_DISK_QUOTA_HELPER") {
         let workspace_text = workspace.to_string_lossy().to_string();
         let _ = tokio::process::Command::new(helper).args(["remove", "--path", workspace_text.as_str()]).status().await;
     }
@@ -153,13 +153,13 @@ mod tests {
         let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
         permissions.set_mode(0o700);
         std::fs::set_permissions(&helper, permissions).unwrap();
-        let previous_helper = std::env::var_os("FUSION_DISK_QUOTA_HELPER");
-        std::env::set_var("FUSION_DISK_QUOTA_HELPER", &helper);
+        let previous_helper = std::env::var_os("CSQUARED_DISK_QUOTA_HELPER");
+        std::env::set_var("CSQUARED_DISK_QUOTA_HELPER", &helper);
         let policy = SandboxPolicy { disk_quota_mb: Some(128), ..Default::default() };
         apply_disk_quota(temp.path(), &policy).await.unwrap();
         release_disk_quota(temp.path(), &policy).await;
-        if let Some(value) = previous_helper { std::env::set_var("FUSION_DISK_QUOTA_HELPER", value); }
-        else { std::env::remove_var("FUSION_DISK_QUOTA_HELPER"); }
+        if let Some(value) = previous_helper { std::env::set_var("CSQUARED_DISK_QUOTA_HELPER", value); }
+        else { std::env::remove_var("CSQUARED_DISK_QUOTA_HELPER"); }
         let calls = std::fs::read_to_string(log).unwrap();
         assert!(calls.contains("apply --path"));
         assert!(calls.contains("--size-mb 128"));
@@ -178,18 +178,18 @@ echo '{"kata":{}}'
         let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
         permissions.set_mode(0o700);
         std::fs::set_permissions(&runtime, permissions).unwrap();
-        let old_runtime = std::env::var_os("FUSION_CONTAINER_RUNTIME");
-        let old_kata = std::env::var_os("FUSION_KATA_RUNTIME");
-        std::env::set_var("FUSION_CONTAINER_RUNTIME", &runtime);
-        std::env::set_var("FUSION_KATA_RUNTIME", "kata");
+        let old_runtime = std::env::var_os("CSQUARED_CONTAINER_RUNTIME");
+        let old_kata = std::env::var_os("CSQUARED_KATA_RUNTIME");
+        std::env::set_var("CSQUARED_CONTAINER_RUNTIME", &runtime);
+        std::env::set_var("CSQUARED_KATA_RUNTIME", "kata");
         let policy = SandboxPolicy { enabled: true, vm_isolation: true, ..Default::default() };
         assert!(verify_vm_runtime(&policy).await.is_ok());
-        std::env::set_var("FUSION_KATA_RUNTIME", "missing-runtime");
+        std::env::set_var("CSQUARED_KATA_RUNTIME", "missing-runtime");
         assert!(verify_vm_runtime(&policy).await.is_err());
-        if let Some(value) = old_runtime { std::env::set_var("FUSION_CONTAINER_RUNTIME", value); }
-        else { std::env::remove_var("FUSION_CONTAINER_RUNTIME"); }
-        if let Some(value) = old_kata { std::env::set_var("FUSION_KATA_RUNTIME", value); }
-        else { std::env::remove_var("FUSION_KATA_RUNTIME"); }
+        if let Some(value) = old_runtime { std::env::set_var("CSQUARED_CONTAINER_RUNTIME", value); }
+        else { std::env::remove_var("CSQUARED_CONTAINER_RUNTIME"); }
+        if let Some(value) = old_kata { std::env::set_var("CSQUARED_KATA_RUNTIME", value); }
+        else { std::env::remove_var("CSQUARED_KATA_RUNTIME"); }
     }
 
 }

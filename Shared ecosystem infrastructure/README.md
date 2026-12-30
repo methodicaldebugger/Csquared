@@ -7,11 +7,11 @@ Below are the former readme.md's for the relevant folders.
 
 ------------------------------------------------------------------------------------------
 
-# Fusion Toolchain discovery and foreign-build orchestration.
+# Csquared Toolchain discovery and foreign-build orchestration.
 
 The orchestrator owns external compilers, linkers, SDKs and runtimes. It
-consumes the neutral `fusion-interop-model` rather than putting foreign
-toolchain details into the Fusion parser or Foundry dependency resolver.
+consumes the neutral `Csquared-interop-model` rather than putting foreign
+toolchain details into the Csquared parser or Foundry dependency resolver.
 Coordinates plugin availability with builds, tests, analysis and other development tools.
 
 Toolchain Orchestrator
@@ -38,9 +38,9 @@ Ensures tools, plugins, targets and language versions are compatible before exec
 
 -----------------------------------------------------------------------------------------
 
-# Fusion Static Analyser
+# Csquared Static Analyser
 
-A small, dependency-free Rust crate scaffold for static analysis in Fusion.
+A small, dependency-free Rust crate scaffold for static analysis in Csquared.
 
 ## Layout
 
@@ -51,17 +51,17 @@ A small, dependency-free Rust crate scaffold for static analysis in Fusion.
 - `rules/` — individual rules.
 
 The initial rules are deliberately conservative examples. They operate on a small
-`SourceFile` abstraction rather than assuming Fusion's parser/AST API. Once Fusion's
+`SourceFile` abstraction rather than assuming Csquared's parser/AST API. Once Csquared's
 AST is exposed as a library, rules can be upgraded to consume typed AST nodes and
 symbol/type information.
 
 ## Use
 
 ```rust
-use fusion_static_analyser::{Analyzer, SourceFile};
+use Csquared_static_analyser::{Analyzer, SourceFile};
 
 let analyzer = Analyzer::default();
-let source = SourceFile::new("main.fus", "fn main() {\n    let unused = 1;\n}\n");
+let source = SourceFile::new("main.csq", "fn main() {\n    let unused = 1;\n}\n");
 let diagnostics = analyzer.analyze(&source);
 
 for diagnostic in diagnostics {
@@ -73,10 +73,10 @@ the static analyser should identify opportunities and provide evidence, while a 
 
 Suggested architecture:
 
-Fusion Source Code
+Csquared Source Code
 Application and dependencies
 
-Fusion Performance Analyser
+Csquared Performance Analyser
 Detects bottlenecks, resource usage and optimization opportunities
 
 Interoperability Advisor
@@ -92,11 +92,11 @@ Evaluates whether moving a specific module to another language could help, consi
 Creates the human-readable message, including evidence, estimated benefits, trade-offs and suggested next steps.
 
 
-Example of the message Fusion could generate:
+Example of the message Csquared could generate:
 
 Performance opportunity detected
 Your image_processing() function accounts for 38% of the application's measured execution time and performs frequent memory allocations.
-Suggested option: Consider implementing this module in Rust through Fusion's interoperability system.
+Suggested option: Consider implementing this module in Rust through Csquared's interoperability system.
 Potential benefit: Lower allocation overhead and improved execution speed, subject to benchmarking.
 Memory impact: May reduce temporary allocations, depending on the implementation.
 Compatibility: Requires checking the module's data types and interoperability boundary.
@@ -104,11 +104,11 @@ Trade-off: Additional maintenance and cross-language integration complexity.
 Recommendation only. Benchmarking and developer approval are required before migration.
 
 
-The important part is that Fusion should not automatically assume another language will be faster. A language change can introduce FFI overhead, data conversion costs, memory ownership complications or additional maintenance. The analyser should distinguish between a potential performance gain and one demonstrated by benchmarks.
+The important part is that Csquared should not automatically assume another language will be faster. A language change can introduce FFI overhead, data conversion costs, memory ownership complications or additional maintenance. The analyser should distinguish between a potential performance gain and one demonstrated by benchmarks.
 
 Where the five interoperability levels fit
 
-I would make the Interoperability Advisor aware of Fusion's five levels, so it can recommend the least disruptive level that meets the requirement:
+I would make the Interoperability Advisor aware of Csquared's five levels, so it can recommend the least disruptive level that meets the requirement:
 Low interoperability: Call an external component through a simple interface.
 Higher interoperability: Share richer types, data and control flow.
 Deep interoperability: Integrate more tightly with another language's runtime or memory model.
@@ -117,15 +117,15 @@ The exact descriptions should follow your planned five-level specification, but 
 
 ------------------------------------------------------------------------------------------
 
-# Fusion interoperability model.
+# Csquared interoperability model.
 
-This crate defines the language/toolchain-neutral vocabulary for crossing the Fusion/foreign boundary. It deliberately contains no compiler process management. Foundry resolves *what* a project needs; 
+This crate defines the language/toolchain-neutral vocabulary for crossing the Csquared/foreign boundary. It deliberately contains no compiler process management. Foundry resolves *what* a project needs; 
 
 the toolchain orchestrator decides *how/with which tools* to build it.
 
 here are 5 layers of interoperability:
-1. Native ABI: the foreign code is compiled into a static or shared library and linked into the Fusion binary. Layer 1 has two forms: dynamic load for the interpreter and static link for AOT. The foreign code is called directly from Fusion code, and vice versa, using the platform's native ABI. Excellent interoperability. Very little overhead. Used for the C and Swift languages.
+1. Native ABI: the foreign code is compiled into a static or shared library and linked into the Csquared binary. Layer 1 has two forms: dynamic load for the interpreter and static link for AOT. The foreign code is called directly from Csquared code, and vice versa, using the platform's native ABI. Excellent interoperability. Very little overhead. Used for the C and Swift languages.
 2. Managed runtime: means a GC’d VM such as the JVM or CLR, loaded in-process, with handle tables and thread attach. Is very powerful, but requires runtime integration. Used for the Kotlin and C# languages.
 3. Embedded runtime: means an interpreter such as CPython or Lua embedded in-process, with reference-count bridging and the GIL. It has more overhead, but is potentially extremely useful.
-4. Process: the foreign code is compiled into a separate executable that is launched by the Fusion process. The foreign code is called from Fusion code via inter-process communication (IPC), and vice versa. The foreign library runs independently. Used for the python language.
-5. WebAssembly: the foreign code is compiled into a WebAssembly module that is loaded into the Fusion process, and called via the WebAssembly runtime. a very portable integration mechanism.
+4. Process: the foreign code is compiled into a separate executable that is launched by the Csquared process. The foreign code is called from Csquared code via inter-process communication (IPC), and vice versa. The foreign library runs independently. Used for the python language.
+5. WebAssembly: the foreign code is compiled into a WebAssembly module that is loaded into the Csquared process, and called via the WebAssembly runtime. a very portable integration mechanism.

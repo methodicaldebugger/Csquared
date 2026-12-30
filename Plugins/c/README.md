@@ -1,25 +1,25 @@
 # C Interoperability Plugin
 
-C is Fusion's first serious interoperability target.
+C is Csquared's first serious interoperability target.
 
 C is especially important because it provides a relatively stable native
 interoperability boundary and is the foundation of a large amount of existing
 systems software.
 
 The goal is for installing C support to feel similar to installing a normal
-Fusion dependency.
+Csquared dependency.
 
 For example:
 
-    fusion plugin install c
+    csquared plugin install c
 
-A Fusion project should eventually be able to declare a C dependency and have
+A Csquared project should eventually be able to declare a C dependency and have
 Foundry handle the required compiler, linker inputs, headers, libraries, and
 generated bindings.
 
 ## ABI support
 
-Fusion needs to understand the important parts of a C ABI, including:
+Csquared needs to understand the important parts of a C ABI, including:
 
 - calling conventions
 - symbol names
@@ -40,7 +40,7 @@ Fusion needs to understand the important parts of a C ABI, including:
 ## Binding generation
 
 A future C binding generator should be able to consume C headers or an
-explicit interoperability description and generate Fusion declarations.
+explicit interoperability description and generate Csquared declarations.
 
 For example:
 
@@ -73,7 +73,7 @@ It needs to understand:
 
 The memory boundary is one of the most important parts of C interoperability.
 
-Fusion's memory management model must not be confused with the memory model of
+Csquared's memory management model must not be confused with the memory model of
 a foreign C library.
 
 For example, a C API might require:
@@ -81,10 +81,10 @@ For example, a C API might require:
     foo_create()
     foo_destroy()
 
-Fusion should preserve that ownership contract instead of assuming that its
+Csquared should preserve that ownership contract instead of assuming that its
 garbage collector owns the C object.
 
-Likewise, Fusion should not automatically free memory allocated by a foreign
+Likewise, Csquared should not automatically free memory allocated by a foreign
 allocator unless the API explicitly permits it.
 
 ## Static and shared libraries

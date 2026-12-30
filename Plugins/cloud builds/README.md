@@ -1,6 +1,14 @@
-# Fusion Cloud Builds 0.8.0
+# CSquared Cloud Builds 0.9.0
 
-Fusion Cloud Builds provides deterministic local builds and authenticated remote
+## v0.9.0 naming migration
+
+The project has been renamed to CSquared throughout the package,
+library crate, environment-variable namespace, cache exclusions, artifact names,
+and documentation. Update Rust imports to `csquared_plugin_cloud_builds` and
+rename the previous environment-variable names to their `CSQUARED_*` equivalents.
+This release does not read the old environment-variable names.
+
+CSquared Cloud Builds provides deterministic local builds and authenticated remote
 workers. The worker is intended to run on a dedicated, unprivileged host behind
 TLS. Remote builds are untrusted workloads: enable the VM-backed sandbox policy
 and host disk quotas before accepting jobs from other users.
@@ -9,13 +17,13 @@ and host disk quotas before accepting jobs from other users.
 
 Workers now expose `GET /v1/health` for liveness and authenticated `GET /v1/worker`
 for scheduler metadata (`worker_id`, active jobs, capacity and VM-isolation policy).
-Set `FUSION_WORKER_ID` to a stable identifier and `FUSION_WORKER_MAX_CONCURRENT`
+Set `CSQUARED_WORKER_ID` to a stable identifier and `CSQUARED_WORKER_MAX_CONCURRENT`
 to advertise the worker's configured build capacity.
 
 A client can build a least-loaded worker pool:
 
 ```rust
-use fusion_plugin_cloud_builds::remote::{RemoteBuildClient, RemoteBuildPool};
+use csquared_plugin_cloud_builds::remote::{RemoteBuildClient, RemoteBuildPool};
 
 let pool = RemoteBuildPool::new(vec![
     RemoteBuildClient::new("https://worker-a.example", token_a)?
@@ -49,9 +57,9 @@ protocol behavior. Unix test hosts also exercise the quota-helper and mocked VM
 runtime integrations. GitHub Actions checks and tests on Windows, Linux and macOS.
 
 A real remote build test is included but ignored by default because it requires a
-live Kata-backed worker. Configure `FUSION_E2E_WORKER_URL`, `FUSION_E2E_TOKEN`,
-`FUSION_E2E_PUBLIC_KEY`, `FUSION_E2E_SANDBOX_IMAGE` (digest-pinned), and optionally
-`FUSION_E2E_TARGET`, then run:
+live Kata-backed worker. Configure `CSQUARED_E2E_WORKER_URL`, `CSQUARED_E2E_TOKEN`,
+`CSQUARED_E2E_PUBLIC_KEY`, `CSQUARED_E2E_SANDBOX_IMAGE` (digest-pinned), and optionally
+`CSQUARED_E2E_TARGET`, then run:
 
 ```sh
 cargo test --test remote_worker_e2e -- --ignored --nocapture
@@ -82,7 +90,7 @@ let result = executor.execute_graph(&base_config, &graph).await?;
 Or provide a JSON graph to the CLI:
 
 ```sh
-cloud-build --graph fusion-build-graph.json --language c \
+cloud-build --graph csquared-build-graph.json --language c \
   --target x86_64-unknown-linux-gnu ./project
 ```
 
@@ -132,7 +140,7 @@ attempt counts, worker/job identifiers, artifact digests and the most recent
 failure message independently of the existing package-submission journal.
 
 ```rust
-use fusion_plugin_cloud_builds::{
+use csquared_plugin_cloud_builds::{
     execution_journal::NodeExecutionJournal,
     remote::{RemoteBuildClient, RemoteBuildPool},
 };
@@ -176,8 +184,8 @@ file; do not share one journal file between multiple coordinator instances.
 worker cache API. Configure both environment variables:
 
 ```sh
-export FUSION_REMOTE_CACHE_URL='https://cache.example'
-export FUSION_REMOTE_CACHE_TOKEN='YOUR_CACHE_BEARER_TOKEN'
+export CSQUARED_REMOTE_CACHE_URL='https://cache.example'
+export CSQUARED_REMOTE_CACHE_TOKEN='YOUR_CACHE_BEARER_TOKEN'
 ```
 
 The executor first checks its local cache, then asks the remote cache for the
@@ -236,8 +244,8 @@ retained.
 Worker environment variables:
 
 ```sh
-export FUSION_WORKER_JOBS='worker-jobs'
-export FUSION_WORKER_JOB_RETENTION_SECONDS='604800' # 7 days
+export CSQUARED_WORKER_JOBS='worker-jobs'
+export CSQUARED_WORKER_JOB_RETENTION_SECONDS='604800' # 7 days
 ```
 
 A background collector runs periodically. It removes expired completed job
@@ -259,7 +267,7 @@ manager/environment variable:
 
 ```sh
 openssl rand -hex 32
-export FUSION_WORKER_SIGNING_KEY='64_HEX_CHARACTERS'
+export CSQUARED_WORKER_SIGNING_KEY='64_HEX_CHARACTERS'
 ```
 
 The worker prints the corresponding public key at startup. Provision that
@@ -276,7 +284,7 @@ if let Some(attestation) = status.attestation.as_ref() {
 let artifact_paths = client.download_attested_artifacts(&job_id, std::path::Path::new("./artifacts")).await?;
 ```
 
-`FUSION_WORKER_ATTESTATION_KEY` is accepted as a transitional environment
+`CSQUARED_WORKER_ATTESTATION_KEY` is accepted as a transitional environment
 variable name, but its value is now an Ed25519 private seed, not the former HMAC
 shared secret. Rotate old HMAC secrets and provision public keys out of band.
 The worker must never disclose its private seed.
@@ -303,17 +311,17 @@ sandbox: SandboxPolicy {
 Configure the host with:
 
 ```sh
-export FUSION_KATA_RUNTIME='kata'
-export FUSION_DISK_QUOTA_HELPER='/usr/local/sbin/fusion-project-quota'
-export FUSION_WORKER_REQUIRE_VM='true' # default true; set false only for trusted test workers
+export CSQUARED_KATA_RUNTIME='kata'
+export CSQUARED_DISK_QUOTA_HELPER='/usr/local/sbin/csquared-project-quota'
+export CSQUARED_WORKER_REQUIRE_VM='true' # default true; set false only for trusted test workers
 ```
 
-`FUSION_DISK_QUOTA_HELPER` is a host integration point because disk quotas are
+`CSQUARED_DISK_QUOTA_HELPER` is a host integration point because disk quotas are
 filesystem-specific. The helper must implement:
 
 ```text
-fusion-project-quota apply --path WORKSPACE --size-mb N
-fusion-project-quota remove --path WORKSPACE
+csquared-project-quota apply --path WORKSPACE --size-mb N
+csquared-project-quota remove --path WORKSPACE
 ```
 
 The worker fails closed if VM isolation or a requested quota is unavailable.
@@ -328,22 +336,22 @@ root filesystem, or the host quota helper for you.
 ## Worker setup
 
 ```sh
-export FUSION_WORKER_TOKEN='REPLACE_WITH_RANDOM_BEARER_SECRET'
-export FUSION_WORKER_SIGNING_KEY='64_HEX_ED25519_PRIVATE_SEED'
-export FUSION_WORKER_BIND='127.0.0.1:8787'
-export FUSION_WORKER_ID='worker-eu-west-01'
-export FUSION_WORKER_MAX_CONCURRENT='4'
-export FUSION_WORKER_CACHE='worker-cache'
-export FUSION_WORKER_ARTIFACTS='worker-artifacts'
-export FUSION_WORKER_WORKSPACES='worker-workspaces'
-export FUSION_WORKER_JOBS='worker-jobs'
+export CSQUARED_WORKER_TOKEN='REPLACE_WITH_RANDOM_BEARER_SECRET'
+export CSQUARED_WORKER_SIGNING_KEY='64_HEX_ED25519_PRIVATE_SEED'
+export CSQUARED_WORKER_BIND='127.0.0.1:8787'
+export CSQUARED_WORKER_ID='worker-eu-west-01'
+export CSQUARED_WORKER_MAX_CONCURRENT='4'
+export CSQUARED_WORKER_CACHE='worker-cache'
+export CSQUARED_WORKER_ARTIFACTS='worker-artifacts'
+export CSQUARED_WORKER_WORKSPACES='worker-workspaces'
+export CSQUARED_WORKER_JOBS='worker-jobs'
 cargo run --bin cloud-build-worker
 ```
 
 Place a TLS reverse proxy in front of the worker for remote access. The worker
 binary does not terminate TLS itself. Source packages are limited to 256 MiB by
 default. The worker requires a digest-pinned image and a configured VM runtime
-and disk quota helper unless `FUSION_WORKER_REQUIRE_VM=false` is explicitly set
+and disk quota helper unless `CSQUARED_WORKER_REQUIRE_VM=false` is explicitly set
 for a trusted development worker.
 
 ## Still outstanding / operational requirements
@@ -377,7 +385,7 @@ Review and commit `Cargo.lock` for reproducible plugin releases.
 `RemoteBuildPool` can be attached to a durable coordinator journal:
 
 ```rust
-use fusion_plugin_cloud_builds::{
+use csquared_plugin_cloud_builds::{
     coordinator::CoordinatorJournal,
     remote::{RemoteBuildClient, RemoteBuildPool},
 };
@@ -393,7 +401,7 @@ let handle = pool.submit(&config).await?;
 
 The coordinator reserves a SHA-256 idempotency key and worker identity before
 submitting. Worker submissions carry `Idempotency-Key`; the worker persists the
-key-to-job mapping when `FUSION_WORKER_JOBS` is configured. A repeated submission
+key-to-job mapping when `CSQUARED_WORKER_JOBS` is configured. A repeated submission
 of identical package bytes is routed to the original worker and returns the
 original job rather than intentionally starting a duplicate. This protects
 against client retries and coordinator restarts, provided the journal directory
@@ -409,10 +417,10 @@ Workers advertise capacity and capabilities through authenticated `GET /v1/worke
 Configure:
 
 ```sh
-export FUSION_WORKER_CPU_SLOTS=8
-export FUSION_WORKER_MEMORY_MB=32768
-export FUSION_WORKER_TOOLCHAINS='c,cpp,rust,swift'
-export FUSION_WORKER_LABELS='linux,x86_64,eu-west'
+export CSQUARED_WORKER_CPU_SLOTS=8
+export CSQUARED_WORKER_MEMORY_MB=32768
+export CSQUARED_WORKER_TOOLCHAINS='c,cpp,rust,swift'
+export CSQUARED_WORKER_LABELS='linux,x86_64,eu-west'
 ```
 
 `RemoteBuildPool::submit_with_requirements` accepts `ResourceRequirements` for
@@ -423,12 +431,12 @@ but cannot satisfy explicit capability requirements they do not report.
 ## Multi-tenant remote cache isolation
 
 The remote cache API now namespaces blobs and indexes by the authenticated
-tenant credential. Additional tenant tokens must be at least 32 characters long. The primary `FUSION_WORKER_TOKEN` is the `default` tenant.
+tenant credential. Additional tenant tokens must be at least 32 characters long. The primary `CSQUARED_WORKER_TOKEN` is the `default` tenant.
 Additional tenant credentials can be supplied as a JSON object mapping stable
 tenant names to bearer tokens:
 
 ```sh
-export FUSION_WORKER_TENANT_TOKENS_JSON='{"team-a":"LONG_RANDOM_TOKEN_A","team-b":"LONG_RANDOM_TOKEN_B"}'
+export CSQUARED_WORKER_TENANT_TOKENS_JSON='{"team-a":"LONG_RANDOM_TOKEN_A","team-b":"LONG_RANDOM_TOKEN_B"}'
 ```
 
 Each tenant gets a separate cache namespace and job ownership boundary even when
@@ -520,3 +528,14 @@ for that worker. The coordinator currently resumes by replaying the graph and
 reusing idempotent worker submissions; automatic failover from a permanently lost
 worker is not yet implemented.
 
+
+
+## Recovery behavior and limitations
+
+The durable node journal records attempts, worker/job identifiers, artifact digests,
+and failures. On coordinator restart, nodes left in `running` are marked interrupted
+so they are not falsely reported as successful. Re-running the graph can create a
+new attempt. This release does not yet automatically restore successful DAG-node
+outputs from durable artifact storage or transparently fail over an in-flight job
+to another worker. A worker that becomes unreachable may still be executing; the
+coordinator therefore does not blindly duplicate that workload on another worker.

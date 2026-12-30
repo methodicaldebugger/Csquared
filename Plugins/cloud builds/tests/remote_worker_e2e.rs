@@ -1,24 +1,24 @@
 //! Opt-in end-to-end test against a real VM-isolated remote worker.
 //!
 //! Required environment variables:
-//! FUSION_E2E_WORKER_URL, FUSION_E2E_TOKEN, FUSION_E2E_PUBLIC_KEY,
-//! FUSION_E2E_SANDBOX_IMAGE (digest-pinned), FUSION_E2E_TARGET.
+//! CSQUARED_E2E_WORKER_URL, CSQUARED_E2E_TOKEN, CSQUARED_E2E_PUBLIC_KEY,
+//! CSQUARED_E2E_SANDBOX_IMAGE (digest-pinned), CSQUARED_E2E_TARGET.
 //! Run with: cargo test --test remote_worker_e2e -- --ignored --nocapture
-use fusion_plugin_cloud_builds::{remote::{RemoteBuildClient, RemoteBuildPool}, sandbox::SandboxPolicy, CloudBuildConfig};
+use csquared_plugin_cloud_builds::{remote::{RemoteBuildClient, RemoteBuildPool}, sandbox::SandboxPolicy, CloudBuildConfig};
 use std::{collections::BTreeMap, time::Duration};
 
 #[tokio::test]
 #[ignore = "requires a live Kata/VM-isolated worker with a pinned C toolchain image"]
 async fn submits_build_verifies_attestation_and_downloads_artifact() {
-    let url = std::env::var("FUSION_E2E_WORKER_URL").expect("FUSION_E2E_WORKER_URL");
-    let token = std::env::var("FUSION_E2E_TOKEN").expect("FUSION_E2E_TOKEN");
-    let public_key = std::env::var("FUSION_E2E_PUBLIC_KEY").expect("FUSION_E2E_PUBLIC_KEY");
-    let image = std::env::var("FUSION_E2E_SANDBOX_IMAGE").expect("FUSION_E2E_SANDBOX_IMAGE");
-    let target = std::env::var("FUSION_E2E_TARGET").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".into());
-    assert!(fusion_plugin_cloud_builds::sandbox::is_digest_pinned(&image));
+    let url = std::env::var("CSQUARED_E2E_WORKER_URL").expect("CSQUARED_E2E_WORKER_URL");
+    let token = std::env::var("CSQUARED_E2E_TOKEN").expect("CSQUARED_E2E_TOKEN");
+    let public_key = std::env::var("CSQUARED_E2E_PUBLIC_KEY").expect("CSQUARED_E2E_PUBLIC_KEY");
+    let image = std::env::var("CSQUARED_E2E_SANDBOX_IMAGE").expect("CSQUARED_E2E_SANDBOX_IMAGE");
+    let target = std::env::var("CSQUARED_E2E_TARGET").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".into());
+    assert!(csquared_plugin_cloud_builds::sandbox::is_digest_pinned(&image));
 
     let source = tempfile::tempdir().unwrap();
-    std::fs::write(source.path().join("probe.c"), "int fusion_probe(void) { return 42; }\n").unwrap();
+    std::fs::write(source.path().join("probe.c"), "int CSQUARED_probe(void) { return 42; }\n").unwrap();
     let config = CloudBuildConfig {
         target_architecture: target,
         language_plugin: "c".into(),

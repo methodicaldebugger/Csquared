@@ -2,7 +2,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "cloud-build", about = "Build Fusion foreign-language projects locally with reproducible caching")]
+#[command(name = "cloud-build", about = "Build csquared foreign-language projects locally with reproducible caching")]
 pub struct CloudBuildCli {
     #[arg(short, long, default_value = "x86_64-unknown-linux-gnu")]
     pub target: String,
@@ -10,9 +10,9 @@ pub struct CloudBuildCli {
     pub language: String,
     #[arg(long, default_value = "2")]
     pub optimization: u8,
-    #[arg(long, default_value = ".fusion-cache")]
+    #[arg(long, default_value = ".csquared-cache")]
     pub cache_dir: PathBuf,
-    #[arg(long, default_value = "fusion-artifacts")]
+    #[arg(long, default_value = "csquared-artifacts")]
     pub artifact_dir: PathBuf,
     #[arg(long, default_value = "900")]
     pub timeout: u64,
@@ -22,7 +22,7 @@ pub struct CloudBuildCli {
     /// Require a VM-backed OCI runtime (Kata Containers).
     #[arg(long, requires = "sandbox_image")]
     pub vm_isolation: bool,
-    /// Host workspace disk quota in MiB; requires FUSION_DISK_QUOTA_HELPER.
+    /// Host workspace disk quota in MiB; requires CSQUARED_DISK_QUOTA_HELPER.
     #[arg(long)]
     pub disk_quota_mb: Option<u32>,
     /// JSON BuildGraph to schedule instead of a single build.
