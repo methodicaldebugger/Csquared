@@ -768,13 +768,71 @@ impl Interpreter {
 
     fn exit_scope(&mut self) {
         let deferred = self.environment.take_deferred();
+        let mut first_failure: Option<Box<dyn std::any::Any + Send>> = None;
 
-        // LIFO defer semantics.
+        // LIFO defer semantics. A deferred action that fails does not stop the remaining ones:
+        // every action is attempted, and the first failure is re-raised once the scope is closed.
         for expression in deferred.into_iter().rev() {
-            self.evaluate(&expression);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.evaluate(&expression);
+            }));
+            if let Err(payload) = outcome {
+                if first_failure.is_none() {
+                    first_failure = Some(payload);
+                }
+            }
         }
 
         self.environment.pop_scope();
+
+        if let Some(payload) = first_failure {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Runs `body`. If it panics, the deferred actions of every scope the panic is unwinding
+    /// through are executed (innermost scope first, each scope last-in-first-out) before the
+    /// panic continues, and the interpreter's scope, call and loop bookkeeping is restored. A
+    /// deferred action that fails while the program is already unwinding is fatal: the remaining
+    /// actions still run, then the process aborts.
+    fn with_unwind_cleanup<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let scope_depth = self.environment.depth();
+        let call_depth = self.call_depth;
+        let call_stack_len = self.call_stack.len();
+        let loop_depth = self.loop_depth;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(self)));
+        match outcome {
+            Ok(value) => value,
+            Err(payload) => {
+                self.run_deferred_during_unwind(scope_depth);
+                self.call_depth = call_depth;
+                self.call_stack.truncate(call_stack_len);
+                self.loop_depth = loop_depth;
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
+    fn run_deferred_during_unwind(&mut self, scope_depth: usize) {
+        let mut failed_while_unwinding = false;
+        while self.environment.depth() > scope_depth {
+            let deferred = self.environment.take_deferred();
+            for expression in deferred.into_iter().rev() {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.evaluate(&expression);
+                }));
+                if outcome.is_err() {
+                    failed_while_unwinding = true;
+                }
+            }
+            self.environment.pop_scope();
+        }
+        if failed_while_unwinding {
+            eprintln!(
+                "fatal: a deferred action panicked while the program was already unwinding from a panic"
+            );
+            std::process::abort();
+        }
     }
 
     fn execute_scoped_block(&mut self, statements: &[Statement]) -> Flow {
@@ -1406,6 +1464,16 @@ impl Interpreter {
     }
 
     fn invoke_function(&mut self, name: &str, function: &Function, values: Vec<Value>) -> Value {
+        // A panic inside the call runs the deferred actions of the scopes it unwinds through.
+        self.with_unwind_cleanup(|this| this.invoke_function_inner(name, function, values))
+    }
+
+    fn invoke_function_inner(
+        &mut self,
+        name: &str,
+        function: &Function,
+        values: Vec<Value>,
+    ) -> Value {
         if values.len() != function.parameters.len() {
             panic!(
                 "Function '{}' expects {} arguments, got {}",
@@ -1510,7 +1578,7 @@ impl Interpreter {
     pub fn execute(&mut self, program: &Program) {
         self.attach_program(std::sync::Arc::new(program.clone()));
         self.register_declarations(program);
-        self.run_top_level(program);
+        self.with_unwind_cleanup(|this| this.run_top_level(program));
     }
 
     /// Remembers the program so builtins such as `task_spawn` can start new interpreters.

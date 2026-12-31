@@ -45,6 +45,11 @@ impl Environment {
         }
     }
 
+    /// The number of active scopes.
+    pub fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+
     pub fn pop_scope(&mut self) {
         self.scopes.pop();
     }
