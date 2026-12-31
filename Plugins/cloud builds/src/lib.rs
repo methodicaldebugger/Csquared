@@ -14,6 +14,7 @@ pub mod attestation;
 pub mod remote;
 pub mod coordinator;
 pub mod execution_journal;
+pub mod artifact_store;
 pub mod dependency;
 
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,28 @@
-# CSquared Cloud Builds 0.9.0
+# CSquared Cloud Builds 1.0.0
+
+## v1.0.0 durable artifact storage
+
+Successful local builds and verified cache hits now publish their outputs into an
+immutable content-addressed store at `<artifact_dir>/cas/sha256/<prefix>/<digest>`.
+The store verifies SHA-256 before and after publication, makes repeated writes
+idempotent, rejects symlink artifact sources, and supports verified restoration
+by digest through the `artifact_store::ArtifactStore` API. A corrupted object is
+reported as invalid and is never silently accepted or overwritten.
+
+Example:
+
+```rust
+let store = csquared_plugin_cloud_builds::artifact_store::ArtifactStore::open("artifacts/cas")?;
+let stored = store.store_file(std::path::Path::new("build/output.bin"))?;
+assert!(store.verify(&stored.sha256)?);
+store.restore(&stored.sha256, std::path::Path::new("restored/output.bin"))?;
+```
+
+This is durable content-addressed artifact storage, not yet automatic DAG
+checkpoint resume, remote worker failover, or multi-coordinator consensus. The
+execution journal still records attempts and interrupted nodes; callers must
+reconcile ambiguous remote jobs before retrying them.
+
 
 ## v0.9.0 naming migration
 

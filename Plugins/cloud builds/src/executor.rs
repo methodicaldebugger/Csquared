@@ -225,6 +225,9 @@ impl LocalExecutor {
                     if !cached.is_file() || cache::hash_file(&cached)? != item.sha256 { valid = false; break; }
                     let destination = self.artifact_dir.join(format!("{}-{}-{}", &build_key[..16], artifact_instance, item.file_name));
                     fs::copy(&cached, &destination)?;
+                    let durable = crate::artifact_store::ArtifactStore::open(self.artifact_dir.join("cas"))?;
+                    let stored = durable.store_file(&cached)?;
+                    if stored.sha256 != item.sha256 { return Err("Cached artifact disagrees with durable artifact store digest".into()); }
                     artifacts.push(BuildArtifact { name: item.name.clone(), path: destination, sha256: item.sha256.clone() });
                 }
                 if valid && !artifacts.is_empty() {
@@ -366,6 +369,9 @@ impl LocalExecutor {
             let file_name = format!("{safe_name}.{extension}");
             let cached_path = artifacts_cache.join(&file_name);
             fs::copy(source, &cached_path)?;
+            let durable = crate::artifact_store::ArtifactStore::open(self.artifact_dir.join("cas"))?;
+            let stored = durable.store_file(source)?;
+            if stored.sha256 != sha256 { return Err("Artifact changed while publishing to durable artifact store".into()); }
             let destination = self.artifact_dir.join(format!("{}-{}-{}", &build_key[..16], artifact_instance, file_name));
             fs::copy(source, &destination)?;
             artifact_infos.push(BuildArtifact { name: name.clone(), path: destination, sha256: sha256.clone() });
