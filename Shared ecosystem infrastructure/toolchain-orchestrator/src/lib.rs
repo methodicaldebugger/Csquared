@@ -1,11 +1,19 @@
+
 use fusion_interop_model::{
     ArtifactKind, ForeignLanguage, ForeignSource, IntegrationKind, InteropSpec,
 };
+
+use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fmt;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+// -----------------------------------------------------------------------------
+// Tool discovery
+// -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
@@ -13,6 +21,7 @@ pub enum Tool {
     CppCompiler,
     RustCompiler,
     Linker,
+    Archiver,
     WasmCompiler,
 }
 
@@ -23,6 +32,7 @@ impl Tool {
             Self::CppCompiler => &["clang++", "c++", "g++"],
             Self::RustCompiler => &["rustc"],
             Self::Linker => &["clang", "cc", "ld"],
+            Self::Archiver => &["llvm-ar", "ar"],
             Self::WasmCompiler => &["clang"],
         }
     }
@@ -35,6 +45,7 @@ pub struct Toolchain {
     pub cpp_compiler: Option<PathBuf>,
     pub rustc: Option<PathBuf>,
     pub linker: Option<PathBuf>,
+    pub archiver: Option<PathBuf>,
     pub wasm_compiler: Option<PathBuf>,
 }
 
@@ -51,11 +62,15 @@ impl Toolchain {
             cpp_compiler: find_tool(Tool::CppCompiler),
             rustc: find_tool(Tool::RustCompiler),
             linker: find_tool(Tool::Linker),
+            archiver: find_tool(Tool::Archiver),
             wasm_compiler: find_tool(Tool::WasmCompiler),
         }
     }
 
-    pub fn compiler_for(&self, language: ForeignLanguage) -> Option<&Path> {
+    pub fn compiler_for(
+        &self,
+        language: ForeignLanguage,
+    ) -> Option<&Path> {
         match language {
             ForeignLanguage::C => self.c_compiler.as_deref(),
             ForeignLanguage::Cpp => self.cpp_compiler.as_deref(),
@@ -70,14 +85,20 @@ impl Toolchain {
             Tool::CppCompiler => self.cpp_compiler.as_deref(),
             Tool::RustCompiler => self.rustc.as_deref(),
             Tool::Linker => self.linker.as_deref(),
+            Tool::Archiver => self.archiver.as_deref(),
             Tool::WasmCompiler => self.wasm_compiler.as_deref(),
         };
+
         value.ok_or_else(|| OrchestratorError::ToolUnavailable {
             tool,
             target: self.target.clone(),
         })
     }
 }
+
+// -----------------------------------------------------------------------------
+// Build request and results
+// -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildRequest {
@@ -91,30 +112,115 @@ pub struct BuildArtifact {
     pub kind: ArtifactKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildOutput {
+    pub artifacts: Vec<BuildArtifact>,
+}
+
+impl BuildOutput {
+    pub fn new(artifacts: Vec<BuildArtifact>) -> Self {
+        Self { artifacts }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Errors
+// -----------------------------------------------------------------------------
+
 #[derive(Debug)]
 pub enum OrchestratorError {
     InvalidSpec(String),
-    ToolUnavailable { tool: Tool, target: String },
+
+    ToolUnavailable {
+        tool: Tool,
+        target: String,
+    },
+
     UnsupportedLanguage(ForeignLanguage),
+
     UnsupportedIntegration(IntegrationKind),
+
+    UnsupportedArtifact(ArtifactKind),
+
     Io(String),
-    CommandFailed { program: PathBuf, status: String },
+
+    CommandFailed {
+        program: PathBuf,
+        status: String,
+        stdout: String,
+        stderr: String,
+    },
 }
 
 impl fmt::Display for OrchestratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSpec(e) => write!(f, "invalid interop specification: {e}"),
-            Self::ToolUnavailable { tool, target } => write!(f, "required tool {:?} is unavailable for target {target}", tool),
-            Self::UnsupportedLanguage(lang) => write!(f, "no foreign build backend for {}", lang.name()),
-            Self::UnsupportedIntegration(kind) => write!(f, "integration backend for {kind} is not implemented"),
-            Self::Io(e) => write!(f, "toolchain I/O error: {e}"),
-            Self::CommandFailed { program, status } => write!(f, "{} failed: {status}", program.display()),
+            Self::InvalidSpec(message) => {
+                write!(f, "invalid interop specification: {message}")
+            }
+
+            Self::ToolUnavailable { tool, target } => {
+                write!(
+                    f,
+                    "required tool {:?} is unavailable for target {target}",
+                    tool
+                )
+            }
+
+            Self::UnsupportedLanguage(language) => {
+                write!(
+                    f,
+                    "no foreign build backend for {}",
+                    language.name()
+                )
+            }
+
+            Self::UnsupportedIntegration(kind) => {
+                write!(
+                    f,
+                    "integration backend for {kind} is not implemented"
+                )
+            }
+
+            Self::UnsupportedArtifact(kind) => {
+                write!(
+                    f,
+                    "artifact type {:?} is not supported by this backend",
+                    kind
+                )
+            }
+
+            Self::Io(message) => {
+                write!(f, "toolchain I/O error: {message}")
+            }
+
+            Self::CommandFailed {
+                program,
+                status,
+                stderr,
+                ..
+            } => {
+                write!(
+                    f,
+                    "{} failed: {}{}",
+                    program.display(),
+                    status,
+                    if stderr.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", stderr.trim())
+                    }
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for OrchestratorError {}
+
+// -----------------------------------------------------------------------------
+// Orchestrator
+// -----------------------------------------------------------------------------
 
 pub struct Orchestrator {
     pub toolchain: Toolchain,
@@ -125,46 +231,140 @@ impl Orchestrator {
         Self { toolchain }
     }
 
-    /// Validate the integration and execute its foreign build.
+    /// Validate and build a foreign integration.
     ///
-    /// Native ABI C/C++ and Rust source are supported in this bootstrap
-    /// implementation. Other integration kinds have an explicit error rather
-    /// than silently pretending that a foreign boundary was built.
-    pub fn build(&self, request: &BuildRequest) -> Result<Vec<BuildArtifact>, OrchestratorError> {
+    /// The current native backend handles C and C++ compilation and linking.
+    /// Other integration mechanisms return an explicit unsupported error.
+    pub fn build(
+        &self,
+        request: &BuildRequest,
+    ) -> Result<Vec<BuildArtifact>, OrchestratorError> {
         request
             .spec
             .validate()
-            .map_err(|e| OrchestratorError::InvalidSpec(e.to_string()))?;
+            .map_err(|error| {
+                OrchestratorError::InvalidSpec(error.to_string())
+            })?;
 
         match request.spec.kind {
-            IntegrationKind::NativeAbi => self.build_native(request),
-            IntegrationKind::Process => self.build_process(request),
-            kind => Err(OrchestratorError::UnsupportedIntegration(kind)),
-        }
-    }
+            IntegrationKind::NativeAbi => {
+                self.build_native(request)
+            }
 
-    fn build_native(&self, request: &BuildRequest) -> Result<Vec<BuildArtifact>, OrchestratorError> {
-        fs::create_dir_all(&request.output_dir)
-            .map_err(|e| OrchestratorError::Io(e.to_string()))?;
+            IntegrationKind::Process => {
+                // A process integration needs a real executable build
+                // backend. Returning its source path as an executable
+                // would falsely report a successful build.
+                Err(OrchestratorError::UnsupportedIntegration(
+                    IntegrationKind::Process,
+                ))
+            }
 
-        let mut artifacts = Vec::new();
-        for source in &request.spec.sources {
-            let object = object_path(&request.output_dir, &source.path);
-            match source.language {
-                ForeignLanguage::C | ForeignLanguage::Cpp => {
-                    self.compile_c_like(source, &object, &request.spec)?;
-                    artifacts.push(BuildArtifact { path: object, kind: ArtifactKind::Object });
-                }
-                ForeignLanguage::Rust => {
-                    return Err(OrchestratorError::UnsupportedLanguage(source.language));
-                }
-                language => return Err(OrchestratorError::UnsupportedLanguage(language)),
+            kind => {
+                Err(OrchestratorError::UnsupportedIntegration(kind))
             }
         }
-        Ok(artifacts)
     }
 
-    fn compile_c_like(
+    // -------------------------------------------------------------------------
+    // Native compilation
+    // -------------------------------------------------------------------------
+
+    fn build_native(
+        &self,
+        request: &BuildRequest,
+    ) -> Result<Vec<BuildArtifact>, OrchestratorError> {
+        fs::create_dir_all(&request.output_dir)
+            .map_err(|error| {
+                OrchestratorError::Io(error.to_string())
+            })?;
+
+        let mut objects = Vec::new();
+
+        for source in &request.spec.sources {
+            let object = object_path(
+                &request.output_dir,
+                &source.path,
+            );
+
+            self.compile_source(
+                source,
+                &object,
+                &request.spec,
+            )?;
+
+            objects.push(BuildArtifact {
+                path: object,
+                kind: ArtifactKind::Object,
+            });
+        }
+
+        let requested = if request.spec.artifacts.is_empty() {
+            vec![ArtifactKind::Object]
+        } else {
+            request.spec.artifacts.clone()
+        };
+
+        let mut output = Vec::new();
+
+        for artifact_kind in requested {
+            match artifact_kind {
+                ArtifactKind::Object => {
+                    output.extend(objects.clone());
+                }
+
+                ArtifactKind::StaticLibrary => {
+                    let path = self.build_static_library(
+                        request,
+                        &objects,
+                    )?;
+
+                    output.push(BuildArtifact {
+                        path,
+                        kind: ArtifactKind::StaticLibrary,
+                    });
+                }
+
+                ArtifactKind::SharedLibrary => {
+                    let path = self.link_native(
+                        request,
+                        &objects,
+                        ArtifactKind::SharedLibrary,
+                    )?;
+
+                    output.push(BuildArtifact {
+                        path,
+                        kind: ArtifactKind::SharedLibrary,
+                    });
+                }
+
+                ArtifactKind::Executable => {
+                    let path = self.link_native(
+                        request,
+                        &objects,
+                        ArtifactKind::Executable,
+                    )?;
+
+                    output.push(BuildArtifact {
+                        path,
+                        kind: ArtifactKind::Executable,
+                    });
+                }
+
+                unsupported => {
+                    return Err(
+                        OrchestratorError::UnsupportedArtifact(
+                            unsupported,
+                        ),
+                    );
+                }
+            }
+        }
+
+        Ok(output)
+    }
+
+    fn compile_source(
         &self,
         source: &ForeignSource,
         output: &Path,
@@ -173,122 +373,403 @@ impl Orchestrator {
         let tool = match source.language {
             ForeignLanguage::C => Tool::CCompiler,
             ForeignLanguage::Cpp => Tool::CppCompiler,
-            _ => return Err(OrchestratorError::UnsupportedLanguage(source.language)),
-        };
-        let compiler = self.toolchain.require(tool)?;
-        let mut command = Command::new(compiler);
-        command.arg("-c").arg(&source.path).arg("-o").arg(output);
 
-        let req = &spec.requirements;
-        if let Some(target) = &req.target {
-            command.arg("--target").arg(target);
-        }
-        if let Some(sysroot) = &req.sysroot {
-            command.arg("--sysroot").arg(sysroot);
-        }
-        for dir in &req.include_dirs {
-            command.arg("-I").arg(dir);
-        }
-        for define in &req.defines {
-            command.arg("-D").arg(define);
-        }
-        command.args(&req.extra_args);
+            // Rust is discovered by Toolchain, but this implementation
+            // does not yet provide its crate/build-script handling.
+            language => {
+                return Err(
+                    OrchestratorError::UnsupportedLanguage(language)
+                );
+            }
+        };
+
+        let compiler = self.toolchain.require(tool)?;
+
+        let mut command = Command::new(compiler);
+
+        command
+            .arg("-c")
+            .arg(&source.path)
+            .arg("-o")
+            .arg(output);
+
+        self.apply_common_arguments(
+            &mut command,
+            &spec.requirements,
+        );
+
         run(command)
     }
 
-    fn build_process(&self, request: &BuildRequest) -> Result<Vec<BuildArtifact>, OrchestratorError> {
-        if request.spec.sources.len() != 1 {
-            return Err(OrchestratorError::InvalidSpec(
-                "a process integration must contain exactly one executable source".into(),
-            ));
+    // -------------------------------------------------------------------------
+    // Static library
+    // -------------------------------------------------------------------------
+
+    fn build_static_library(
+        &self,
+        request: &BuildRequest,
+        objects: &[BuildArtifact],
+    ) -> Result<PathBuf, OrchestratorError> {
+        let archiver = self.toolchain.require(Tool::Archiver)?;
+
+        let output = static_library_path(
+            &request.output_dir,
+            &request.spec.name,
+        );
+
+        let mut command = Command::new(archiver);
+
+        command.arg("rcs").arg(&output);
+
+        for object in objects {
+            command.arg(&object.path);
         }
-        Ok(vec![BuildArtifact {
-            path: request.spec.sources[0].path.clone(),
-            kind: ArtifactKind::Executable,
-        }])
+
+        run(command)?;
+
+        Ok(output)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared library and executable linking
+    // -------------------------------------------------------------------------
+
+    fn link_native(
+        &self,
+        request: &BuildRequest,
+        objects: &[BuildArtifact],
+        kind: ArtifactKind,
+    ) -> Result<PathBuf, OrchestratorError> {
+        let uses_cpp = request
+            .spec
+            .sources
+            .iter()
+            .any(|source| source.language == ForeignLanguage::Cpp);
+
+        let linker = if uses_cpp {
+            self.toolchain.require(Tool::CppCompiler)?
+        } else {
+            self.toolchain.require(Tool::CCompiler)?
+        };
+
+        let output = match kind {
+            ArtifactKind::SharedLibrary => {
+                shared_library_path(
+                    &request.output_dir,
+                    &request.spec.name,
+                )
+            }
+
+            ArtifactKind::Executable => {
+                executable_path(
+                    &request.output_dir,
+                    &request.spec.name,
+                )
+            }
+
+            other => {
+                return Err(
+                    OrchestratorError::UnsupportedArtifact(other)
+                );
+            }
+        };
+
+        let mut command = Command::new(linker);
+
+        if kind == ArtifactKind::SharedLibrary {
+            command.arg("-shared");
+        }
+
+        for object in objects {
+            command.arg(&object.path);
+        }
+
+        for dir in &request.spec.requirements.library_dirs {
+            command.arg("-L").arg(dir);
+        }
+
+        for library in &request.spec.requirements.libraries {
+            command.arg(format!("-l{library}"));
+        }
+
+        self.apply_common_arguments(
+            &mut command,
+            &request.spec.requirements,
+        );
+
+        command.arg("-o").arg(&output);
+
+        run(command)?;
+
+        Ok(output)
+    }
+
+    fn apply_common_arguments(
+        &self,
+        command: &mut Command,
+        requirements: &fusion_interop_model::InteropRequirements,
+    ) {
+        if let Some(target) = &requirements.target {
+            command.arg("--target").arg(target);
+        }
+
+        if let Some(sysroot) = &requirements.sysroot {
+            command.arg("--sysroot").arg(sysroot);
+        }
+
+        for directory in &requirements.include_dirs {
+            command.arg("-I").arg(directory);
+        }
+
+        for define in &requirements.defines {
+            command.arg("-D").arg(define);
+        }
+
+        command.args(&requirements.extra_args);
     }
 }
 
+// -----------------------------------------------------------------------------
+// Command execution
+// -----------------------------------------------------------------------------
+
 fn run(mut command: Command) -> Result<(), OrchestratorError> {
-    let program = command.get_program().to_owned().into();
+    let program: PathBuf =
+        command.get_program().to_owned().into();
+
     let output: Output = command
         .output()
-        .map_err(|e| OrchestratorError::Io(format!("could not start {}: {e}", program.display())))?;
+        .map_err(|error| {
+            OrchestratorError::Io(format!(
+                "could not start {}: {error}",
+                program.display()
+            ))
+        })?;
+
     if output.status.success() {
         return Ok(());
     }
-    let mut status = output.status.to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.trim().is_empty() {
-        status.push_str(&format!(": {}", stderr.trim()));
-    }
-    Err(OrchestratorError::CommandFailed { program, status })
+
+    Err(OrchestratorError::CommandFailed {
+        program,
+        status: output.status.to_string(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
-fn object_path(output_dir: &Path, source: &Path) -> PathBuf {
+// -----------------------------------------------------------------------------
+// Output paths
+// -----------------------------------------------------------------------------
+
+fn object_path(
+    output_dir: &Path,
+    source: &Path,
+) -> PathBuf {
     let stem = source
         .file_stem()
-        .and_then(|s| s.to_str())
+        .and_then(|value| value.to_str())
         .unwrap_or("foreign");
-    output_dir.join(format!("{stem}.o"))
+
+    // Include a hash of the source path so that two files with the same
+    // filename in different directories do not overwrite each other.
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    let hash = hasher.finish();
+
+    output_dir.join(format!("{stem}-{hash:016x}.o"))
 }
+
+fn static_library_path(
+    output_dir: &Path,
+    name: &str,
+) -> PathBuf {
+    #[cfg(windows)]
+    {
+        output_dir.join(format!("{name}.lib"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        output_dir.join(format!("lib{name}.a"))
+    }
+}
+
+fn shared_library_path(
+    output_dir: &Path,
+    name: &str,
+) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        output_dir.join(format!("{name}.dll"))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        output_dir.join(format!("lib{name}.dylib"))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        output_dir.join(format!("lib{name}.so"))
+    }
+}
+
+fn executable_path(
+    output_dir: &Path,
+    name: &str,
+) -> PathBuf {
+    #[cfg(windows)]
+    {
+        output_dir.join(format!("{name}.exe"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        output_dir.join(name)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Tool lookup
+// -----------------------------------------------------------------------------
 
 fn find_tool(tool: Tool) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    for dir in env::split_paths(&path) {
+
+    for directory in env::split_paths(&path) {
         for candidate in tool.candidates() {
-            let path = dir.join(candidate);
-            if path.is_file() {
-                return Some(path);
+            let candidate_path = directory.join(candidate);
+
+            if candidate_path.is_file() {
+                return Some(candidate_path);
             }
+
             #[cfg(windows)]
             {
-                let exe = dir.join(format!("{candidate}.exe"));
-                if exe.is_file() {
-                    return Some(exe);
+                let executable =
+                    directory.join(format!("{candidate}.exe"));
+
+                if executable.is_file() {
+                    return Some(executable);
                 }
             }
         }
     }
+
     None
 }
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fusion_interop_model::{ForeignSource, InteropSpec};
+
+    use fusion_interop_model::{
+        ForeignSource,
+        InteropSpec,
+    };
 
     #[test]
     fn discovers_a_toolchain_without_running_it() {
-        let tc = Toolchain::discover(Some("native"));
-        assert_eq!(tc.target, "native");
+        let toolchain = Toolchain::discover(Some("native"));
+
+        assert_eq!(toolchain.target, "native");
     }
 
     #[test]
-    fn c_native_build_produces_an_object_when_a_c_compiler_exists() {
-        let tc = Toolchain::discover(None);
-        if tc.c_compiler.is_none() {
+    fn object_paths_do_not_collide_for_different_directories() {
+        let first = object_path(
+            Path::new("out"),
+            Path::new("one/math.c"),
+        );
+
+        let second = object_path(
+            Path::new("out"),
+            Path::new("two/math.c"),
+        );
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn process_build_is_not_falsely_reported_as_successful() {
+        let toolchain = Toolchain::discover(None);
+        let orchestrator = Orchestrator::new(toolchain);
+
+        let mut spec =
+            InteropSpec::new("worker", IntegrationKind::Process);
+
+        spec.sources.push(ForeignSource::new(
+            ForeignLanguage::C,
+            "worker.c",
+        ));
+
+        spec.artifacts.push(ArtifactKind::Executable);
+
+        let request = BuildRequest {
+            spec,
+            output_dir: PathBuf::from("build"),
+        };
+
+        let result = orchestrator.build(&request);
+
+        assert!(matches!(
+            result,
+            Err(OrchestratorError::UnsupportedIntegration(
+                IntegrationKind::Process
+            ))
+        ));
+    }
+
+    #[test]
+    fn c_native_build_produces_an_object_when_compiler_exists() {
+        let toolchain = Toolchain::discover(None);
+
+        if toolchain.c_compiler.is_none() {
             return;
         }
 
-        let base = std::env::temp_dir().join(format!(
+        let base = env::temp_dir().join(format!(
             "fusion-orchestrator-test-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("src")).unwrap();
-        fs::write(base.join("src/test.c"), "int fusion_test(void) { return 42; }\n").unwrap();
 
-        let mut spec = InteropSpec::new("test-c", IntegrationKind::NativeAbi);
-        spec.sources.push(ForeignSource::new(ForeignLanguage::C, base.join("src/test.c")));
+        let _ = fs::remove_dir_all(&base);
+
+        fs::create_dir_all(base.join("src")).unwrap();
+
+        fs::write(
+            base.join("src/test.c"),
+            "int fusion_test(void) { return 42; }\n",
+        )
+        .unwrap();
+
+        let mut spec =
+            InteropSpec::new("test-c", IntegrationKind::NativeAbi);
+
+        spec.sources.push(ForeignSource::new(
+            ForeignLanguage::C,
+            base.join("src/test.c"),
+        ));
+
         spec.artifacts.push(ArtifactKind::Object);
 
-        let artifacts = Orchestrator::new(tc)
-            .build(&BuildRequest { spec, output_dir: base.join("out") })
-            .unwrap();
+        let result = Orchestrator::new(toolchain).build(
+            &BuildRequest {
+                spec,
+                output_dir: base.join("out"),
+            },
+        );
+
+        let artifacts = result.unwrap();
 
         assert_eq!(artifacts.len(), 1);
         assert!(artifacts[0].path.is_file());
+
         let _ = fs::remove_dir_all(base);
     }
 }

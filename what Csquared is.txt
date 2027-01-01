@@ -33,12 +33,12 @@ Ergonomic plugins will be monetized by a subscription service.
 
 The second type extends Csquareds reach into existing ecosystems. Ideally Csquared would embed foreign source code(that is written in foreign files not Csquared), that way, the code does not need to be rewritten into Csquared at all. The user doesn't install foreign languages or rewrite files, just installs a plugin and let's Csquared + foundry(the package manager) do the hard work. Ecosystem plugins are free to use and install(they bring users indirectly).
 
-The C plugin as an example would compile C source code, provide little overhead, this way C files do not have to be rewritten into Csquared. The same goes for other potential plugins C++, rust, nim, zig, swift, golang, dart, java, and so on. Foreign code must live inside explicit foreign-language boundaries(foreign files not Csquared files). A developer could build most software of this planet with just C, python, C#, swift, kotlin, webassembly. We must focus on these! We will also focus on the cloud builds and JIT plugin for monetization and portability with flexibility during development.
+The C plugin as an example would compile C source code, provide little overhead, this way C files do not have to be rewritten into Csquared. The same goes for other potential plugins. Foreign code must live inside explicit foreign-language boundaries(foreign files not Csquared files). A developer could build most software of this planet with just C, python, C#, swift, kotlin, webassembly. We must focus on these! We will also focus on the cloud builds and JIT plugin for monetization and portability with flexibility during development.
 
 Every single domain of modern computer science is completely accounted for:
 Systems, Kernels & Hardware: Handled by C.
 AI, Machine Learning & Data Science: Handled by Python.
-Enterprise Backends, Cloud Services & Gaming: Handled by C# and Kotlin.
+Enterprise Backends, Cloud Services & Gaming: Handled by Kotlin.
 Apple Ecosystem (iOS, macOS, visionOS, Metal graphics): Handled by Swift.
 Web Browsers, Edge Workers & Sandbox Plugins: Handled by WebAssembly.
 The Unified Application Logic: Handled natively by Csquared.
@@ -94,14 +94,14 @@ Recommendation only. Benchmarking and developer approval are required before mig
 
 A compiler feature, Csquared suggests:
 Warning: Function simulate() consumes 68% of CPU.
-Suggestion: Move to Rust for estimated speedup.
+Suggestion: Move to C for estimated speedup.
 Imagine clicking:
-Convert to Rust -> The IDE generates: -> pub fn simulate(...) {    ...     }
+Convert to C -> The IDE generates: -> pub fn simulate(...) {    ...     }
 and creates the wrapper automatically.
 Csquared could say:
 Options:
 [Optimize Csquared]
-[Move to Rust]
+[Move to C]
 [Move to GPU] (available with a future plugin)
 [Parallelize] (available with a future plugin)
 

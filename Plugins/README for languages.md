@@ -12,7 +12,6 @@ write new software in Csquared while consuming those existing systems.
 For example:
 
 - Existing C libraries remain C.
-- Existing C# applications remain C#/.NET.
 - New application code can be written in Csquared.
 - Csquared can consume selected capabilities from those ecosystems through
   explicit interoperability boundaries.
@@ -87,8 +86,8 @@ The plugin should choose the appropriate mechanism for its ecosystem.
 
 Foreign source code remains in its native ecosystem.
 
-Csquared should not require developers to put C, Kotlin, Swift, python, C#, or other
-foreign syntax directly inside `.cqd` files.
+Csquared should not require developers to put C, Kotlin, Swift, python or other
+foreign syntax directly inside `.csq` files.
 
 Instead:
 
@@ -110,13 +109,8 @@ The exact mechanism depends on the language.
 
 C should be the first serious interoperability target.
 
-C# should be the second major target because .NET provides access to a huge
-managed ecosystem and represents an important class of runtime-based
-interoperability.
-
 After those, Csquared can expand into:
 
-- C#
 - python
 - Swift
 - Kotlin
